@@ -1098,6 +1098,8 @@ def _run_case_rollout(
         start_attempt_index=start_attempt_index,
     )
     agent.reset()
+    take_transition_frames = getattr(env, 'take_transition_frames', None)
+    queue_transition_frames = getattr(agent, 'queue_transition_frames', None)
 
     unity_id = pick_single_unity_agent(obs)
     initial_obs = obs[unity_id]
@@ -1222,10 +1224,13 @@ def _run_case_rollout(
             failed_turn = {}
             rollout_success = bool(rollout_info.get('success', False))
             rollout_truncated = bool(rollout_info.get('truncated', False))
-            if rollout_success or rollout_truncated:
-                obs = next_obs
-                break
             obs = next_obs
+            if rollout_success or rollout_truncated:
+                break
+            if callable(take_transition_frames) and callable(queue_transition_frames):
+                frames = take_transition_frames()
+                if frames:
+                    queue_transition_frames(frames)
     except Exception as exc:
         # Attach evidence to the original exception; callers still receive the
         # original type and stop-on-error behavior. No runtime/model retry occurs.

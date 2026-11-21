@@ -490,6 +490,8 @@ class ArkEnv(object):
 
         self.rollout_started = False
         self.current_attempt_index = 0
+        self._attempt_step = 0
+        self._transition_frames: Dict[int, dict] = {}
         self.max_attempts = 1
         self.max_steps_per_attempt: Optional[int] = None
 
@@ -955,6 +957,8 @@ class ArkEnv(object):
         max_attempts: Optional[int] = None,
         start_attempt_index: Optional[int] = None,
     ):
+        self._transition_frames = {}
+        self._attempt_step = 0
         self._clear_attempt_initial_images()
         sub_obs, sub_info = self.sub_env.reset(
             task_name=task_name,
@@ -1028,12 +1032,31 @@ class ArkEnv(object):
         )
         return rollout_obs, info
 
+    def take_transition_frames(self) -> Dict[int, dict]:
+        """Consume the last synchronous step's on-demand PNG frames by Unity agent ID.
+
+        Each value contains the action-producing attempt and step (both
+        1-based), and a mapping of camera indices to ordered tuples of PNG
+        bytes. A new step, explicit reset, or close clears any untaken frames.
+        """
+        frames = self._transition_frames
+        self._transition_frames = {}
+        return frames
+
     def step(self, code_act: Dict[int, Any], info: Optional[Dict[str, Any]] = None):
+        self._transition_frames = {}
         if not self.rollout_started:
             raise RuntimeError('ArkEnv.reset must be called before step')
 
         unity_actions, subenv_actions = self._build_subenv_action(code_act or {})
         sub_next_obs, sub_reward, sub_done, sub_info = self.sub_env.step(subenv_actions, info=info)
+        take_frames = getattr(self.sub_env, '_take_transition_frames', None)
+        if callable(take_frames):
+            self._attempt_step += 1
+            self._transition_frames = {
+                unity_id: {'attempt': self.current_attempt_index, 'step': self._attempt_step, 'cameras': cameras}
+                for unity_id, cameras in take_frames().items()
+            }
 
         ml_to_unity_id_map = {int(ml_id): int(unity_id) for ml_id, unity_id in (self.sub_env.ml_unity_id_map or {}).items()}
         next_obs_by_unity_id = self._obs_to_unity_id(sub_next_obs)
@@ -1081,6 +1104,7 @@ class ArkEnv(object):
             self._start_attempt_initial_images(reset_obs_by_unity_id)
 
             self.current_attempt_index = next_attempt_index
+            self._attempt_step = 0
             next_attempt_group_seed = self._coerce_group_seed(self._current_attempt_group_seed)
             first_attempt_group_seed = None
             if self._attempt_group_seed_history:
@@ -1247,6 +1271,7 @@ class ArkEnv(object):
         return rollout_obs, reward_by_unity_id, rollout_done_by_unity_id, info_out
 
     def close(self):
+        self._transition_frames = {}
         self.sub_env.close()
         self.rollout_started = False
         self._clear_attempt_initial_images()

@@ -374,6 +374,10 @@ class ToolRegistry:
 
 class FileWorkspace(ToolRegistry):
     """Private notes and immutable, explicitly published own-record snapshots."""
+
+    MAX_SUPPLEMENTAL_RECORDS = 8
+    MAX_SUPPLEMENTAL_BYTES = 32 * 1024 * 1024
+
     def __init__(self, work_directory: str | Path, *, limits: ToolLimits | None = None) -> None:
         super().__init__(limits=limits)
         self._work_directory = Path(work_directory)
@@ -381,6 +385,8 @@ class FileWorkspace(ToolRegistry):
         self._workspace_id = uuid.uuid4().hex
         self._records: dict[str, tuple[RecordSnapshot, tuple[str, str, str], tuple[str, int]]] = {}
         self._published_bytes = 0
+        self._supplemental: dict[str, int] = {}
+        self._supplemental_bytes = 0
         self._notes: dict[tuple[str, str], tuple[int, str]] = {}
         path = {"type": "string", "maxLength": 512,
                 "description": "Exact logical file path discovered with list_files; never an arbitrary OS path."}
@@ -427,28 +433,49 @@ class FileWorkspace(ToolRegistry):
         self.register(ToolSpec(name, description, _json({"type": "object", "properties": properties,
                                                        "required": list(properties), "additionalProperties": False})), function)
 
-    def publish(self, snapshot: RecordSnapshot, identity: AgentInputIdentity) -> None:
+    def publish(self, snapshot: RecordSnapshot, identity: AgentInputIdentity, *, supplemental: bool = False) -> None:
         with self._lock:
             if not isinstance(snapshot, RecordSnapshot) or not isinstance(identity, AgentInputIdentity):
                 raise TypeError("publish requires a snapshot and its own agent identity")
             binding = (identity.run_id, identity.session_id, identity.agent_id)
             if self._binding is not None and binding != self._binding:
                 raise AgentReuseError("record belongs to another agent lifetime")
+            if supplemental and identity != self._current:
+                raise AgentReuseError("supplemental record must belong to the last accepted input")
             prior = self._records.get(snapshot.record_id)
             item = (snapshot, binding, (identity.episode_id, identity.incarnation))
             if prior is not None:
-                if prior != item:
+                if prior != item or supplemental != (snapshot.record_id in self._supplemental):
                     raise AgentReuseError("record ID is already bound to different bytes or scope")
                 return
             size = sum(len(data) for _, data in snapshot.files)
+            ordinary_count = len(self._records) - len(self._supplemental)
+            available_count = self.limits.max_records - ordinary_count
+            available_bytes = self.limits.max_published_bytes - self._published_bytes
             if (len(snapshot.files) > self.limits.max_record_files or size > self.limits.max_record_bytes or
                     any(len(data) > self.limits.max_record_file_bytes for _, data in snapshot.files) or
-                    len(self._records) >= self.limits.max_records or self._published_bytes + size > self.limits.max_published_bytes):
+                    available_count < 1 or size > available_bytes):
                 raise AgentLimitError("published record capacity exhausted")
             if self._records and any(value[1] != binding for value in self._records.values()):
                 raise AgentReuseError("published records cannot mix agent lifetimes")
+            if supplemental:
+                if size > self.MAX_SUPPLEMENTAL_BYTES:
+                    raise AgentLimitError("supplemental record capacity exhausted")
+                self._trim_supplemental(min(self.MAX_SUPPLEMENTAL_RECORDS, available_count) - 1,
+                                        min(self.MAX_SUPPLEMENTAL_BYTES, available_bytes) - size)
+                self._supplemental[snapshot.record_id] = size
+                self._supplemental_bytes += size
+            else:
+                self._trim_supplemental(available_count - 1, available_bytes - size)
+                self._published_bytes += size
             self._records[snapshot.record_id] = item
-            self._published_bytes += size
+
+    def _trim_supplemental(self, count_limit: int, byte_limit: int) -> None:
+        # Both kinds of record can evict optional clips to fit the workspace quota.
+        while len(self._supplemental) > count_limit or self._supplemental_bytes > byte_limit:
+            oldest = next(iter(self._supplemental))
+            self._supplemental_bytes -= self._supplemental.pop(oldest)
+            del self._records[oldest]
 
     def accept_input(self, request: AgentRequest) -> None:
         with self._lock:

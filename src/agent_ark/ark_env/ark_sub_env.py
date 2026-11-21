@@ -13,7 +13,7 @@ from mlagents_envs.side_channel.engine_configuration_channel import EngineConfig
 from mlagents_envs.side_channel.environment_parameters_channel import EnvironmentParametersChannel
 from mlagents_envs.side_channel.raw_bytes_channel import RawBytesChannel
 
-from agent_ark.ark_env.direct_env import EnvInfoManager, EnvWrapper, _SharedXvfbManager
+from agent_ark.ark_env.direct_env import EnvInfoManager, EnvWrapper, _OnDemandUnityEnvironment, _SharedXvfbManager
 
 
 class ArkSubEnv(object):
@@ -31,7 +31,7 @@ class ArkSubEnv(object):
     _get_unity_start_config = EnvWrapper._get_unity_start_config
     _get_unity_start_serialize = EnvWrapper._get_unity_start_serialize
     _get_virtual_display_config = EnvWrapper._get_virtual_display_config
-    _should_recreate_env = EnvWrapper._should_recreate_env
+    _transport_requires_recreation = EnvWrapper._transport_requires_recreation
     _get_port_alloc_config = EnvWrapper._get_port_alloc_config
     _resolve_unity_base_port = EnvWrapper._resolve_unity_base_port
     _refresh_code_wrappers_from_task_prompt = EnvWrapper._refresh_code_wrappers_from_task_prompt
@@ -53,6 +53,7 @@ class ArkSubEnv(object):
     _decode_image_payload_to_pil = staticmethod(EnvWrapper._decode_image_payload_to_pil)
     _merge_video_pil_frames = staticmethod(EnvWrapper._merge_video_pil_frames)
     _attach_image_payloads_to_obs = EnvWrapper._attach_image_payloads_to_obs
+    _collect_transition_frames = EnvWrapper._collect_transition_frames
     _get_agent_visual_observations = EnvWrapper._get_agent_visual_observations
     _clear_image_channels = EnvWrapper._clear_image_channels
     _clear_code_channel_step_msgs = EnvWrapper._clear_code_channel_step_msgs
@@ -88,8 +89,11 @@ class ArkSubEnv(object):
         self.ml_unity_id_map = {}
         self.episode_agent_id_to_index = {}
         self.agent_done_dict = {}
+        self._transition_frames: dict[int, dict[int, tuple[bytes, ...]]] = {}
 
     def start_unity_env(self):
+        on_demand_transport = EnvWrapper._on_demand_video_enabled(self.env_info_mgr.env_config)
+        environment_class = _OnDemandUnityEnvironment if on_demand_transport else UnityEnvironment
         self.engine_channel = EngineConfigurationChannel()
         self.env_channel = EnvironmentParametersChannel()
         self.raw_byte_channel = RawBytesChannel(uuid.UUID("621f0a70-4f87-11ea-a6bf-999999999999"))
@@ -136,7 +140,7 @@ class ArkSubEnv(object):
             candidate_port = int(first_port)
             while port_attempt_index < alloc['max_tries']:
                 try:
-                    self.env = UnityEnvironment(
+                    self.env = environment_class(
                         file_name=self.cfg['env_path'],
                         seed=1,
                         side_channels=side_channels,
@@ -145,6 +149,7 @@ class ArkSubEnv(object):
                         no_graphics=no_graphics,
                         additional_args=additional_args,
                     )
+                    self._last_on_demand_transport = on_demand_transport
                     self._unity_base_port = candidate_port
                     print(
                         f"[ArkSubEnv] UnityEnvironment started at base_port={self._unity_base_port}, "
@@ -213,7 +218,7 @@ class ArkSubEnv(object):
         self._refresh_code_wrappers_from_task_prompt()
 
     def _should_recreate_env(self):
-        if self.env is None:
+        if self.env is None or self._transport_requires_recreation():
             return True
 
         env_cfg = self.env_info_mgr.env_config or {}
@@ -296,7 +301,9 @@ class ArkSubEnv(object):
         group_seed=None,
         env_id=None,
     ):
+        self._transition_frames = {}
         self.env_info_mgr.reset(task_name=task_name, group_seed=group_seed, env_id=env_id)
+        EnvWrapper._validate_on_demand_video_config(self.env_info_mgr.env_config)
 
         for attempt_index in range(2):
             try:
@@ -316,12 +323,14 @@ class ArkSubEnv(object):
 
         raise RuntimeError("ArkSubEnv.reset exhausted retry attempts")
 
-    def _send_env_params_via_raw_bytes(self):
+    def _send_env_params_via_raw_bytes(self, *, capture_interval: Optional[int] = None):
         env_cfg = self.env_info_mgr.env_config or {}
         payload = self._build_unity_env_params_payload(env_cfg)
 
         if not payload:
             return
+        if capture_interval is not None:
+            payload['capture_interval'] = capture_interval
 
         try:
             serialized = json.dumps(payload)
@@ -331,21 +340,49 @@ class ArkSubEnv(object):
 
     def step(self, code_act, info: Optional[Dict[str, Any]] = None):
         step_info = dict(info) if isinstance(info, dict) else {}
-
-        dummy_act = self.env_spec.action_spec.empty_action(len(code_act))
-        self.env.set_actions(self.behavior_name, dummy_act)
-
-        requested_agent_ids = list(code_act.keys())
+        self._transition_frames = {}
+        env_cfg = getattr(getattr(self, 'env_info_mgr', None), 'env_config', None)
+        on_demand_video = EnvWrapper._on_demand_video_enabled(env_cfg)
+        requested_agent_ids = list(code_act)
         exec_code_act = {k: v for k, v in code_act.items() if v is not None}
+        action_count = len(code_act)
+        if on_demand_video:
+            # Only agents awaiting a decision at the start of this Unity step
+            # can execute a new action. Drain reset/warmup packets before stepping.
+            self._clear_image_channels()
+            current_decisions, _ = self.env.get_steps(self.behavior_name)
+            ready_agents = current_decisions.agent_id_to_index
+            action_count = len(ready_agents)
+            requested_agent_ids = list(self.ml_unity_id_map)
+            exec_code_act = {
+                ml_id: action
+                for ml_id, action in exec_code_act.items()
+                if ml_id in ready_agents and not self.agent_done_dict.get(ml_id, False)
+            }
+
+        dummy_act = self.env_spec.action_spec.empty_action(action_count)
+        self.env.set_actions(self.behavior_name, dummy_act)
 
         exec_code_act, func_render_errors = self._render_func_code_actions(exec_code_act, log_prefix='ArkSubEnv.step')
 
         self.send_code_act(agent_id=requested_agent_ids, code_act=exec_code_act)
-        self.env.step()
+        pause_capture = on_demand_video and not any(
+            isinstance(action, str) and action.strip() for action in exec_code_act.values()
+        )
+        if pause_capture:
+            # A rejected input can wait until the ordinary Unity decision
+            # timeout. Sampling that idle time would overfill the RPC and
+            # there is no action transition to publish.
+            self._send_env_params_via_raw_bytes(capture_interval=0)
+        try:
+            self.env.step()
+        finally:
+            if pause_capture:
+                self._send_env_params_via_raw_bytes()
 
         decision_steps, terminal_steps = self.env.get_steps(self.behavior_name)
         next_obs_list = decision_steps.agent_id.tolist() + terminal_steps.agent_id.tolist()
-        next_obs = self.get_empty_obs(agent_id_list=next_obs_list)
+        next_obs = self.get_empty_obs(agent_id_list=next_obs_list) if next_obs_list or not on_demand_video else {}
 
         done = {'__all__': False}
         truncated = {}
@@ -409,13 +446,21 @@ class ArkSubEnv(object):
             channel.clear_step_msgs()
 
         video_payloads = {ch.agent_id: ch.get_and_clear() for ch in self.image_channels}
-        self._attach_image_payloads_to_obs(next_obs, video_payloads)
+        if on_demand_video:
+            self._transition_frames = self._collect_transition_frames(next_obs, video_payloads, exec_code_act, step_msgs)
+        else:
+            self._attach_image_payloads_to_obs(next_obs, video_payloads)
 
         reward = {k: float(v) for k, v in reward.items()}
         done['__all__'] = all(self.agent_done_dict.values())
 
         next_obs = self.post_process_obs(next_obs)
         return next_obs, reward, done, step_info
+
+    def _take_transition_frames(self) -> dict[int, dict[int, tuple[bytes, ...]]]:
+        frames = self._transition_frames
+        self._transition_frames = {}
+        return frames
 
 
 def _preview_text(value, limit: int = 240) -> str:

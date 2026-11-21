@@ -12,7 +12,7 @@ import os
 import re
 import threading
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -27,7 +27,7 @@ from .models import ModelResponseError, SubmissionResponseError, SummaryResponse
 from .runtime import SimpleRuntime, SimpleRuntimeConfig
 from .tools import FileWorkspace, RecordSnapshot, ToolLimits, ToolRegistry
 from .types import (
-    AgentInputIdentity, AgentLimitError, AgentRequest, ImagePart, Message, ModelCompletion,
+    AgentInputIdentity, AgentLimitError, AgentRequest, AgentReuseError, ImagePart, Message, ModelCompletion,
     ModelRequest, ModelUsage, NativeAssistantState, TextPart, ToolCall,
 )
 from .action_submission import NATIVE_INSTRUCTIONS, SUBMISSION_NAME, register_submission, translate_submission
@@ -419,8 +419,16 @@ class _AgentState:
     turn: int = 0
     attempt: int = 1
     last_final: Optional[str] = None
+    last_identity: Optional[AgentInputIdentity] = None
     published_records: int = 0
     published_bytes: int = 0
+
+
+@dataclass(frozen=True)
+class _TransitionRecord:
+    source: AgentInputIdentity
+    snapshot: RecordSnapshot
+    index: Message
 
 
 class SimpleAgent(BaseAgent):
@@ -529,6 +537,7 @@ class SimpleAgent(BaseAgent):
         self._run_id = uuid.uuid4().hex
         self._case_id = uuid.uuid4().hex
         self._states: dict[Any, _AgentState] = {}
+        self._pending_transitions: dict[int, _TransitionRecord] = {}
         self.last_trace_by_agent: dict = {}
 
     def _state(self, agent_idx: Any) -> _AgentState:
@@ -688,6 +697,74 @@ class SimpleAgent(BaseAgent):
                 out[agent_idx] = chat_messages(pins + previous + dynamic)
             return out
 
+    def queue_transition_frames(self, records: Mapping[int, Mapping[str, Any]]) -> None:
+        """Stage the latest step's optional clips for the next real decisions."""
+        with self._lock:
+            self._pending_transitions.clear()
+            if self._closed or not self.tools_enabled:
+                return
+            remaining = FileWorkspace.MAX_SUPPLEMENTAL_BYTES
+            # A clip can only follow a decision by this case's existing agent.
+            for agent_idx, state in self._states.items():
+                record = records.get(agent_idx)
+                if state.workspace is None or state.last_identity is None or not isinstance(record, Mapping):
+                    continue
+                bound = min(remaining, self.tool_limits.max_published_bytes, self.tool_limits.max_record_bytes)
+                staged = self._transition_record(state.last_identity, record, bound)
+                if staged is not None:
+                    transition, size = staged
+                    self._pending_transitions[agent_idx] = transition
+                    remaining -= size
+
+    def _transition_record(self, source: AgentInputIdentity, record: Mapping[str, Any], bound: int) -> tuple[_TransitionRecord, int] | None:
+        attempt, step, cameras = record.get("attempt"), record.get("step"), record.get("cameras")
+        if (any(type(number) is not int or not 0 < number < 2**63 for number in (attempt, step))
+                or not isinstance(cameras, Mapping) or len(cameras) > 1024
+                or any(type(camera) is not int or not 0 <= camera < 2**63 for camera in cameras)):
+            return None
+        files = []
+        counts = []
+        total = 0
+        file_bound = min(1024, self.tool_limits.max_record_files)
+        image_bound = min(self.tool_limits.max_record_file_bytes, self.tool_limits.max_image_bytes,
+                          self.tool_limits.max_total_image_bytes)
+        for camera, frames in sorted(cameras.items()):
+            if not isinstance(frames, tuple) or len(files) + len(frames) > file_bound:
+                return None
+            if not frames:
+                continue
+            counts.append(f"{camera}={len(frames)}")
+            for index, image in enumerate(frames, 1):
+                if (not isinstance(image, bytes) or len(image) > image_bound
+                        or not image.startswith(b"\x89PNG\r\n\x1a\n")):
+                    return None
+                total += len(image)
+                if total > bound:
+                    return None
+                files.append((f"camera-{camera:04d}/{index:04d}.png", image))
+        if not files:
+            return None
+        record_id = f"transition-a{attempt:06d}-s{step:06d}"
+        snapshot = RecordSnapshot(record_id, tuple(files))
+        index = Message.text("user", (
+            f"Action transition frames from attempt {attempt}, step {step}. "
+            f'Use list_files with path "records/{record_id}", then view_image to inspect selected PNGs. '
+            f"Frame counts by camera ID: {', '.join(counts)}. "
+            "Frame names start at 0001.png and follow chronological order within each camera. "
+            "Older transition records may expire; list_files shows available paths."
+        ))
+        return _TransitionRecord(source, snapshot, index), total
+
+    def _publish_transition(self, agent_idx: int, state: _AgentState, request: AgentRequest) -> AgentRequest:
+        transition = self._pending_transitions.pop(agent_idx, None)
+        if transition is None or state.workspace is None:
+            return request
+        try:
+            state.workspace.publish(transition.snapshot, transition.source, supplemental=True)
+        except (AgentLimitError, AgentReuseError):
+            return request
+        return replace(request, messages=request.messages + (transition.index,))
+
     def _publish(self, state: _AgentState, identity: AgentInputIdentity, messages: tuple[Message, ...], final: str, action: Optional[str]) -> dict:
         if state.workspace is None:
             return {"kind": "snapshot", "status": "disabled"}
@@ -797,7 +874,8 @@ class SimpleAgent(BaseAgent):
                     responses[agent_idx] = {"action": None, "assistant": None}
                     traces[agent_idx] = {"skipped": True, "assistant_raw": None, "action_extracted": None}
                     continue
-                state, request, dynamic, attempt, original_messages = self._prepare(agent_idx, obs_dict)
+                state, request, _, attempt, original_messages = self._prepare(agent_idx, obs_dict)
+                request = self._publish_transition(agent_idx, state, request)
                 if self._loop is None:
                     self._loop = _LoopOwner(cancel_pending_on_close=self.backend == "litellm")
                 archive_start = len(state.runtime.history_snapshot)
@@ -828,6 +906,7 @@ class SimpleAgent(BaseAgent):
                     traces[agent_idx] = self._trace(state, archive_start, final=result.text, error=exc,
                         extra_events=({"kind": "snapshot", "status": "capacity_exhausted", "turn": state.turn},))
                     raise
+                state.last_identity = request.identity
                 traces[agent_idx] = self._trace(state, archive_start, final=result.text, action=action, extra_events=(snapshot_event,))
                 responses[agent_idx] = {"action": action, "assistant": result.text}
             return responses, traces
@@ -852,6 +931,7 @@ class SimpleAgent(BaseAgent):
                 if state.directory is not None:
                     state.directory.cleanup()
             self._states.clear()
+            self._pending_transitions.clear()
             self._case_id = uuid.uuid4().hex
             self.last_trace_by_agent = {}
 

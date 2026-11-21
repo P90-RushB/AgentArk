@@ -2,12 +2,14 @@ import uuid
 import io
 import re
 import socket
+import struct
 import atexit
 import shutil
 import subprocess
 import threading
 import time
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 try:
     from PIL import Image  # Pillow for PNG decoding
@@ -34,6 +36,9 @@ from mlagents_envs.side_channel.environment_parameters_channel import Environmen
 from mlagents_envs.side_channel.engine_configuration_channel import EngineConfigurationChannel
 from mlagents_envs.side_channel.raw_bytes_channel import RawBytesChannel
 from mlagents_envs.exception import UnityCommunicationException, UnityTimeOutException, UnityWorkerInUseException
+from mlagents_envs.communicator_objects.unity_to_external_pb2_grpc import add_UnityToExternalProtoServicer_to_server
+from mlagents_envs.rpc_communicator import RpcCommunicator, UnityToExternalServicerImplementation
+import grpc
 
 from agent_ark.utils.image_utils import _deal_frame_array
 from agent_ark.side_channels.agent_raw_bytes_channel import AgentRawBytesChannel
@@ -64,6 +69,32 @@ def _patch_unity_environment_partial_init_close() -> None:
 
 
 _patch_unity_environment_partial_init_close()
+
+
+class _OnDemandFrameCommunicator(RpcCommunicator):
+    """Allow larger Unity-to-Python packets before the frame archive is sampled."""
+
+    def create_server(self):
+        self.check_port(self.port)
+        try:
+            # Mirror the ML-Agents 1.1.0 server setup with a bounded receive limit.
+            self.server = grpc.server(
+                thread_pool=ThreadPoolExecutor(max_workers=10),
+                options=(('grpc.so_reuseport', 1), ('grpc.max_receive_message_length', 32 * 1024 * 1024)),
+            )
+            self.unity_to_external = UnityToExternalServicerImplementation()
+            add_UnityToExternalProtoServicer_to_server(self.unity_to_external, self.server)
+            self.server.add_insecure_port('[::]:' + str(self.port))
+            self.server.start()
+            self.is_open = True
+        except Exception as exc:
+            raise UnityWorkerInUseException(self.worker_id) from exc
+
+
+class _OnDemandUnityEnvironment(UnityEnvironment):
+    @staticmethod
+    def _get_communicator(worker_id, base_port, timeout_wait):
+        return _OnDemandFrameCommunicator(worker_id, base_port, timeout_wait)
 
 
 _EDITOR_BASE_PORT_ENV = 'AGENTARK_EDITOR_BASE_PORT'
@@ -435,6 +466,7 @@ class EnvInfoManager(object):
             self.env_config,
             context=f"effective prefab task {selected_task_name}",
         )
+        EnvWrapper._validate_on_demand_video_config(self.env_config)
         self.env_config['override_by_task'] = False
         self.env_config['load_mod_mode'] = 'none'
         self.env_config['task_name'] = selected_task_name
@@ -655,6 +687,7 @@ class EnvInfoManager(object):
             self.env_config,
             context=f"effective task {selected_task_name}",
         )
+        EnvWrapper._validate_on_demand_video_config(self.env_config)
 
         self.env_config = self._require_rollout_budget_config(
             self.env_config,
@@ -1146,6 +1179,8 @@ class EnvInfoManager(object):
 class EnvWrapper(object):
     _unity_start_lock = threading.Lock()
     _resolve_runtime_cfg = staticmethod(_resolve_runtime_cfg)
+    _MAX_TRANSITION_FRAMES_PER_CAMERA = 24
+    _MAX_TRANSITION_FRAME_BYTES = 8 * 1024 * 1024
 
     def __init__(self, cfg):
         self.cfg = self._resolve_runtime_cfg(cfg)
@@ -1583,9 +1618,13 @@ class EnvWrapper(object):
         return self.cfg.get('worker_index', None) is None
 
     def _should_recreate_env(self):
-        if self.env is None:
+        if self.env is None or self._transport_requires_recreation():
             return True
         return self._get_current_resolution() != self._last_env_resolution
+
+    def _transport_requires_recreation(self):
+        env_cfg = getattr(getattr(self, 'env_info_mgr', None), 'env_config', None)
+        return EnvWrapper._on_demand_video_enabled(env_cfg) != getattr(self, '_last_on_demand_transport', False)
 
     @staticmethod
     def _can_bind_tcp_port(port: int, host: str = '127.0.0.1') -> bool:
@@ -1675,6 +1714,8 @@ class EnvWrapper(object):
         )
 
     def start_unity_env(self):
+        on_demand_transport = EnvWrapper._on_demand_video_enabled(self.env_info_mgr.env_config)
+        environment_class = _OnDemandUnityEnvironment if on_demand_transport else UnityEnvironment
         ### side channels
         # 1. 内置EngineConfigurationChannel
         self.engine_channel = EngineConfigurationChannel()
@@ -1726,7 +1767,7 @@ class EnvWrapper(object):
             candidate_port = int(first_port)
             while port_attempt_index < alloc['max_tries']:
                 try:
-                    self.env = UnityEnvironment(
+                    self.env = environment_class(
                         file_name=self.cfg['env_path'],
                         seed=1,
                         side_channels=side_channels,
@@ -1735,6 +1776,7 @@ class EnvWrapper(object):
                         no_graphics=no_graphics,
                         additional_args=additional_args,
                     )
+                    self._last_on_demand_transport = on_demand_transport
                     self._unity_base_port = candidate_port
                     print(
                         f"[EnvWrapper] UnityEnvironment started at base_port={self._unity_base_port}, "
@@ -1821,6 +1863,7 @@ class EnvWrapper(object):
 
         # set task
         self.env_info_mgr.reset(task_name=task_name, group_seed=group_seed, env_id=env_id)
+        EnvWrapper._validate_on_demand_video_config(self.env_info_mgr.env_config)
 
         if self._should_recreate_env():
             if self.env is not None:
@@ -1934,7 +1977,7 @@ class EnvWrapper(object):
             return cls._count_history_prefix_attempts(history_snapshot) + 1
         return max(1, int(start_attempt_index))
 
-    def _send_env_params_via_raw_bytes(self):
+    def _send_env_params_via_raw_bytes(self, *, capture_interval: Optional[int] = None):
         """将 env_config 中的通用环境参数通过 raw_bytes 发送给 Unity。
 
         使用 JSON 承载，前缀标记为 "[env_params]"，字段与 Unity 侧 EnvironmentParams 对应。
@@ -1945,6 +1988,8 @@ class EnvWrapper(object):
 
         if not payload:
             return
+        if capture_interval is not None:
+            payload['capture_interval'] = capture_interval
 
         try:
             serialized = json.dumps(payload)
@@ -1970,24 +2015,48 @@ class EnvWrapper(object):
         return EnvWrapper._normalize_obs_mode(env_cfg.get('obs_mode', None)) == 'video'
 
     @staticmethod
-    def _get_video_frame_selection(env_cfg: dict) -> str:
+    def _configured_video_frame_selection(env_cfg: dict) -> str:
         wrapper_cfg = env_cfg.get('env_wrapper_cfg', {}) if isinstance(env_cfg, dict) else {}
         if not isinstance(wrapper_cfg, dict):
             wrapper_cfg = {}
 
         raw_selection = wrapper_cfg.get('video_frame_selection', 'decision_only')
-        selection = str(raw_selection or '').strip().lower().replace('-', '_')
+        return str(raw_selection or '').strip().lower().replace('-', '_')
+
+    @staticmethod
+    def _get_video_frame_selection(env_cfg: dict) -> str:
+        selection = EnvWrapper._configured_video_frame_selection(env_cfg)
         valid_selections = {
             'decision_only',
             'transition_and_decision',
             'transition_only',
+            'on_demand',
         }
         if selection not in valid_selections:
             raise ValueError(
                 'env_wrapper_cfg.video_frame_selection must be one of: '
-                'decision_only, transition_and_decision, transition_only'
+                'decision_only, transition_and_decision, transition_only, on_demand'
             )
         return selection
+
+    @staticmethod
+    def _on_demand_video_enabled(env_cfg: dict) -> bool:
+        return EnvWrapper._configured_video_frame_selection(env_cfg) == 'on_demand'
+
+    @staticmethod
+    def _validate_on_demand_video_config(env_cfg: dict) -> None:
+        if not EnvWrapper._on_demand_video_enabled(env_cfg):
+            return
+        if not EnvWrapper._obs_mode_is_video(env_cfg):
+            raise ValueError('env_wrapper_cfg.video_frame_selection=on_demand requires obs_mode=video')
+        execution_mode = str(env_cfg.get('execution_mode') or '').strip().lower()
+        if execution_mode not in ('', 'sync'):
+            raise ValueError('env_wrapper_cfg.video_frame_selection=on_demand requires execution_mode=sync')
+        interval = env_cfg.get('capture_interval')
+        if type(interval) is not int or not 1 <= interval <= 2**31 - 1:
+            raise ValueError('env_wrapper_cfg.video_frame_selection=on_demand requires a positive 32-bit integer capture_interval')
+        if EnvWrapper._get_initial_observation_cfg(env_cfg)['enabled']:
+            raise ValueError('env_wrapper_cfg.video_frame_selection=on_demand requires initial_observation warmup to be disabled')
 
     @staticmethod
     def _coerce_non_negative_int(value, default: int = 0) -> int:
@@ -2048,6 +2117,7 @@ class EnvWrapper(object):
     @staticmethod
     def _build_unity_env_params_payload(env_cfg: dict) -> dict:
         env_cfg = env_cfg if isinstance(env_cfg, dict) else {}
+        EnvWrapper._validate_on_demand_video_config(env_cfg)
         EnvInfoManager._validate_effective_code_runtime_config(
             env_cfg,
             context='Unity env params payload',
@@ -2128,6 +2198,65 @@ class EnvWrapper(object):
                 obs[ml_id]['video_raw'] = None
                 obs[ml_id]['video_pil'] = None
         return obs
+
+    @staticmethod
+    def _transition_png(frame):
+        width, height, grayscale, png = frame
+        # The grayscale flag is separate metadata. Unity can set it even when
+        # the original PNG is RGB. Validate the header without decoding pixels.
+        if not isinstance(grayscale, bool) or not isinstance(png, (bytes, bytearray)):
+            return None
+        if not 57 <= len(png) <= EnvWrapper._MAX_TRANSITION_FRAME_BYTES:
+            return None
+        if not png.startswith(b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR'):
+            return None
+        if not png.endswith(b'\x00\x00\x00\x00IEND\xaeB`\x82'):
+            return None
+        if width <= 0 or height <= 0 or struct.unpack_from('>II', png, 16) != (width, height):
+            return None
+        return png
+
+    def _collect_transition_frames(self, obs, video_payloads, executed_actions, step_msgs):
+        streams = {}
+        for ml_id, action in executed_actions.items():
+            observation = obs.get(ml_id, {})
+            if not observation or observation.get('skip_infer'):
+                continue
+            if not isinstance(action, str) or not action.strip():
+                continue
+            if self._step_message_indicates_script_error(step_msgs.get(ml_id)):
+                continue
+
+            unity_id = int(self.ml_unity_id_map[ml_id])
+            payload = video_payloads.get(unity_id, {})
+            if payload.get('agent_id') != unity_id:
+                continue
+            camera_count = len(observation['vis'])
+            for camera_index, frames in payload.get('cameras', {}).items():
+                if not 0 <= camera_index < camera_count:
+                    continue
+                pngs = [png for frame in frames if (png := EnvWrapper._transition_png(frame)) is not None]
+                if pngs:
+                    streams[unity_id, camera_index] = pngs
+
+        cameras_by_agent = {}
+        remaining_bytes = EnvWrapper._MAX_TRANSITION_FRAME_BYTES
+        for stream_index, ((unity_id, camera_index), pngs) in enumerate(sorted(streams.items())):
+            # Give each remaining camera a share of the step budget. Pass
+            # unused bytes on to later cameras without mixing their timelines.
+            byte_budget = remaining_bytes // (len(streams) - stream_index)
+            pngs = [png for png in pngs if len(png) <= byte_budget]
+            for count in range(min(len(pngs), EnvWrapper._MAX_TRANSITION_FRAMES_PER_CAMERA), 0, -1):
+                if count == 1:
+                    sample = [pngs[len(pngs) // 2]]
+                else:
+                    sample = [pngs[index * (len(pngs) - 1) // (count - 1)] for index in range(count)]
+                size = sum(len(png) for png in sample)
+                if size <= byte_budget:
+                    cameras_by_agent.setdefault(unity_id, {})[camera_index] = tuple(bytes(png) for png in sample)
+                    remaining_bytes -= size
+                    break
+        return cameras_by_agent
 
     def _clear_image_channels(self):
         for channel in getattr(self, 'image_channels', []) or []:
@@ -2328,6 +2457,8 @@ class EnvWrapper(object):
         }
 
     def step(self, code_act, info={}):
+        env_cfg = getattr(getattr(self, 'env_info_mgr', None), 'env_config', None)
+        on_demand_video = EnvWrapper._on_demand_video_enabled(env_cfg)
         dummy_act = self.env_spec.action_spec.empty_action(len(code_act))
         self.env.set_actions(self.behavior_name, dummy_act)
 
@@ -2343,7 +2474,16 @@ class EnvWrapper(object):
         # CodeString, so a missing or malformed action can replay stale code.
         self.send_code_act(agent_id=requested_agent_ids, code_act=exec_code_act)
 
-        self.env.step()
+        pause_capture = on_demand_video and not any(
+            isinstance(action, str) and action.strip() for action in exec_code_act.values()
+        )
+        if pause_capture:
+            self._send_env_params_via_raw_bytes(capture_interval=0)
+        try:
+            self.env.step()
+        finally:
+            if pause_capture:
+                self._send_env_params_via_raw_bytes()
 
         # if self.env_info_mgr.cfg['task_type'] == 'Create':
         #     # inter loop, until the action is exec finish
@@ -2433,7 +2573,8 @@ class EnvWrapper(object):
             channel.clear_step_msgs()
 
         video_payloads = {ch.agent_id: ch.get_and_clear() for ch in self.image_channels}
-        self._attach_image_payloads_to_obs(next_obs, video_payloads)
+        if not on_demand_video:
+            self._attach_image_payloads_to_obs(next_obs, video_payloads)
 
         # reward 为float形式而非numpy，便于http json传输
         # reward = float(reward)
@@ -2544,6 +2685,8 @@ class EnvWrapper(object):
             video_frame_selection = EnvWrapper._get_video_frame_selection(env_cfg)
 
         for ml_id, obs_dict in obs.items():
+            if video_frame_selection == 'on_demand' and obs_dict.get('skip_infer') and obs_dict['vis'] is None:
+                obs_dict['vis'] = []
             # 获取当前步的img_list: list形式，可能有多个camera
             cam_num = len(obs_dict['vis'])
 
@@ -2554,7 +2697,7 @@ class EnvWrapper(object):
                 for cam_idx, cam_frame_list in obs_dict['video_pil'].items():
                     obs_img_list[cam_idx].extend(cam_frame_list)
 
-            if video_frame_selection in ('decision_only', 'transition_and_decision'):
+            if video_frame_selection in ('decision_only', 'transition_and_decision', 'on_demand'):
                 for cam_idx in range(cam_num):
                     env_arr_img = obs_dict['vis'][cam_idx]
                     pil_img = env_arr_to_pil_image(env_arr_img)
