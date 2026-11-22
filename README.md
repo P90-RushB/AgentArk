@@ -229,6 +229,9 @@ Near-term development will focus on:
 
 ## Package Layout
 
+Tasks can opt into [realtime execution](docs/realtime.md), where Unity continues
+running during model inference. Synchronous execution remains the default.
+
 - `agent_ark.ark_env`: Unity runtime lifecycle, task reset/step protocol,
   runtime sandboxing, env server, warmup, and HTTP client utilities.
 - `agent_ark.ark_eval`: API model evaluation, parallel evaluation, replay, and

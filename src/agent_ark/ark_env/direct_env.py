@@ -30,6 +30,7 @@ from typing import Any, Dict, List, Optional
 from copy import deepcopy
 from agent_ark.ark_env import SharedEpisodeStore, compute_history_bucket_key, get_history_cfg, get_history_retention_cfg
 from .attempt_limits import normalize_max_steps_per_attempt, require_rollout_step_budget
+from .realtime import execution_mode, validate_realtime_config, materialize_realtime_config
 from agent_ark.ark_env.context_manager import ContextManager
 
 from mlagents_envs.side_channel.environment_parameters_channel import EnvironmentParametersChannel
@@ -441,6 +442,7 @@ class EnvInfoManager(object):
         self.env_config = self._read_clean_base_env_config(env_config)
 
         self.task_cfg_path, self.task_config = self._find_prefab_task_config(selected_task_name)
+        validate_realtime_config(self.task_config)
         self._validate_raw_code_runtime_config(
             self.task_config,
             context=f"prefab task {selected_task_name}",
@@ -462,6 +464,7 @@ class EnvInfoManager(object):
 
         self._get_explanation_mode(self.env_config)
         self.env_config = normalize_max_steps_per_attempt(self.env_config)
+        self.env_config = materialize_realtime_config(self.env_config)
         self._validate_effective_code_runtime_config(
             self.env_config,
             context=f"effective prefab task {selected_task_name}",
@@ -664,6 +667,7 @@ class EnvInfoManager(object):
         self.task_config = self._read_yaml(self.task_cfg_path, 'task_config.yaml')
         if self.task_config is None:
             self.task_config = self._read_config(self.task_cfg_path, 'task_config.json') or {}
+        validate_realtime_config(self.task_config)
         self._validate_raw_code_runtime_config(
             self.task_config,
             context=f"task {selected_task_name}",
@@ -683,6 +687,7 @@ class EnvInfoManager(object):
 
         self._get_explanation_mode(self.env_config)
         self.env_config = normalize_max_steps_per_attempt(self.env_config)
+        self.env_config = materialize_realtime_config(self.env_config)
         self._validate_effective_code_runtime_config(
             self.env_config,
             context=f"effective task {selected_task_name}",
@@ -995,6 +1000,13 @@ class EnvInfoManager(object):
 
         result = deepcopy(env_cfg)
 
+        # Execution settings are an explicit runtime schema extension. Keep
+        # config.yaml.bak immutable and do not require old installations to
+        # rewrite their baseline just to opt one task into the new backend.
+        for key in ('execution_mode', 'realtime'):
+            if key in task_cfg:
+                result[key] = deepcopy(task_cfg[key])
+
         if 'task_params' in task_cfg:
             result['task_params'] = deepcopy(task_cfg['task_params'])
         else:
@@ -1187,6 +1199,7 @@ class EnvWrapper(object):
 
         self.env_info_mgr = EnvInfoManager(self.cfg)
         self.env_info_mgr.reset()
+        self._reject_realtime_backend()
 
         self.env = None
         self._last_env_resolution = None
@@ -1196,6 +1209,10 @@ class EnvWrapper(object):
         self.local_history_store = SharedEpisodeStore()
         self._last_reset_plan: Dict[str, Any] = {}
         self._active_history_bucket_key: Optional[str] = None
+
+    def _reject_realtime_backend(self):
+        if execution_mode(self.env_info_mgr.env_config) == 'realtime':
+            raise ValueError('Realtime execution requires ArkEnv or ArkSubEnv; legacy EnvWrapper supports sync only')
 
     @staticmethod
     def _coerce_bool(value, default=False):
@@ -1863,6 +1880,7 @@ class EnvWrapper(object):
 
         # set task
         self.env_info_mgr.reset(task_name=task_name, group_seed=group_seed, env_id=env_id)
+        self._reject_realtime_backend()
         EnvWrapper._validate_on_demand_video_config(self.env_info_mgr.env_config)
 
         if self._should_recreate_env():
@@ -2117,6 +2135,7 @@ class EnvWrapper(object):
     @staticmethod
     def _build_unity_env_params_payload(env_cfg: dict) -> dict:
         env_cfg = env_cfg if isinstance(env_cfg, dict) else {}
+        env_cfg = materialize_realtime_config(env_cfg)
         EnvWrapper._validate_on_demand_video_config(env_cfg)
         EnvInfoManager._validate_effective_code_runtime_config(
             env_cfg,

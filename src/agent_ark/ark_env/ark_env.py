@@ -159,7 +159,9 @@ class ArkRolloutContext:
                 'reward': reward.get(unity_id),
                 'done': is_done,
             }
-            if has_func_render_error:
+            if isinstance(obs_dict.get('realtime'), dict):
+                transition['realtime'] = deepcopy(obs_dict['realtime'])
+            if has_func_render_error and not isinstance(obs_dict.get('realtime'), dict):
                 transition['omit_next_obs_images'] = True
                 transition['next_obs_image_omitted_reason'] = (
                     'omitted because the previous assistant tool/function-call was invalid and no Unity action was executed; '
@@ -299,6 +301,8 @@ class ArkRolloutContext:
                 messages_out = delta_messages if self.msg_ctx.return_mode == 'delta' else deepcopy(full_messages)
                 if self.msg_ctx.only_return_messages:
                     obs[unity_id] = {'messages': messages_out, 'skip_infer': bool(obs_dict.get('skip_infer', False))}
+                    if isinstance(obs_dict.get('realtime'), dict):
+                        obs[unity_id]['realtime'] = deepcopy(obs_dict['realtime'])
                 else:
                     obs_dict['messages'] = messages_out
         else:
@@ -378,7 +382,9 @@ class ArkRolloutContext:
 
         if bool(getattr(self.msg_ctx, 'append_only', False)):
             for unity_id, obs_dict in obs.items():
-                if not isinstance(obs_dict, dict) or obs_dict.get('skip_infer'):
+                if not isinstance(obs_dict, dict) or (
+                    obs_dict.get('skip_infer') and not (obs_dict.get('realtime') or {}).get('terminal')
+                ):
                     continue
 
                 cached = self._rollout_prompts_by_uid.get(unity_id, {}) if isinstance(self._rollout_prompts_by_uid, dict) else {}
@@ -424,12 +430,16 @@ class ArkRolloutContext:
 
                 if self.msg_ctx.only_return_messages:
                     obs[unity_id] = {'messages': messages_out, 'skip_infer': bool(obs_dict.get('skip_infer', False))}
+                    if isinstance(obs_dict.get('realtime'), dict):
+                        obs[unity_id]['realtime'] = deepcopy(obs_dict['realtime'])
                 else:
                     obs_dict['messages'] = messages_out
             return obs
 
         for unity_id, obs_dict in obs.items():
-            if not isinstance(obs_dict, dict) or obs_dict.get('skip_infer'):
+            if not isinstance(obs_dict, dict) or (
+                obs_dict.get('skip_infer') and not (obs_dict.get('realtime') or {}).get('terminal')
+            ):
                 continue
 
             history_episodes = obs_dict.get('history', []) if isinstance(obs_dict, dict) else []
@@ -457,6 +467,8 @@ class ArkRolloutContext:
                 self._hook_new_message_start_by_uid[unity_id] = max(0, len(messages) - new_count)
             if self.msg_ctx.only_return_messages:
                 obs[unity_id] = {'messages': messages, 'skip_infer': obs_dict.get('skip_infer', False)}
+                if isinstance(obs_dict.get('realtime'), dict):
+                    obs[unity_id]['realtime'] = deepcopy(obs_dict['realtime'])
             else:
                 obs_dict['messages'] = messages
         return obs
@@ -1071,6 +1083,9 @@ class ArkEnv(object):
         transition_info = {}
         if func_render_errors_by_unity_id:
             transition_info['func_render_errors'] = func_render_errors_by_unity_id
+        realtime_info = (sub_info or {}).get('realtime')
+        if isinstance(realtime_info, dict):
+            transition_info['realtime'] = deepcopy(realtime_info)
 
         self.rollout_ctx.record_transition(
             next_obs=next_obs_by_unity_id,
@@ -1081,7 +1096,15 @@ class ArkEnv(object):
         )
 
         attempt_done = bool(attempt_done_by_unity_id.get('__all__', False))
-        attempt_success = self._attempt_success(attempt_done_by_unity_id, reward_by_unity_id)
+        success_rewards = reward_by_unity_id
+        if isinstance(realtime_info, dict):
+            # Background shaping rewards are returned without loss, but cannot
+            # turn a failed terminal result into a successful attempt.
+            success_rewards = {
+                uid: float(realtime_info.get('terminal_reward', 0.0))
+                for uid in reward_by_unity_id
+            }
+        attempt_success = self._attempt_success(attempt_done_by_unity_id, success_rewards)
         final_attempt = attempt_done and self.current_attempt_index >= self.max_attempts
         rollout_success = final_attempt and attempt_success
         rollout_truncated = final_attempt and not attempt_success
@@ -1110,7 +1133,8 @@ class ArkEnv(object):
             if self._attempt_group_seed_history:
                 first_attempt_group_seed = self._coerce_group_seed(self._attempt_group_seed_history[0])
             omit_reset_obs_images = (
-                next_attempt_index > 1
+                not isinstance(realtime_info, dict)
+                and next_attempt_index > 1
                 and first_attempt_group_seed is not None
                 and next_attempt_group_seed == first_attempt_group_seed
             )
@@ -1120,7 +1144,10 @@ class ArkEnv(object):
                     f'omitted because attempt {next_attempt_index} uses the same task seed as attempt 1; '
                     'its initial view is the same as the first attempt initial observation.'
                 )
-            omit_terminal_obs_images_by_uid = {int(unity_id): True for unity_id in func_render_errors_by_unity_id.keys()}
+            omit_terminal_obs_images_by_uid = {
+                int(unity_id): True for unity_id in func_render_errors_by_unity_id.keys()
+                if not isinstance(realtime_info, dict)
+            }
             terminal_obs_image_omitted_reason_by_uid = {
                 int(unity_id): (
                     'omitted because the previous assistant tool/function-call was invalid and no Unity action was executed; '

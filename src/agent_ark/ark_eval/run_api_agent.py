@@ -1200,7 +1200,15 @@ def _run_case_rollout(
                 phase=phase,
             )
             failed_turn.update(phase='env_step', env_action_status='unknown')
-            next_obs, reward, done, step_info = env.step(code_act, info={'turn_index': int(turn_idx)})
+            action_info = {'turn_index': int(turn_idx)}
+            realtime_observation = next((
+                value.get('realtime') for value in obs.values()
+                if isinstance(value, dict) and isinstance(value.get('realtime'), dict)
+            ), None)
+            if realtime_observation is not None:
+                action_info['expected_epoch'] = realtime_observation['episode_epoch']
+                action_info['observation_seq'] = realtime_observation['observation_seq']
+            next_obs, reward, done, step_info = env.step(code_act, info=action_info)
             failed_turn.update(phase='env_result', env_action_status='returned')
             rollout_info = step_info.get('rollout', {}) if isinstance(step_info, dict) else {}
 

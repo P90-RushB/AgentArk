@@ -193,6 +193,8 @@ def serialize_obs(
 
     if obs.get('vis_format'):
         out['vis_format'] = str(obs.get('vis_format'))
+    if isinstance(obs.get('realtime'), dict):
+        out['realtime'] = to_jsonable(obs['realtime'])
     return out
 
 

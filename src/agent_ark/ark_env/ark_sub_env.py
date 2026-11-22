@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import uuid
+import time
 from contextlib import nullcontext
 from copy import deepcopy
 from typing import Any, Dict, Optional, Sequence
@@ -14,6 +15,7 @@ from mlagents_envs.side_channel.environment_parameters_channel import Environmen
 from mlagents_envs.side_channel.raw_bytes_channel import RawBytesChannel
 
 from agent_ark.ark_env.direct_env import EnvInfoManager, EnvWrapper, _OnDemandUnityEnvironment, _SharedXvfbManager
+from agent_ark.ark_env.realtime import RealtimeWorker, execution_mode, validate_realtime_config
 
 
 class ArkSubEnv(object):
@@ -72,8 +74,6 @@ class ArkSubEnv(object):
     send_code_act = EnvWrapper.send_code_act
     post_process_obs = EnvWrapper.post_process_obs
     soft_reset = EnvWrapper.soft_reset
-    close_unity_env = EnvWrapper.close_unity_env
-    close = EnvWrapper.close
 
     def __init__(self, cfg):
         self.cfg = EnvWrapper._resolve_runtime_cfg(cfg)
@@ -90,6 +90,8 @@ class ArkSubEnv(object):
         self.episode_agent_id_to_index = {}
         self.agent_done_dict = {}
         self._transition_frames: dict[int, dict[int, tuple[bytes, ...]]] = {}
+        self._realtime_worker = None
+        self._delivered_realtime_metadata = None
 
     def start_unity_env(self):
         on_demand_transport = EnvWrapper._on_demand_video_enabled(self.env_info_mgr.env_config)
@@ -101,6 +103,8 @@ class ArkSubEnv(object):
         self.env_num = self.env_info_mgr.env_config.get('num_parallel_envs', 1)
         self.code_act_channels = self.get_code_act_channels()
         self.image_channels = self.get_image_channels()
+        for channel in self.code_act_channels:
+            channel.enable_realtime = execution_mode(self.env_info_mgr.env_config) == 'realtime'
 
         side_channels = [
             self.engine_channel,
@@ -246,6 +250,13 @@ class ArkSubEnv(object):
     def _reset_started_unity_episode(self):
         _, info = self.soft_reset()
 
+        target_realtime = execution_mode(self.env_info_mgr.env_config) == 'realtime'
+        # soft_reset still talks to the previously loaded Unity episode. Keep
+        # its parser until the explicit env_params/reload exchange has drained
+        # old realtime snapshots; do not reinterpret them as prompt/log text.
+        for channel in self.code_act_channels:
+            channel.enable_realtime = channel.enable_realtime or target_realtime
+
         dummy_act = self.env_spec.action_spec.empty_action(self.env_num)
         self.env.set_actions(self.behavior_name, dummy_act)
 
@@ -253,6 +264,9 @@ class ArkSubEnv(object):
         self.raw_byte_channel.send_raw_data(b'reload_scene')
 
         self.env.step()
+
+        for channel in self.code_act_channels:
+            channel.enable_realtime = target_realtime
 
         decision_steps, terminal_steps = self.env.get_steps(self.behavior_name)
 
@@ -267,6 +281,8 @@ class ArkSubEnv(object):
 
         self.env.step()
 
+        for channel in self.code_act_channels:
+            channel.realtime_snapshot = None
         self.env.reset()
 
         self.env_info_mgr.task_prompt = self._get_task_prompt_after_reset()
@@ -302,8 +318,40 @@ class ArkSubEnv(object):
         env_id=None,
     ):
         self._transition_frames = {}
+        worker = getattr(self, '_realtime_worker', None)
+        if worker is not None:
+            return worker.reset(task_name=task_name, group_seed=group_seed, env_id=env_id)
         self.env_info_mgr.reset(task_name=task_name, group_seed=group_seed, env_id=env_id)
         EnvWrapper._validate_on_demand_video_config(self.env_info_mgr.env_config)
+        if execution_mode(self.env_info_mgr.env_config) == 'realtime':
+            validate_realtime_config(self.env_info_mgr.env_config)
+            self._realtime_worker = RealtimeWorker(
+                self._reset_owned, self._realtime_transport_step,
+                lambda: EnvWrapper.close_unity_env(self),
+                synchronous_step=self._step_sync,
+                timeout=max(150.0, self._get_unity_start_config()['timeout_wait_s'] + 30.0),
+            )
+            return self._realtime_worker.reset(prepared=True)
+        return self._reset_prepared()
+
+    def _reset_owned(self, task_name=None, group_seed=None, env_id=None, prepared=False):
+        if not prepared:
+            self.env_info_mgr.reset(task_name=task_name, group_seed=group_seed, env_id=env_id)
+        EnvWrapper._validate_on_demand_video_config(self.env_info_mgr.env_config)
+        validate_realtime_config(self.env_info_mgr.env_config)
+        obs, info = self._reset_prepared()
+        if execution_mode(self.env_info_mgr.env_config) == 'realtime':
+            self._attach_realtime_metadata(obs, info)
+            RealtimeWorker._require_protocol(info.get('realtime', {}))
+            self._delivered_realtime_metadata = deepcopy(info['realtime'])
+        else:
+            info['_realtime_worker_sync'] = True
+            self._delivered_realtime_metadata = None
+        return obs, info
+
+    def _reset_prepared(self):
+        for channel in getattr(self, 'code_act_channels', []):
+            channel.realtime_snapshot = None
 
         for attempt_index in range(2):
             try:
@@ -339,6 +387,21 @@ class ArkSubEnv(object):
             print(f"[ArkSubEnv] Failed to send env_params via raw_bytes: {e}")
 
     def step(self, code_act, info: Optional[Dict[str, Any]] = None):
+        worker = getattr(self, '_realtime_worker', None)
+        if worker is None:
+            return self._step_sync(code_act, info=info)
+        step_info = dict(info) if isinstance(info, dict) else {}
+        meta = self._delivered_realtime_metadata or {}
+        result = worker.step(
+            code_act,
+            expected_epoch=step_info.get('expected_epoch', meta.get('episode_epoch')),
+            observation_seq=step_info.get('observation_seq', meta.get('observation_seq')),
+            info=step_info,
+        )
+        self._delivered_realtime_metadata = deepcopy(result[3].get('realtime'))
+        return result
+
+    def _step_sync(self, code_act, info: Optional[Dict[str, Any]] = None):
         step_info = dict(info) if isinstance(info, dict) else {}
         self._transition_frames = {}
         env_cfg = getattr(getattr(self, 'env_info_mgr', None), 'env_config', None)
@@ -380,6 +443,80 @@ class ArkSubEnv(object):
             if pause_capture:
                 self._send_env_params_via_raw_bytes()
 
+        return self._read_step_result(
+            func_render_errors, step_info,
+            on_demand_video=on_demand_video, executed_actions=exec_code_act,
+        )
+
+    def _realtime_transport_step(self, command):
+        dummy_act = self.env_spec.action_spec.empty_action(self.env_num)
+        self.env.set_actions(self.behavior_name, dummy_act)
+        func_render_errors = {}
+        if command is None:
+            self.send_code_act(agent_id=-1, code_act={})
+        else:
+            actions = command['actions'] or {}
+            executable = {key: value for key, value in actions.items() if value is not None}
+            executable, func_render_errors = self._render_func_code_actions(executable, log_prefix='ArkSubEnv.realtime')
+            for ml_id, unity_id in self.ml_unity_id_map.items():
+                # An empty source is an explicit no-op command and still gets
+                # acknowledged, including malformed Func payloads.
+                self.code_act_channels[unity_id].send_realtime_action(command, executable.get(ml_id, ''))
+        self.env.step()
+        result = self._read_step_result(func_render_errors, {})
+        self._attach_realtime_metadata(
+            result[0], result[3], effective_done=result[2], effective_reward=result[1],
+        )
+        metadata = result[3].get('realtime', {})
+        if metadata.get('terminal'):
+            for ml_id in result[0]:
+                result[2][ml_id] = True
+                self.agent_done_dict[ml_id] = True
+                if metadata.get('truncated'):
+                    result[3]['truncated'][ml_id] = True
+            result[2]['__all__'] = True
+        return result
+
+    def _attach_realtime_metadata(self, obs, info, *, effective_done=None, effective_reward=None):
+        for ml_id, value in obs.items():
+            unity_id = self.ml_unity_id_map.get(ml_id)
+            if unity_id is None:
+                continue
+            metadata = deepcopy(self.code_act_channels[unity_id].realtime_snapshot)
+            if not metadata:
+                continue
+            if (effective_done or {}).get(ml_id) and not metadata.get('terminal'):
+                # A local Func rendering error can end an attempt before an
+                # executable action reaches Unity. The worker freezes at this
+                # effective terminal; preserve the raw Unity origin separately.
+                metadata['unity_terminal'] = False
+                metadata['terminal'] = True
+                metadata['terminal_origin'] = 'wrapper_script_error'
+                metadata['terminal_reward'] = float((effective_reward or {}).get(ml_id, -1.0))
+                metadata['truncated'] = bool((info.get('truncated') or {}).get(ml_id, False))
+            metadata['received_monotonic'] = time.monotonic()
+            value['realtime'] = metadata
+            # Expose the temporal reference to the model, even when observation
+            # dictionaries are later converted into chat messages.
+            clock_state = (
+                'The episode has terminated; the environment is frozen until reset. '
+                if metadata.get('terminal') else
+                'The environment continues running during inference. '
+            )
+            timing = (
+                '<realtime_context>\n'
+                f"Observation {metadata.get('observation_seq')} at simulation time "
+                f"{metadata.get('simulation_time')} seconds. "
+                f"{clock_state}"
+                'Action delays are measured from acceptance, not from this image. '
+                f"Last command status: {metadata.get('command_status')}.\n"
+                '</realtime_context>'
+            )
+            old = value.get('step_context')
+            value['step_context'] = (str(old) + '\n' if old else '') + timing
+            info['realtime'] = deepcopy(metadata)
+
+    def _read_step_result(self, func_render_errors, step_info, *, on_demand_video=False, executed_actions=None):
         decision_steps, terminal_steps = self.env.get_steps(self.behavior_name)
         next_obs_list = decision_steps.agent_id.tolist() + terminal_steps.agent_id.tolist()
         next_obs = self.get_empty_obs(agent_id_list=next_obs_list) if next_obs_list or not on_demand_video else {}
@@ -447,7 +584,7 @@ class ArkSubEnv(object):
 
         video_payloads = {ch.agent_id: ch.get_and_clear() for ch in self.image_channels}
         if on_demand_video:
-            self._transition_frames = self._collect_transition_frames(next_obs, video_payloads, exec_code_act, step_msgs)
+            self._transition_frames = self._collect_transition_frames(next_obs, video_payloads, executed_actions, step_msgs)
         else:
             self._attach_image_payloads_to_obs(next_obs, video_payloads)
 
@@ -461,6 +598,17 @@ class ArkSubEnv(object):
         frames = self._transition_frames
         self._transition_frames = {}
         return frames
+
+    def close_unity_env(self):
+        worker = getattr(self, '_realtime_worker', None)
+        if worker is not None and not worker.is_owner_thread:
+            worker.close()
+            self._realtime_worker = None
+            return
+        EnvWrapper.close_unity_env(self)
+
+    def close(self):
+        self.close_unity_env()
 
 
 def _preview_text(value, limit: int = 240) -> str:

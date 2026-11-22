@@ -1,4 +1,5 @@
 import uuid
+import json
 from typing import List, Tuple
 
 from mlagents_envs.side_channel.side_channel import (
@@ -24,16 +25,24 @@ class AgentRawBytesChannel(SideChannel):
     GUID strategy matches Unity side: base prefix + 12-hex agent id.
     """
 
-    def __init__(self, agent_id: int = 0) -> None:
+    def __init__(self, agent_id: int = 0, *, enable_realtime: bool = False) -> None:
         channel_uuid = AgentRawBytesChannel.get_agent_guid(agent_id)
         super().__init__(channel_uuid)
         self.agent_id = agent_id
         self.step_msgs: List[str] = []
         self.exec_flag: bool = False
         self.code_string: str = ""
+        self.realtime_snapshot = None
+        self.enable_realtime = enable_realtime
 
     def on_message_received(self, msg: IncomingMessage) -> None:
         raw = msg.get_raw_bytes()
+        if self.enable_realtime and raw.startswith(b'[realtime]'):
+            snapshot = json.loads(raw[len(b'[realtime]'):].decode('utf-8'))
+            if not isinstance(snapshot, dict):
+                raise ValueError('Invalid realtime snapshot payload')
+            self.realtime_snapshot = snapshot
+            return
         flag, text = self._parse_payload(raw)
         self.exec_flag = flag
         self.code_string = text
@@ -45,6 +54,13 @@ class AgentRawBytesChannel(SideChannel):
     def send_code_act(self, run_flag: bool, code_str: str) -> None:
         body = f"[code_act]{1 if run_flag else 0}:{code_str or ''}"
         self._send_payload("", body)
+
+    def send_realtime_action(self, command: dict, source: str) -> None:
+        payload = {key: command[key] for key in (
+            'protocol_version', 'episode_epoch', 'command_seq', 'observation_seq',
+        )}
+        payload['source'] = source
+        self._send_payload('[realtime_act]', json.dumps(payload, ensure_ascii=False, separators=(',', ':')))
 
     def clear_step_msgs(self) -> None:
         self.step_msgs = []
