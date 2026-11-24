@@ -245,7 +245,9 @@ class RealtimeWorker:
             raise ValueError('seconds must be a finite non-negative number') from exc
         if not math.isfinite(duration) or duration < 0:
             raise ValueError('seconds must be a finite non-negative number')
-        deadline = time.monotonic() + min(self._timeout, duration + 5.0)
+        # Camera exchange and physics can make simulation time slower than
+        # wall time. Use the existing owner wait bound for a stalled watch.
+        deadline = time.monotonic() + self._timeout
         with self._snapshots_changed:
             generation = self._observation_generation
             self._require_observable(generation)

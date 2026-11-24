@@ -49,7 +49,7 @@ obs, reward, done, info = env.step(actions, info={
 
 `observe_realtime` requires a realtime episode with `on_demand` enabled. It returns the raw camera observation map in `opened.obs`, the actual observation token in `opened.realtime`, and filtered visual products in `opened.transitions`. Use `seconds=0` for the latest camera sample. A positive value collects a forward interval of simulation time or stops at the episode's terminal observation, whichever comes first. The last view and sample timestamps report the actual interval observed. Each transition's attempt and step are labeled at the start of the read. The same camera, sampling, and video options are available as for `step_with_video`.
 
-The observation read submits no action, consumes no reward, and leaves the archive cursor and default action token unchanged. The simulation keeps running. A reset, close, or transport fault can interrupt a read. Clients that issue an action based on a specific live view can forward the token shown above to preserve its provenance.
+The observation read submits no action, consumes no reward, and leaves the archive cursor and default action token unchanged. The simulation keeps running. A reset, close, or transport fault can interrupt a read. The worker's existing wall-time wait limit applies when the requested simulation interval takes longer to arrive. Clients that issue an action based on a specific live view can forward the token shown above to preserve its provenance.
 
 ## SimpleAgent frame selection
 
