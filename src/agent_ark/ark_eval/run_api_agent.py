@@ -24,6 +24,7 @@ from agent_ark.agent.agent_registry import (
 from agent_ark.ark_env import ArkEnv, ensure_runtime_pool_range, require_rollout_step_budget, resolve_runtime_sandbox_cfg
 from agent_ark.ark_env.ark_sub_env import _normalize_optional_path, _resolve_cli_mod_path
 from agent_ark.ark_env.direct_env import EnvInfoManager, EnvWrapper
+from agent_ark.ark_env.realtime import execution_mode
 from agent_ark.interaction import HookManager, HumanActionBroker, HumanInteractiveAgent, LocalViewerHook
 from agent_ark.interaction.serialization import observation_event_metadata, serialize_action_details, serialize_obs_map
 from .model_trace import capture_image_reference, referenced_image_assets
@@ -1132,7 +1133,10 @@ def _run_case_rollout(
     if on_demand_transitions:
         enable_transition_tools = getattr(agent, 'enable_transition_tools', None)
         if callable(enable_transition_tools):
-            enable_transition_tools()
+            if execution_mode(initial_env_cfg) == 'realtime':
+                enable_transition_tools(realtime=True)
+            else:
+                enable_transition_tools()
     resolved_max_attempts, max_steps_per_attempt, rollout_step_budget = require_rollout_step_budget(
         max_attempts=getattr(env, 'max_attempts', None),
         max_steps_per_attempt=getattr(env, 'max_steps_per_attempt', None),
@@ -1268,13 +1272,18 @@ def _run_case_rollout(
                 frames = take_transition_frames()
                 if frames:
                     if terminal and terminal_transition_records is not None:
-                        terminal_transition_records.extend({
-                            'turn_index': turn_idx,
-                            'agent_id': agent_id,
-                            'attempt': transition['attempt'],
-                            'step': transition['step'],
-                            'cameras': dict(transition['cameras']),
-                        } for agent_id, transition in frames.items())
+                        for agent_id, transition in frames.items():
+                            record = {
+                                'turn_index': turn_idx,
+                                'agent_id': agent_id,
+                                'attempt': transition['attempt'],
+                                'step': transition['step'],
+                                'cameras': dict(transition['cameras']),
+                            }
+                            if transition.get('kind') == 'realtime_window':
+                                record.update(kind=transition['kind'], timeline=transition['timeline'],
+                                              history_truncated=transition['history_truncated'])
+                            terminal_transition_records.append(record)
                     if callable(publish_transition_frames):
                         publish_transition_frames(frames, terminal=terminal)
                     elif not terminal and callable(queue_transition_frames):

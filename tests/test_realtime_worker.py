@@ -4,14 +4,23 @@ import numpy as np
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 from types import SimpleNamespace
 from copy import deepcopy
 from pathlib import Path
+from unittest.mock import patch
+
+from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 
-from agent_ark.ark_env.realtime import RealtimeWorker, execution_mode, validate_realtime_config, materialize_realtime_config
-from agent_ark.ark_env.direct_env import EnvInfoManager
+from agent_ark.ark_env.realtime import (
+    RealtimeWorker, _CameraSnapshot, _RealtimeWindow, _SnapshotHistory,
+    execution_mode, validate_realtime_config, materialize_realtime_config,
+)
+from agent_ark.ark_env.direct_env import EnvInfoManager, EnvWrapper
+from agent_ark.ark_env.transition_result import _VideoOptions, capture_transitions, encode_realtime_window
 from agent_ark.side_channels.agent_raw_bytes_channel import AgentRawBytesChannel
 
 
@@ -26,7 +35,7 @@ def realtime_config(**overrides):
 
 
 class FakeTransport:
-    def __init__(self, *, terminal_at=None, deferred_ack=False):
+    def __init__(self, *, terminal_at=None, deferred_ack=False, camera_size=None):
         self.owner_ids = []
         self.reset_count = 0
         self.tick_count = 0
@@ -34,6 +43,7 @@ class FakeTransport:
         self.commands = []
         self.terminal_at = terminal_at
         self.deferred_ack = deferred_ack
+        self.camera_size = camera_size
         self.pending = None
         self.closed = False
         self.mode = 'realtime'
@@ -44,7 +54,7 @@ class FakeTransport:
     def _owner(self):
         self.owner_ids.append(threading.get_ident())
 
-    def reset(self, *, mode='realtime', **kwargs):
+    def reset(self, *, mode='realtime', frame_history=False, **kwargs):
         self._owner()
         self.mode = mode
         self.reset_count += 1
@@ -54,7 +64,7 @@ class FakeTransport:
         self.pending = None
         if mode == 'sync':
             return {0: {}}, {'_realtime_worker_sync': True}
-        return self.result()[0], {'realtime': self.metadata()}
+        return self.result()[0], {'realtime': self.metadata(), '_realtime_worker_frame_history': frame_history}
 
     def metadata(self):
         return {
@@ -69,7 +79,13 @@ class FakeTransport:
 
     def result(self):
         meta = self.metadata()
-        return ({0: {'realtime': meta, 'step_msg': [f'tick-{self.tick_count}']}},
+        observation = {'realtime': meta, 'step_msg': [f'tick-{self.tick_count}']}
+        if self.camera_size:
+            observation['vis'] = [
+                [Image.new('RGB', self.camera_size, (self.tick_count % 256, camera, 0))]
+                for camera in range(2)
+            ]
+        return ({0: observation},
                 {0: -1.0 if meta['terminal'] else 0.25},
                 {0: meta['terminal'], '__all__': meta['terminal']},
                 {'truncated': {}, 'realtime': meta})
@@ -147,6 +163,203 @@ class RealtimeWorkerTest(unittest.TestCase):
         result = worker.step({0: 'action'})
         self.assertEqual(result[3]['realtime']['last_applied_command_seq'], 1)
         self.assertTrue(result[3]['realtime']['action_applied'])
+
+    def test_live_watch_is_forward_read_only_and_does_not_advance_the_window_start(self):
+        transport = FakeTransport(camera_size=(12, 10), deferred_ack=True)
+        worker = self.worker(transport)
+        reset_obs, reset_info = worker.reset(frame_history=True)
+        self.assertNotIn('_realtime_worker_frame_history', reset_info)
+        initial = reset_obs[0]['realtime']
+        peek_obs, peek_meta, peek_window = worker.observe(0)
+        self.assertEqual([item.sequence for item in peek_window.snapshots], [peek_meta['observation_seq']])
+        peek_obs[0]['vis'][0][0].putpixel((0, 0), (255, 255, 255))
+        self.assertEqual(peek_window.snapshots[0].images[0][2].getpixel((0, 0))[1], 0)
+
+        _, metadata, watched = worker.observe(0.35, expected_epoch=initial['episode_epoch'])
+        self.assertGreaterEqual(watched.snapshots[-1].time_seconds - watched.snapshots[0].time_seconds, 0.35)
+        self.assertEqual(watched.snapshots[-1].sequence, metadata['observation_seq'])
+        self.assertEqual(metadata['logical_actions'], 0)
+        self.assertEqual(transport.commands, [])
+
+        result, stepped = worker.step(
+            {0: 'action'}, observation_seq=initial['observation_seq'], include_window=True,
+        )
+        acknowledged = result[3]['realtime']
+        self.assertEqual(acknowledged['based_on_observation_seq'], initial['observation_seq'])
+        self.assertTrue(acknowledged['action_applied'])
+        self.assertEqual(result[1][0], 0.25 * acknowledged['observation_seq'])
+        self.assertEqual(stepped.snapshots[0].sequence, initial['observation_seq'] + 1)
+        self.assertEqual(stepped.snapshots[-1].sequence, acknowledged['observation_seq'])
+        self.assertLessEqual(metadata['observation_seq'], stepped.snapshots[-1].sequence)
+
+        archives = encode_realtime_window(stepped, {0: 7})
+        options = _VideoOptions.validate('frames', [1], 2, None, 2)
+        transition = capture_transitions({7: result[0][0]}, archives, attempt=1, step=1, options=options)[7]
+        self.assertEqual(transition.kind, 'realtime_window')
+        self.assertEqual(set(transition.frames), {1})
+        self.assertEqual(len(transition.frames[1]), len(transition.timeline[1]))
+        self.assertEqual(transition.timeline[1][-1]['simulation_time_seconds'], acknowledged['simulation_time'])
+        for frame, point in zip(transition.frames[1], transition.timeline[1]):
+            self.assertEqual(point['simulation_tick'], point['observation_seq'])
+            with Image.open(BytesIO(frame)) as image:
+                self.assertEqual(image.getpixel((0, 0)), (point['observation_seq'] % 256, 1, 0))
+
+    def test_long_inference_preserves_early_motion_and_terminal_at_native_dual_camera_size(self):
+        transport = FakeTransport(terminal_at=145, camera_size=(960, 720))
+        worker = self.worker(transport)
+        worker.reset(frame_history=True)
+        first, _ = worker.step({0: 'start motion'}, include_window=True)
+        acknowledged = first[3]['realtime']
+        self.assertTrue(transport.terminal_event.wait(4))
+        _, metadata, watched = worker.observe(1)
+        self.assertTrue(metadata['terminal'])
+        self.assertEqual(watched.snapshots[-1].sequence, 145)
+        result, window = worker.step({0: 'late action'}, include_window=True)
+        sequences = [item.sequence for item in window.snapshots]
+        self.assertGreaterEqual(len(sequences), 6)
+        self.assertLessEqual(len(sequences), 12)
+        self.assertEqual(sequences[0], acknowledged['observation_seq'] + 1)
+        self.assertTrue(any(sequences[0] < sequence <= sequences[0] + 8 for sequence in sequences))
+        self.assertEqual(sequences[-1], 145)
+        self.assertEqual(sequences, sorted(set(sequences)))
+        self.assertTrue(window.history_truncated)
+        self.assertTrue(result[2]['__all__'])
+        self.assertEqual(result[1][0], 0.25 * (144 - acknowledged['observation_seq']) - 1)
+        self.assertEqual(transport.logical_actions, 1)
+        self.assertLessEqual(worker._history.recent_bytes + worker._history.early_bytes, 64 * 1024 * 1024)
+        repeated, repeated_window = worker.step({}, include_window=True)
+        self.assertEqual(repeated[1], {})
+        self.assertEqual(repeated_window.snapshots, ())
+
+    def test_small_camera_tail_does_not_displace_the_early_samples(self):
+        history = _SnapshotHistory()
+        history.start_window(0, 0.0)
+        for sequence in range(1, 501):
+            history.append(_CameraSnapshot(sequence, sequence / 10, sequence, (), 128 * 128 * 4 * 2))
+        window = history.window(1, 500)
+        sequences = [snapshot.sequence for snapshot in window.snapshots]
+        self.assertEqual(sequences[0], 1)
+        self.assertEqual(sequences[-1], 500)
+        self.assertGreaterEqual(sum(seq <= 80 for seq in sequences), 4)
+        self.assertGreaterEqual(sum(seq >= 380 for seq in sequences), 4)
+        self.assertEqual(sequences, sorted(set(sequences)))
+        self.assertTrue(window.history_truncated)
+
+    def test_png_budget_preserves_noisy_native_dual_camera_endpoints_and_timeline(self):
+        pixels = np.random.default_rng(0).integers(0, 256, (2, 720, 960, 3), dtype=np.uint8)
+        images = tuple((0, camera, Image.fromarray(pixels[camera])) for camera in range(2))
+        snapshots = tuple(
+            _CameraSnapshot(sequence, sequence / 10, sequence, images, 960 * 720 * 4 * 2)
+            for sequence in range(1, 10)
+        )
+        archive = encode_realtime_window(_RealtimeWindow(snapshots, False), {0: 7})[7]
+        self.assertTrue(archive['history_truncated'])
+        self.assertLessEqual(
+            sum(len(png) for camera in archive['cameras'].values() for png in camera), 28 * 1024 * 1024,
+        )
+        for camera, frames in archive['cameras'].items():
+            self.assertGreaterEqual(len(frames), 6)
+            self.assertLess(len(frames), len(snapshots))
+            sequences = [point['observation_seq'] for point in archive['timeline'][camera]]
+            self.assertEqual(sequences[0], 1)
+            self.assertEqual(sequences[-1], 9)
+            self.assertEqual(sequences, sorted(set(sequences)))
+            self.assertEqual(len(frames), len(sequences))
+
+    def test_png_image_limit_preserves_the_other_camera(self):
+        pixels = np.random.default_rng(0).integers(0, 256, (64, 64, 3), dtype=np.uint8)
+        images = ((0, 0, Image.fromarray(pixels)), (0, 1, Image.new('RGB', (64, 64))))
+        snapshot = _CameraSnapshot(1, 0.1, 1, images, 64 * 64 * 4 * 2)
+        with patch('agent_ark.ark_env.transition_result._MAX_REALTIME_FRAME_BYTES', 2048):
+            archives = encode_realtime_window(_RealtimeWindow((snapshot,), False), {0: 7})
+            oversized_view = encode_realtime_window(
+                _RealtimeWindow((snapshot,), False), {0: 7}, (0,),
+                observed={0: {'vis': [[images[0][2]], [images[1][2]]]}},
+            )[7]
+        self.assertEqual(set(archives[7]['cameras']), {1})
+        self.assertEqual(set(archives[7]['timeline']), {1})
+        self.assertTrue(archives[7]['history_truncated'])
+        self.assertEqual(oversized_view['cameras'], {})
+        self.assertTrue(oversized_view['history_truncated'])
+
+    def test_in_flight_watch_stops_on_reset_close_or_transport_fault(self):
+        for interruption in ('reset', 'close', 'fault'):
+            with self.subTest(interruption=interruption):
+                fail = threading.Event()
+                waiting = threading.Event()
+                transport = FakeTransport(camera_size=(12, 10))
+
+                def tick(command):
+                    if fail.is_set():
+                        raise RuntimeError('transport disconnected')
+                    return transport.tick(command)
+
+                worker = RealtimeWorker(transport.reset, tick, transport.close, timeout=2)
+                try:
+                    initial, _ = worker.reset(frame_history=True)
+                    old_epoch = initial[0]['realtime']['episode_epoch']
+                    wait = worker._snapshots_changed.wait
+
+                    def mark_waiting(timeout):
+                        waiting.set()
+                        return wait(timeout)
+
+                    with patch.object(worker._snapshots_changed, 'wait', side_effect=mark_waiting):
+                        with ThreadPoolExecutor(max_workers=1) as pool:
+                            watch = pool.submit(worker.observe, 30, expected_epoch=old_epoch)
+                            self.assertTrue(waiting.wait(1))
+                            if interruption == 'fault':
+                                fail.set()
+                                expected = 'owner failed during observation'
+                            else:
+                                getattr(worker, interruption)()
+                                expected = 'interrupted by reset or close'
+                            with self.assertRaisesRegex(RuntimeError, expected):
+                                watch.result(timeout=1)
+                finally:
+                    worker.close()
+
+    def test_live_watch_validates_duration_and_epoch_and_requires_opt_in(self):
+        worker = self.worker(FakeTransport())
+        worker.reset()
+        with self.assertRaisesRegex(RuntimeError, 'video_frame_selection=on_demand'):
+            worker.observe(0)
+        _, info = worker.reset(frame_history=True)
+        for value in (-1, None, float('nan'), float('inf'), True, '1', 10**400):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, 'finite non-negative number'):
+                    worker.observe(value)
+        with self.assertRaisesRegex(ValueError, 'stale realtime observation'):
+            worker.observe(0, expected_epoch='old')
+        _, meta, window = worker.observe(0, expected_epoch=info['realtime']['episode_epoch'], capture_frames=False)
+        self.assertEqual(meta['episode_epoch'], info['realtime']['episode_epoch'])
+        self.assertIsNone(window)
+
+    def test_live_watch_timeout_leaves_the_owner_usable(self):
+        transport = FakeTransport(camera_size=(12, 10))
+
+        def frozen_clock(command):
+            result = transport.tick(command)
+            result[3]['realtime']['simulation_time'] = 0.0
+            return result
+
+        worker = RealtimeWorker(transport.reset, frozen_clock, transport.close, timeout=0.15)
+        self.addCleanup(worker.close)
+        worker.reset(frame_history=True)
+        with self.assertRaisesRegex(TimeoutError, 'interval did not elapse'):
+            worker.observe(0.1)
+        self.assertTrue(worker.step({0: 'action'})[3]['realtime']['action_applied'])
+
+    def test_live_watch_returns_early_with_terminal_snapshot(self):
+        transport = FakeTransport(terminal_at=5, camera_size=(12, 10))
+        worker = self.worker(transport)
+        worker.reset(frame_history=True)
+        _, meta, window = worker.observe(30)
+        self.assertTrue(meta['terminal'])
+        self.assertEqual(meta['simulation_time'], 0.5)
+        self.assertEqual(window.snapshots[-1].sequence, 5)
+        self.assertEqual(transport.logical_actions, 0)
+        self.assertEqual(worker.step({})[1], {0: 0.0})
 
     def test_terminal_during_inference_latches_rewards_and_rejects_late_action(self):
         transport = FakeTransport(terminal_at=4)
@@ -273,6 +486,17 @@ class RealtimeWorkerTest(unittest.TestCase):
 
 
 class RealtimeConfigTest(unittest.TestCase):
+    def test_realtime_on_demand_preserves_stock_transport_and_requires_zero_capture_interval(self):
+        config = realtime_config(capture_interval=0, env_wrapper_cfg={'video_frame_selection': 'on_demand'})
+        payload = EnvWrapper._build_unity_env_params_payload(config)
+        self.assertEqual(payload['capture_interval'], 0)
+        self.assertTrue(EnvWrapper._on_demand_video_enabled(config))
+        self.assertFalse(EnvWrapper._sync_on_demand_video_enabled(config))
+        for invalid in (None, True, False, 0.0, '0', -1, 1):
+            with self.subTest(interval=invalid):
+                with self.assertRaisesRegex(ValueError, 'requires integer capture_interval=0'):
+                    EnvWrapper._build_unity_env_params_payload(dict(config, capture_interval=invalid))
+
     def test_local_func_render_error_terminal_keeps_effective_clock_and_messages_consistent(self):
         from agent_ark.ark_env.ark_sub_env import ArkSubEnv
         from agent_ark.ark_env.ark_env import ArkRolloutContext

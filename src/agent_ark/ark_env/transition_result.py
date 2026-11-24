@@ -1,4 +1,4 @@
-"""Opt-in, caller-owned observation products for one synchronous action step."""
+"""Opt-in, caller-owned camera observations and video products."""
 
 from __future__ import annotations
 
@@ -6,7 +6,9 @@ import os
 import shutil
 import struct
 import subprocess
-from dataclasses import dataclass, field
+from collections import deque
+from dataclasses import dataclass, field, replace
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -14,15 +16,28 @@ from typing import Any, Sequence
 
 from PIL.Image import Image
 
+from .realtime import _RealtimeWindow
+
 
 _MAX_MP4_BYTES = 8 * 1024 * 1024
 _MAX_ENCODE_PIXELS = 128 * 1024 * 1024
 _MAX_FRAME_DIMENSION = 4096
 _ENCODE_TIMEOUT_SECONDS = 15
+# Leave space for the timeline in the supplemental workspace record.
+_MAX_REALTIME_PNG_BYTES = 28 * 1024 * 1024
+_MAX_REALTIME_FRAME_BYTES = 5 * 1024 * 1024
+_MAX_REALTIME_PNG_FILES = 1023
 
 
 class _EncodingFailure(Exception):
     pass
+
+
+class _RealtimePngBuffer(BytesIO):
+    def write(self, data):
+        if self.tell() + len(data) > _MAX_REALTIME_FRAME_BYTES:
+            raise _EncodingFailure('png_byte_limit')
+        return super().write(data)
 
 
 @dataclass(frozen=True)
@@ -36,6 +51,9 @@ class ActionTransition:
     mp4: dict[int, bytes] = field(default_factory=dict)
     playback_fps: float | None = None
     video_errors: dict[int, str] = field(default_factory=dict)
+    kind: str | None = None
+    timeline: dict[int, tuple[dict[str, int | float], ...]] = field(default_factory=dict)
+    history_truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -47,6 +65,89 @@ class VideoStepResult:
     done: dict[Any, bool]
     info: dict[str, Any]
     transitions: dict[int, ActionTransition]
+
+
+@dataclass(frozen=True)
+class RealtimeObservationResult:
+    """Latest raw observations, their realtime token, and optional camera footage."""
+
+    obs: dict[int, dict]
+    realtime: dict[str, Any]
+    transitions: dict[int, ActionTransition]
+
+
+def encode_realtime_window(
+    window: _RealtimeWindow,
+    agent_ids: dict[int, int],
+    camera_ids: tuple[int, ...] | None = None,
+    *,
+    observed: dict[int, dict] | None = None,
+) -> dict[int, dict]:
+    """Encode retained camera references off the Unity owner thread."""
+    remaining_bytes = _MAX_REALTIME_PNG_BYTES
+    remaining_files = _MAX_REALTIME_PNG_FILES
+    truncated = window.history_truncated
+    encoded = []
+    candidates = deque(window.snapshots)
+    latest_first = True
+    while candidates:
+        # Give terminal/latest the first claim on the budget, then balance the
+        # remaining samples between early motion and the most recent motion.
+        snapshot = candidates.pop() if latest_first else candidates.popleft()
+        latest_first = not latest_first
+        bundle = []
+        size = 0
+        for ml_id, camera, image in snapshot.images:
+            if camera_ids is not None and camera not in camera_ids:
+                continue
+            try:
+                with _RealtimePngBuffer() as output:
+                    image.copy().save(output, format='PNG', compress_level=1)
+                    png = output.getvalue()
+            except _EncodingFailure:
+                truncated = True
+                continue
+            if size + len(png) > remaining_bytes or len(bundle) >= remaining_files:
+                truncated = True
+                if encoded:
+                    # Keep cameras together on subsequent samples. For a very
+                    # large latest sample, return the cameras which do fit.
+                    bundle = []
+                    break
+                continue
+            bundle.append((ml_id, camera, png))
+            size += len(png)
+        if bundle:
+            encoded.append((snapshot, bundle))
+            remaining_bytes -= size
+            remaining_files -= len(bundle)
+
+    def empty_archive():
+        return {
+            'cameras': {}, 'kind': 'realtime_window', 'timeline': {},
+            'history_truncated': truncated,
+        }
+
+    archives = {}
+    if truncated:
+        archives = {
+            int(agent_ids.get(ml_id, ml_id)): empty_archive()
+            for ml_id, obs in (observed or {}).items() if any(obs.get('vis') or [])
+        }
+    for snapshot, bundle in sorted(encoded, key=lambda pair: pair[0].sequence):
+        for ml_id, camera, png in bundle:
+            uid = int(agent_ids.get(ml_id, ml_id))
+            archive = archives.setdefault(uid, empty_archive())
+            archive['cameras'].setdefault(camera, []).append(png)
+            archive['timeline'].setdefault(camera, []).append({
+                'observation_seq': snapshot.sequence,
+                'simulation_time_seconds': snapshot.time_seconds,
+                'simulation_tick': snapshot.tick,
+            })
+    for archive in archives.values():
+        for key in ('cameras', 'timeline'):
+            archive[key] = {camera: tuple(values) for camera, values in archive[key].items()}
+    return archives
 
 
 def _find_ffmpeg() -> str:
@@ -101,7 +202,7 @@ class _VideoOptions:
         )
 
 
-def _sample_frames(frames: tuple[bytes, ...], stride: int) -> tuple[bytes, ...]:
+def _sample_frames(frames: tuple, stride: int) -> tuple:
     sampled = frames[::stride]
     if frames and (len(frames) - 1) % stride:
         return (*sampled, frames[-1])
@@ -115,6 +216,8 @@ def capture_transitions(
     attempt: int,
     step: int,
     options: _VideoOptions,
+    default_kind: str | None = None,
+    history_truncated: bool = False,
 ) -> dict[int, ActionTransition]:
     transitions = {}
     for agent_id, observation in observations.items():
@@ -123,12 +226,23 @@ def capture_transitions(
             continue
         selected = options.camera_ids if options.camera_ids is not None else range(len(cameras))
         last = {camera: cameras[camera][-1].copy() for camera in selected if camera < len(cameras) and cameras[camera]}
-        archive = archives.get(agent_id, {}).get('cameras', {})
+        record = archives.get(agent_id, {})
+        archive = record.get('cameras', {})
         frames = {
             camera: _sample_frames(archive[camera], options.frame_stride)
             for camera in selected if camera in archive
         } if options.video != 'none' else {}
-        transitions[agent_id] = ActionTransition(attempt, step, last, frames)
+        timeline = record.get('timeline', {})
+        sampled_timeline = {
+            camera: _sample_frames(timeline[camera], options.frame_stride)
+            for camera in frames if camera in timeline
+        }
+        transitions[agent_id] = ActionTransition(
+            attempt, step, last, frames,
+            kind=record.get('kind', default_kind),
+            timeline=sampled_timeline,
+            history_truncated=record.get('history_truncated', history_truncated),
+        )
     return transitions
 
 
@@ -197,8 +311,9 @@ def encode_transitions(transitions: dict[int, ActionTransition], options: _Video
                 errors[camera] = str(error)
             except OSError:
                 errors[camera] = 'encoder_failed'
-        encoded[agent_id] = ActionTransition(
-            transition.attempt, transition.step, transition.last,
-            transition.frames if options.video == 'both' else {}, mp4, options.playback_fps, errors,
+        encoded[agent_id] = replace(
+            transition,
+            frames=transition.frames if options.video == 'both' else {},
+            mp4=mp4, playback_fps=options.playback_fps, video_errors=errors,
         )
     return encoded

@@ -1641,7 +1641,7 @@ class EnvWrapper(object):
 
     def _transport_requires_recreation(self):
         env_cfg = getattr(getattr(self, 'env_info_mgr', None), 'env_config', None)
-        return EnvWrapper._on_demand_video_enabled(env_cfg) != getattr(self, '_last_on_demand_transport', False)
+        return EnvWrapper._sync_on_demand_video_enabled(env_cfg) != getattr(self, '_last_on_demand_transport', False)
 
     @staticmethod
     def _can_bind_tcp_port(port: int, host: str = '127.0.0.1') -> bool:
@@ -1731,7 +1731,7 @@ class EnvWrapper(object):
         )
 
     def start_unity_env(self):
-        on_demand_transport = EnvWrapper._on_demand_video_enabled(self.env_info_mgr.env_config)
+        on_demand_transport = EnvWrapper._sync_on_demand_video_enabled(self.env_info_mgr.env_config)
         environment_class = _OnDemandUnityEnvironment if on_demand_transport else UnityEnvironment
         ### side channels
         # 1. 内置EngineConfigurationChannel
@@ -2062,8 +2062,21 @@ class EnvWrapper(object):
         return EnvWrapper._configured_video_frame_selection(env_cfg) == 'on_demand'
 
     @staticmethod
+    def _sync_on_demand_video_enabled(env_cfg: dict) -> bool:
+        return EnvWrapper._on_demand_video_enabled(env_cfg) and execution_mode(env_cfg) == 'sync'
+
+    @staticmethod
     def _validate_on_demand_video_config(env_cfg: dict) -> None:
         if not EnvWrapper._on_demand_video_enabled(env_cfg):
+            return
+        if env_cfg.get('execution_mode') == 'realtime':
+            if str(env_cfg.get('obs_mode', 'decision')).lower() not in ('decision', '0'):
+                raise ValueError('realtime on_demand requires obs_mode=decision')
+            interval = env_cfg.get('capture_interval')
+            if type(interval) is not int or interval != 0:
+                raise ValueError('realtime on_demand requires integer capture_interval=0')
+            if EnvWrapper._get_initial_observation_cfg(env_cfg)['enabled']:
+                raise ValueError('realtime on_demand requires initial_observation warmup to be disabled')
             return
         if not EnvWrapper._obs_mode_is_video(env_cfg):
             raise ValueError('env_wrapper_cfg.video_frame_selection=on_demand requires obs_mode=video')
@@ -2477,7 +2490,7 @@ class EnvWrapper(object):
 
     def step(self, code_act, info={}):
         env_cfg = getattr(getattr(self, 'env_info_mgr', None), 'env_config', None)
-        on_demand_video = EnvWrapper._on_demand_video_enabled(env_cfg)
+        on_demand_video = EnvWrapper._sync_on_demand_video_enabled(env_cfg)
         dummy_act = self.env_spec.action_spec.empty_action(len(code_act))
         self.env.set_actions(self.behavior_name, dummy_act)
 

@@ -16,6 +16,7 @@ from mlagents_envs.side_channel.raw_bytes_channel import RawBytesChannel
 
 from agent_ark.ark_env.direct_env import EnvInfoManager, EnvWrapper, _OnDemandUnityEnvironment, _SharedXvfbManager
 from agent_ark.ark_env.realtime import RealtimeWorker, execution_mode, validate_realtime_config
+from agent_ark.ark_env.transition_result import encode_realtime_window
 
 
 class ArkSubEnv(object):
@@ -94,7 +95,7 @@ class ArkSubEnv(object):
         self._delivered_realtime_metadata = None
 
     def start_unity_env(self):
-        on_demand_transport = EnvWrapper._on_demand_video_enabled(self.env_info_mgr.env_config)
+        on_demand_transport = EnvWrapper._sync_on_demand_video_enabled(self.env_info_mgr.env_config)
         environment_class = _OnDemandUnityEnvironment if on_demand_transport else UnityEnvironment
         self.engine_channel = EngineConfigurationChannel()
         self.env_channel = EnvironmentParametersChannel()
@@ -344,6 +345,7 @@ class ArkSubEnv(object):
             self._attach_realtime_metadata(obs, info)
             RealtimeWorker._require_protocol(info.get('realtime', {}))
             self._delivered_realtime_metadata = deepcopy(info['realtime'])
+            info['_realtime_worker_frame_history'] = EnvWrapper._on_demand_video_enabled(self.env_info_mgr.env_config)
         else:
             info['_realtime_worker_sync'] = True
             self._delivered_realtime_metadata = None
@@ -390,22 +392,38 @@ class ArkSubEnv(object):
         worker = getattr(self, '_realtime_worker', None)
         if worker is None:
             return self._step_sync(code_act, info=info)
+        self._transition_frames = {}
         step_info = dict(info) if isinstance(info, dict) else {}
         meta = self._delivered_realtime_metadata or {}
-        result = worker.step(
+        result, window = worker.step(
             code_act,
             expected_epoch=step_info.get('expected_epoch', meta.get('episode_epoch')),
             observation_seq=step_info.get('observation_seq', meta.get('observation_seq')),
             info=step_info,
+            include_window=True,
         )
         self._delivered_realtime_metadata = deepcopy(result[3].get('realtime'))
+        if window is not None:
+            self._transition_frames = encode_realtime_window(window, self.ml_unity_id_map, observed=result[0])
         return result
+
+    def _observe_realtime(self, seconds, *, expected_epoch, options):
+        worker = getattr(self, '_realtime_worker', None)
+        if worker is None:
+            raise RuntimeError('observe_realtime requires an active realtime episode')
+        agent_ids = dict(self.ml_unity_id_map)
+        obs, metadata, window = worker.observe(
+            seconds, expected_epoch=expected_epoch, capture_frames=options.video != 'none',
+        )
+        observations = {int(agent_ids.get(ml_id, ml_id)): value for ml_id, value in obs.items()}
+        archive = encode_realtime_window(window, agent_ids, options.camera_ids, observed=obs) if window is not None else {}
+        return observations, metadata, archive, window.history_truncated if window is not None else False
 
     def _step_sync(self, code_act, info: Optional[Dict[str, Any]] = None):
         step_info = dict(info) if isinstance(info, dict) else {}
         self._transition_frames = {}
         env_cfg = getattr(getattr(self, 'env_info_mgr', None), 'env_config', None)
-        on_demand_video = EnvWrapper._on_demand_video_enabled(env_cfg)
+        on_demand_video = EnvWrapper._sync_on_demand_video_enabled(env_cfg)
         requested_agent_ids = list(code_act)
         exec_code_act = {k: v for k, v in code_act.items() if v is not None}
         action_count = len(code_act)
@@ -584,7 +602,12 @@ class ArkSubEnv(object):
 
         video_payloads = {ch.agent_id: ch.get_and_clear() for ch in self.image_channels}
         if on_demand_video:
-            self._transition_frames = self._collect_transition_frames(next_obs, video_payloads, executed_actions, step_msgs)
+            self._transition_frames = {
+                uid: {'cameras': cameras}
+                for uid, cameras in self._collect_transition_frames(
+                    next_obs, video_payloads, executed_actions, step_msgs,
+                ).items()
+            }
         else:
             self._attach_image_payloads_to_obs(next_obs, video_payloads)
 
@@ -594,7 +617,7 @@ class ArkSubEnv(object):
         next_obs = self.post_process_obs(next_obs)
         return next_obs, reward, done, step_info
 
-    def _take_transition_frames(self) -> dict[int, dict[int, tuple[bytes, ...]]]:
+    def _take_transition_frames(self) -> dict[int, dict]:
         frames = self._transition_frames
         self._transition_frames = {}
         return frames

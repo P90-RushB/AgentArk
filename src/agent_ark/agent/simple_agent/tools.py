@@ -380,7 +380,7 @@ class FileWorkspace(ToolRegistry):
     MAX_SUPPLEMENTAL_BYTES = 32 * 1024 * 1024
 
     def __init__(self, work_directory: str | Path, *, limits: ToolLimits | None = None,
-                 transition_tools: bool = False) -> None:
+                 transition_tools: bool = False, realtime_transitions: bool = False) -> None:
         super().__init__(limits=limits)
         self._work_directory = Path(work_directory)
         self._root: Path | None = None
@@ -425,7 +425,7 @@ class FileWorkspace(ToolRegistry):
                       'If listed, example: view_image({"path":"records/turn-000001/images/0000.png"}).',
                       {"path": path}, self._image)
         if transition_tools:
-            self.register(transition_view_spec(), self._view_transition)
+            self.register(transition_view_spec(realtime=realtime_transitions), self._view_transition)
         self._builtin("write_note",
                       "Create or replace your UTF-8 model memory at notes/<name>, one filename with no nested directories. "
                       "Notes are your interpretations, not environment facts; records/ is immutable. Example: "

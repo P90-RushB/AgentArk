@@ -71,6 +71,44 @@ def result_parts(request, call_id):
     return next(message.parts for message in request.messages if message.role == "tool" and message.tool_call_id == call_id)
 
 
+def test_realtime_windows_use_the_same_records_with_selected_simulation_times(tmp_path):
+    backend = ModelStub()
+    agent = make_agent(backend, tmp_path)
+    first, second = (png(red) for red in range(1, 3))
+    samples = (
+        {"observation_seq": 8, "simulation_time_seconds": 1.2, "simulation_tick": 60},
+        {"observation_seq": 9, "simulation_time_seconds": 1.46, "simulation_tick": 73},
+    )
+    record_id = "transition-a000001-s000001"
+    try:
+        agent.enable_transition_tools(realtime=True)
+        agent.forward(observation("Initial."))
+        realtime_tool = next(spec for spec in backend.requests[-1].tools if spec.name == "view_transition")
+        assert "simulation keeps running" in realtime_tool.description
+        agent.publish_transition_frames({0: {
+            **clip(1, 1, {0: (first, second)}),
+            "kind": "realtime_window",
+            "timeline": {0: samples},
+            "history_truncated": True,
+        }})
+        agent.forward(observation("Observation after first action."))
+        assert "Realtime observation window reported at attempt 1, step 1" in text(backend.requests[-1])
+        assert "The window contains a limited sample" in text(backend.requests[-1])
+        assert not image_data(backend.requests[-1])
+        backend.rounds.append((tool("older-window", "view_transition", record_id=record_id,
+                                    indices=[2], format="frames"),))
+        agent.forward(observation("Next observation."))
+        meta, image = result_parts(backend.requests[-1], "older-window")
+        metadata = json.loads(meta.text)
+        assert metadata["kind"] == "realtime_window" and metadata["history_truncated"] is True
+        assert metadata["selected"] == [{
+            "camera_id": 0, "frame": 2, "path": f"records/{record_id}/camera-0000/0002.png", **samples[1],
+        }]
+        assert image.data == second
+    finally:
+        agent.close()
+
+
 def test_native_workspace_retrieves_current_and_earlier_transitions_across_auto_reset(tmp_path):
     backend = ModelStub()
     agent = make_agent(backend, tmp_path)

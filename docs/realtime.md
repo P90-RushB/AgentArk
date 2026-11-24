@@ -27,8 +27,10 @@ one-timescale execution, and no initial-observation warmup. Unsupported settings
 fail explicitly. Existing synchronous tasks and their action transport retain
 their previous behavior. The legacy `direct_env.EnvWrapper` supports sync only;
 use `ArkEnv` or `ArkSubEnv` for realtime tasks.
-[On-demand transition archives](evaluation-guide.md) remain available for
-synchronous video tasks.
+Set `capture_interval: 0` and
+`env_wrapper_cfg.video_frame_selection: on_demand` to retain actual realtime
+camera samples and open them through the existing SimpleAgent record tools.
+[On-demand frame selection](transition-observations.md)
 
 ## Run a synchronous video task in realtime
 
@@ -54,7 +56,7 @@ env_cfg:
       transport_interval_seconds: 0.1
       max_episode_sim_seconds: 120
     env_wrapper_cfg:
-      video_frame_selection: decision_only
+      video_frame_selection: on_demand
       initial_observation:
         enabled: false
 eval:
@@ -108,10 +110,16 @@ automatically. Realtime metadata is retained even when `only_return_messages`
 is enabled. Each model-visible observation also includes a simulation timestamp
 and a reminder that the world continues running during inference.
 
+When realtime sampling is enabled, `env.observe_realtime(seconds=...)` can
+collect camera samples while the simulation runs. Use a zero duration for the
+latest view or a positive duration for a forward interval of simulation time.
+This call submits no action and leaves reward delivery to `step()`.
+[Python interface](transition-observations.md#live-realtime-observation)
+
 Only one foreground caller may use an environment's reset/step/close API at a
 time. A background worker exclusively owns Unity communication, maintains the
-latest image snapshot, and accumulates rewards and bounded feedback until the
-foreground consumes them. A communication tick does not consume a model action
+latest image snapshot and optional camera history, and accumulates rewards and
+bounded feedback until the foreground consumes them. A communication tick does not consume a model action
 or advance task RNG. `step()` waits until its command has been processed, or
 returns a terminal result that occurred before the command could be applied.
 Command acceptance does not mean that a trajectory has completed.

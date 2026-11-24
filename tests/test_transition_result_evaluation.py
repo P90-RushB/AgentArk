@@ -62,8 +62,8 @@ class Agent:
     def reset(self):
         self.events = ['reset']
 
-    def enable_transition_tools(self):
-        self.events.append('transition tools enabled')
+    def enable_transition_tools(self, *, realtime=False):
+        self.events.append('realtime frame tools enabled' if realtime else 'transition tools enabled')
 
     def forward_with_details(self, obs):
         assert all(sorted(item) == ['step_msg'] for item in obs.values())
@@ -134,6 +134,32 @@ def test_terminal_clip_saves_for_agents_without_publication_and_is_independent_o
     assert _terminal_transition_archive(image_cfg, None) is None
     for cfg in (no_images_cfg, no_prefix_cfg):
         assert 'terminal_transition_records' not in maybe_save_eval_trajectory(eval_cfg=cfg, **opts)
+
+
+def test_realtime_terminal_archive_retains_sample_times(tmp_path):
+    class RealtimeEnv(Env):
+        def __init__(self):
+            super().__init__('truncated')
+            self._selected_env_cfg.update(execution_mode='realtime', obs_mode='decision', capture_interval=0)
+
+        def step(self, actions, info):
+            result = super().step(actions, info)
+            self.frames[0].update(kind='realtime_window', history_truncated=False, timeline={
+                1: ({'observation_seq': 17, 'simulation_time_seconds': 4.2, 'simulation_tick': 210},),
+            })
+            return result
+
+    env, agent, archive = RealtimeEnv(), Agent(), []
+    writer = TrajectoryJsonlWriter(str(tmp_path / 'trajectories.jsonl'))
+    result = evaluate_case(env, runtime(agent), CASE, terminal_transition_records=archive)
+    maybe_save_eval_trajectory(env=env, result=result, case=CASE, model_runtime=runtime(agent), writer=writer,
+                               eval_cfg={'trajectory_save': {'include_images': True}},
+                               terminal_transition_records=archive)
+    assert agent.events == ['reset', 'realtime frame tools enabled', 'forward', ('publish', 1, True)]
+    saved, = load_trajectory_records(str(writer.path))[0]['terminal_transition_records']
+    assert saved['kind'] == 'realtime_window' and saved['history_truncated'] is False
+    assert saved['timeline'] == {'1': list(archive[0]['timeline'][1])}
+    assert saved['cameras']['1'] == [make_png((20, 1, 2))]
 
 
 def test_terminal_feedback_uses_transition_tools_only_for_opt_in_tasks():

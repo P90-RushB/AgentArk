@@ -26,6 +26,7 @@ from .encoding import api_chat_messages, chat_messages, tool_declarations
 from .models import ModelResponseError, SubmissionResponseError, SummaryResponseError
 from .runtime import SimpleRuntime, SimpleRuntimeConfig
 from .tools import FileWorkspace, RecordSnapshot, ToolLimits, ToolRegistry
+from .transition_tools import TIMELINE_FILE, realtime_timeline_file
 from .types import (
     AgentInputIdentity, AgentLimitError, AgentRequest, AgentReuseError, ImagePart, Message, ModelCompletion,
     ModelRequest, ModelUsage, NativeAssistantState, TextPart, ToolCall,
@@ -538,6 +539,7 @@ class SimpleAgent(BaseAgent):
         self._case_id = uuid.uuid4().hex
         self._states: dict[Any, _AgentState] = {}
         self._transition_tools_enabled = False
+        self._realtime_transitions = False
         self._pending_transitions: dict[int, _TransitionRecord] = {}
         self._terminal_transitions: dict[int, _TransitionRecord] = {}
         self.last_trace_by_agent: dict = {}
@@ -552,7 +554,8 @@ class SimpleAgent(BaseAgent):
                 parent.mkdir(parents=True, exist_ok=True)
                 directory = TemporaryDirectory(prefix="agentark-simple-case-", dir=parent)
                 workspace = FileWorkspace(directory.name, limits=self.tool_limits,
-                                          transition_tools=self._transition_tools_enabled)
+                                          transition_tools=self._transition_tools_enabled,
+                                          realtime_transitions=self._realtime_transitions)
                 registry = workspace
             elif self._tool_setup is not None:
                 registry = ToolRegistry(limits=self.tool_limits)
@@ -700,12 +703,13 @@ class SimpleAgent(BaseAgent):
                 out[agent_idx] = chat_messages(pins + previous + dynamic)
             return out
 
-    def enable_transition_tools(self) -> None:
+    def enable_transition_tools(self, *, realtime: bool = False) -> None:
         """Enable batch process-frame tools before an on-demand case's first decision."""
         with self._lock:
             if self._states or self._closed:
                 raise AgentReuseError("enable transition tools before the first decision")
             self._transition_tools_enabled = self.tools_enabled
+            self._realtime_transitions = realtime and self.tools_enabled
 
     def queue_transition_frames(self, records: Mapping[int, Mapping[str, Any]]) -> None:
         """Stage the latest step's optional clips for the next real decisions."""
@@ -727,7 +731,7 @@ class SimpleAgent(BaseAgent):
                     remaining -= size
 
     def publish_transition_frames(self, records: Mapping[int, Mapping[str, Any]], *, terminal: bool = False) -> None:
-        """Archive each action under its producing identity, including the terminal action."""
+        """Archive each window under its producing identity, including the last window."""
         with self._lock:
             self.queue_transition_frames(records)
             for agent_idx, transition in tuple(self._pending_transitions.items()):
@@ -769,6 +773,22 @@ class SimpleAgent(BaseAgent):
                 files.append((f"camera-{camera:04d}/{index:04d}.png", image))
         if not files:
             return None
+        realtime = record.get("kind") == "realtime_window"
+        description = f"Action transition frames from attempt {attempt}, step {step}. "
+        if realtime:
+            try:
+                timeline = realtime_timeline_file(cameras, record.get("timeline"), record.get("history_truncated"))
+            except ValueError:
+                return None
+            if (len(files) + 1 > file_bound or len(timeline) > self.tool_limits.max_record_file_bytes
+                    or total + len(timeline) > bound):
+                return None
+            files.append((TIMELINE_FILE, timeline))
+            total += len(timeline)
+            description = (f"Realtime observation window reported at attempt {attempt}, step {step}. "
+                           "Samples can show earlier commands and motion during inference. ")
+            if record["history_truncated"]:
+                description += "The window contains a limited sample of the elapsed interval. "
         record_id = f"transition-a{attempt:06d}-s{step:06d}"
         snapshot = RecordSnapshot(record_id, tuple(files))
         inspect = (f'Use view_transition with record_id "{record_id}" to sample multiple frames or cameras '
@@ -776,7 +796,7 @@ class SimpleAgent(BaseAgent):
                    if self._transition_tools_enabled else
                    f'Use list_files with path "records/{record_id}", then view_image to inspect selected PNGs. ')
         index = Message.text("user", (
-            f"Action transition frames from attempt {attempt}, step {step}. "
+            description
             + inspect +
             f"Frame counts by camera ID: {', '.join(counts)}. "
             "Frame names start at 0001.png and follow chronological order within each camera. "
@@ -967,10 +987,13 @@ class SimpleAgent(BaseAgent):
                 terminal = (Message("user", parts + tuple(
                     self._image(image["url"]) for image in serialize_images(final_obs.get("vis")))),)
             transition = self._terminal_transitions.get(agent_idx)
+            review_frames = ("You may use them here, including the last realtime observation window when indexed. "
+                             if self._realtime_transitions else
+                             "You may use them here, including the final action's process frames when indexed. ")
             instructions = Message.text("system", (
                 CodexAgent._PLAYER_FEEDBACK_PROMPT + "\n\n"
                 "The declared read-only tools provide access solely to your own public interaction images. "
-                "You may use them here, including the final action's process frames when indexed. "
+                + review_frames +
                 "There is no action or reset tool. Read the motion if it helps explain the result, "
                 "and distinguish observed evidence from any inference."
             ))
@@ -1046,6 +1069,7 @@ class SimpleAgent(BaseAgent):
                     state.directory.cleanup()
             self._states.clear()
             self._transition_tools_enabled = False
+            self._realtime_transitions = False
             self._pending_transitions.clear()
             self._terminal_transitions.clear()
             self._case_id = uuid.uuid4().hex

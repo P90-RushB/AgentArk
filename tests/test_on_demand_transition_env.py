@@ -441,7 +441,7 @@ class OnDemandTransitionEnvTest(unittest.TestCase):
                     EnvWrapper._build_unity_env_params_payload(effective)
         self.assertEqual(EnvWrapper._build_unity_env_params_payload(dict(config, capture_interval=2))['capture_interval'], 2)
 
-    def test_on_demand_rejects_warmup_and_realtime_before_unity_reset(self):
+    def test_on_demand_rejects_warmup_and_realtime_video_mode_before_unity_reset(self):
         env, sub = self.make_env()
         config = sub.env_info_mgr.env_config
         config['env_wrapper_cfg']['initial_observation'] = {'enabled': True}
@@ -450,7 +450,7 @@ class OnDemandTransitionEnvTest(unittest.TestCase):
                 env.reset(task_name='video_task')
             config['env_wrapper_cfg']['initial_observation']['enabled'] = False
             config['execution_mode'] = 'realtime'
-            with self.assertRaisesRegex(ValueError, 'requires execution_mode=sync'):
+            with self.assertRaisesRegex(ValueError, 'requires obs_mode=decision'):
                 env.reset(task_name='video_task')
             prepare.assert_not_called()
 
