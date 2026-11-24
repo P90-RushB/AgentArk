@@ -93,6 +93,10 @@ def build_evaluation_identity(config: Mapping[str, Any]) -> dict[str, Any]:
         from agent_ark.agent.simple_agent.runtime import SimpleRuntimeConfig
         from agent_ark.agent.simple_agent.tools import ToolLimits
 
+        feedback = config.get('player_feedback')
+        if provider == 'codex' and isinstance(feedback, Mapping) and feedback.get('transition_review') is True:
+            fields['transition_review'] = True
+
         options = config.get('simple_agent', {})
         options = options if isinstance(options, Mapping) else {}
         context = options.get('context', {})

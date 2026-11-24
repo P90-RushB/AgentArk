@@ -1,6 +1,7 @@
 import io
 import json
 import struct
+import subprocess
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -15,6 +16,7 @@ from PIL import Image
 from agent_ark.ark_env.ark_env import ArkEnv
 from agent_ark.ark_env.ark_sub_env import ArkSubEnv
 from agent_ark.ark_env.direct_env import EnvWrapper, _OnDemandFrameCommunicator, _OnDemandUnityEnvironment
+from agent_ark.ark_env.transition_result import _find_ffmpeg
 
 
 def png(level):
@@ -280,6 +282,148 @@ class OnDemandTransitionEnvTest(unittest.TestCase):
         valid_step()
         env.close()
         self.assertEqual(env.take_transition_frames(), {})
+
+    def test_step_with_video_has_actual_terminal_images_before_auto_reset(self):
+        env, sub = self.make_env()
+        frames = [png(value) for value in range(15, 20)]
+        sub.env.results.append(([], [101, 202], {
+            0: image_message(0, {0: frames, 1: frames}),
+        }, {}))
+        exchange = sub.env.step
+
+        def terminal_with_nonzero_images():
+            exchange()
+            sub.env.current[1].obs[0][:] = 0.5
+            sub.env.current[1].obs[1][:] = 0.75
+
+        with patch.object(sub.env, 'step', side_effect=terminal_with_nonzero_images) as engine_step:
+            result = env.step_with_video({0: 'source text'}, camera_ids=[1, 0], frame_stride=3)
+        engine_step.assert_called_once_with()
+        self.assertEqual(sub.env.results, [])
+        self.assertTrue(result.info['attempt']['auto_reset'])
+        self.assertFalse(result.done['__all__'])
+        self.assertEqual(result.reward[0], 1)
+        transition = result.transitions[0]
+        self.assertEqual((transition.attempt, transition.step), (1, 1))
+        self.assertEqual(list(transition.last), [1, 0])
+        self.assertEqual(list(transition.frames), [1, 0])
+        self.assertEqual(transition.frames[0], (frames[0], frames[3], frames[-1]))
+        self.assertEqual(transition.last[0].getpixel((0, 0)), (127, 127, 127))
+        self.assertEqual(transition.last[1].getpixel((0, 0)), (191, 191, 191))
+        self.assertEqual(result.obs[0]['vis'][0][-1].getpixel((0, 0)), (0, 0, 0))
+        self.assertEqual(result.transitions[1].frames, {})
+        raw = env.take_transition_frames()
+        self.assertEqual(raw[0]['cameras'][0], tuple(frames))
+        raw[0]['cameras'].clear()
+        env.reset(task_name='video_task')
+        self.assertEqual(transition.frames[0], (frames[0], frames[3], frames[-1]))
+
+    def test_step_with_video_returns_owned_last_when_action_is_rejected(self):
+        env, sub = self.make_env()
+        sub.env.results.append(([101, 202], [], {0: image_message(0, {0: [png(5)]})}, {
+            0: '[compile] invalid source',
+        }))
+        result = env.step_with_video({0: 'rejected source'}, video='none', camera_ids=[0])
+        transition = result.transitions[0]
+        self.assertEqual(transition.frames, {})
+        self.assertEqual(transition.mp4, {})
+        transition.last[0].putpixel((0, 0), (255, 0, 0))
+        self.assertEqual(result.obs[0]['vis'][0][-1].getpixel((0, 0)), (0, 0, 0))
+        self.assertEqual(env.take_transition_frames(), {})
+
+    def test_step_with_video_keeps_fresh_final_images_for_done_on_script_error(self):
+        env, sub = self.make_env()
+        sub.env_info_mgr.env_config['done_on_script_error'] = True
+        sub.env.results.append(([101, 202], [], {0: image_message(0, {0: [png(5)]})}, {
+            0: '[compile] invalid source',
+        }))
+        result = env.step_with_video({0: 'rejected source'}, camera_ids=[0])
+        self.assertTrue(result.obs[0]['skip_infer'])
+        self.assertEqual(list(result.transitions[0].last), [0])
+        self.assertEqual(result.transitions[0].frames, {})
+        self.assertEqual(env.take_transition_frames(), {})
+
+        sub.env.results.append(([101, 202], [], {}, {}))
+        result = env.step_with_video({1: 'valid source'}, camera_ids=[0])
+        self.assertNotIn(0, result.transitions)
+        self.assertIn(1, result.transitions)
+
+    def test_step_with_video_validates_options_before_unity_step(self):
+        env, sub = self.make_env()
+        for options in (
+            {'video': 'jpeg'}, {'camera_ids': {0}}, {'camera_ids': [0, 0]}, {'camera_ids': [2]},
+            {'camera_ids': [True]}, {'frame_stride': False}, {'frame_stride': 0}, {'playback_fps': 12},
+            {'video': 'mp4', 'playback_fps': float('nan')}, {'video': 'mp4', 'playback_fps': 61},
+        ):
+            with self.subTest(options=options), patch.object(sub.env, 'step') as engine_step:
+                with self.assertRaises(ValueError):
+                    env.step_with_video({0: 'source text'}, **options)
+                engine_step.assert_not_called()
+        with (
+            patch.object(sub.env, 'step') as engine_step,
+            patch('agent_ark.ark_env.transition_result.shutil.which', return_value=None),
+        ):
+            with self.assertRaisesRegex(RuntimeError, 'requires ffmpeg'):
+                env.step_with_video({0: 'source text'}, video='mp4')
+            engine_step.assert_not_called()
+
+    def test_step_with_video_preserves_legacy_visuals_and_reports_clip_encoder_errors(self):
+        env, sub = self.make_env(mode='decision_only')
+        sub.env.results.append(([101, 202], [], {0: image_message(0, {0: [png(9)]})}, {}))
+        result = env.step_with_video({0: 'source text'})
+        self.assertEqual([len(camera) for camera in result.obs[0]['vis']], [1, 1])
+        self.assertEqual(len(result.transitions[0].last), 2)
+        self.assertEqual(result.transitions[0].frames, {})
+        self.assertEqual(env.take_transition_frames(), {})
+
+        env, sub = self.make_env(mode='transition_only')
+        with patch.object(sub.env, 'step') as engine_step:
+            with self.assertRaisesRegex(ValueError, 'actual final decision images'):
+                env.step_with_video({0: 'source text'})
+            engine_step.assert_not_called()
+
+        env, sub = self.make_env()
+        frame = png(10)
+        sub.env.results.append(([101, 202], [], {0: image_message(0, {0: [frame]})}, {}))
+        with (
+            patch('agent_ark.ark_env.transition_result._find_ffmpeg', return_value='ffmpeg-test'),
+            patch('agent_ark.ark_env.transition_result._encode_mp4', side_effect=subprocess.TimeoutExpired('ffmpeg-test', 1)),
+        ):
+            result = env.step_with_video({0: 'source text'}, video='both', playback_fps=8)
+        self.assertFalse(result.done['__all__'])
+        self.assertEqual(result.transitions[0].frames, {0: (frame,)})
+        self.assertEqual(result.transitions[0].playback_fps, 8)
+        self.assertEqual(result.transitions[0].video_errors, {0: 'encode_timeout'})
+        self.assertEqual(result.transitions[0].mp4, {})
+
+    def test_step_with_video_mp4_contains_frames_in_order(self):
+        try:
+            ffmpeg = _find_ffmpeg()
+        except RuntimeError:
+            self.skipTest('optional FFmpeg executable is unavailable')
+        encoders = subprocess.check_output([ffmpeg, '-hide_banner', '-encoders'], stderr=subprocess.DEVNULL, timeout=5)
+        if b'libx264' not in encoders:
+            self.skipTest('optional FFmpeg executable does not have libx264')
+
+        env, sub = self.make_env()
+        frames = [png(value) for value in (40, 80, 120)]
+        sub.env.results.append(([101, 202], [], {0: image_message(0, {1: frames})}, {}))
+        result = env.step_with_video({0: 'source text'}, video='mp4', camera_ids=[1], playback_fps=8)
+        transition = result.transitions[0]
+        self.assertEqual(transition.video_errors, {})
+        self.assertEqual(transition.frames, {})
+        self.assertEqual(transition.playback_fps, 8)
+        self.assertEqual(list(transition.mp4), [1])
+        rgb = subprocess.run(
+            [ffmpeg, '-hide_banner', '-loglevel', 'error', '-f', 'mp4', '-i', 'pipe:0',
+             '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'],
+            input=transition.mp4[1], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=5,
+        ).stdout
+        frame_bytes = 4 * 2 * 3  # The encoder pads odd widths for yuv420p.
+        reds = list(rgb[::frame_bytes])
+        self.assertEqual(len(rgb), 3 * frame_bytes)
+        self.assertLess(reds[0], reds[1])
+        self.assertLess(reds[1], reds[2])
 
     def test_on_demand_requires_video_mode(self):
         with self.assertRaisesRegex(ValueError, 'requires obs_mode=video'):

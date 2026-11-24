@@ -3,7 +3,7 @@ import hashlib
 import os
 import uuid
 from copy import deepcopy
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Sequence
 
 from agent_ark.ark_env.ark_sub_env import (
     ArkSubEnv,
@@ -19,8 +19,9 @@ from agent_ark.ark_env.coordination import (
 )
 from agent_ark.ark_env.attempt_initial_images import load_attempt_initial_images
 from . import derive_rollout_step_budget, resolve_max_steps_per_attempt
-from agent_ark.ark_env.direct_env import EnvInfoManager
+from agent_ark.ark_env.direct_env import EnvInfoManager, EnvWrapper
 from agent_ark.ark_env.context_manager import HistoryContext, MessageContext
+from agent_ark.ark_env.transition_result import VideoStepResult, _VideoOptions, capture_transitions, encode_transitions
 from agent_ark.interaction.hooks import ensure_hook_manager
 from agent_ark.interaction.serialization import serialize_action_details, serialize_obs_map
 
@@ -1056,6 +1057,51 @@ class ArkEnv(object):
         return frames
 
     def step(self, code_act: Dict[int, Any], info: Optional[Dict[str, Any]] = None):
+        return self._step(code_act, info)
+
+    def step_with_video(
+        self,
+        code_act: Dict[int, Any],
+        info: Optional[Dict[str, Any]] = None,
+        *,
+        video: str = 'frames',
+        camera_ids: Sequence[int] | None = None,
+        frame_stride: int = 1,
+        playback_fps: float | None = None,
+    ) -> VideoStepResult:
+        """Step once and return the action's actual final camera images and optional clips.
+
+        Clip options select from the task's synchronous on-demand PNG archive.
+        The final images belong to the action even when regular ``obs`` contains
+        a new attempt's first view after auto-reset.
+        """
+        if not self.rollout_started:
+            raise RuntimeError('ArkEnv.reset must be called before step')
+        if (EnvWrapper._obs_mode_is_video(self._selected_env_cfg)
+                and EnvWrapper._get_video_frame_selection(self._selected_env_cfg) == 'transition_only'):
+            raise ValueError('step_with_video requires a mode that returns actual final decision images')
+
+        specs = getattr(getattr(self.sub_env, 'env_spec', None), 'observation_specs', None)
+        camera_count = sum(len(spec.shape) == 3 for spec in specs) if specs is not None else None
+        options = _VideoOptions.validate(video, camera_ids, frame_stride, playback_fps, camera_count)
+        transitions = {}
+
+        def capture(obs):
+            transitions.update(capture_transitions(
+                obs, self._transition_frames,
+                attempt=self.current_attempt_index, step=self._attempt_step, options=options,
+            ))
+
+        obs, reward, done, info = self._step(code_act, info, on_transition=capture)
+        return VideoStepResult(obs, reward, done, info, encode_transitions(transitions, options))
+
+    def _step(
+        self,
+        code_act: Dict[int, Any],
+        info: Optional[Dict[str, Any]],
+        *,
+        on_transition: Callable[[Dict[int, dict]], None] | None = None,
+    ):
         self._transition_frames = {}
         if not self.rollout_started:
             raise RuntimeError('ArkEnv.reset must be called before step')
@@ -1063,8 +1109,9 @@ class ArkEnv(object):
         unity_actions, subenv_actions = self._build_subenv_action(code_act or {})
         sub_next_obs, sub_reward, sub_done, sub_info = self.sub_env.step(subenv_actions, info=info)
         take_frames = getattr(self.sub_env, '_take_transition_frames', None)
-        if callable(take_frames):
+        if callable(take_frames) or on_transition is not None:
             self._attempt_step += 1
+        if callable(take_frames):
             self._transition_frames = {
                 unity_id: {'attempt': self.current_attempt_index, 'step': self._attempt_step, 'cameras': cameras}
                 for unity_id, cameras in take_frames().items()
@@ -1072,6 +1119,8 @@ class ArkEnv(object):
 
         ml_to_unity_id_map = {int(ml_id): int(unity_id) for ml_id, unity_id in (self.sub_env.ml_unity_id_map or {}).items()}
         next_obs_by_unity_id = self._obs_to_unity_id(sub_next_obs)
+        if on_transition is not None:
+            on_transition(next_obs_by_unity_id)
         reward_by_unity_id = self._mapping_to_unity_id(sub_reward, ml_to_unity_id_map)
         attempt_done_by_unity_id = self._mapping_to_unity_id(sub_done, ml_to_unity_id_map)
         sub_truncated_by_unity_id = self._mapping_to_unity_id((sub_info or {}).get('truncated', {}), ml_to_unity_id_map)

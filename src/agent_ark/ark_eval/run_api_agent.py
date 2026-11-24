@@ -23,7 +23,7 @@ from agent_ark.agent.agent_registry import (
 )
 from agent_ark.ark_env import ArkEnv, ensure_runtime_pool_range, require_rollout_step_budget, resolve_runtime_sandbox_cfg
 from agent_ark.ark_env.ark_sub_env import _normalize_optional_path, _resolve_cli_mod_path
-from agent_ark.ark_env.direct_env import EnvInfoManager
+from agent_ark.ark_env.direct_env import EnvInfoManager, EnvWrapper
 from agent_ark.interaction import HookManager, HumanActionBroker, HumanInteractiveAgent, LocalViewerHook
 from agent_ark.interaction.serialization import observation_event_metadata, serialize_action_details, serialize_obs_map
 from .model_trace import capture_image_reference, referenced_image_assets
@@ -116,17 +116,36 @@ def _normalize_player_feedback_cfg(value: Any) -> Dict[str, Any]:
     return {'enabled': _coerce_bool(value, default=False)}
 
 
+def _validate_transition_review(model_cfg: Dict[str, Any], feedback_cfg: Dict[str, Any]) -> None:
+    review = feedback_cfg.get('transition_review', False)
+    if type(review) is not bool:
+        raise ValueError('player_feedback.transition_review must be boolean')
+    if not review:
+        return
+    if not feedback_cfg['enabled']:
+        raise ValueError('player_feedback.transition_review requires player_feedback.enabled=true')
+    provider = str(model_cfg.get('provider', 'auto') or 'auto').strip().lower()
+    agent_type = str(model_cfg.get('agent_type', '') or '').strip().lower()
+    if provider != 'codex' or agent_type != 'simple':
+        raise ValueError('player_feedback.transition_review requires provider: codex and agent_type: simple')
+    simple_cfg = model_cfg.get('simple_agent', {})
+    tools = simple_cfg.get('tools', {}) if isinstance(simple_cfg, dict) else {}
+    if not isinstance(tools, dict) or tools.get('enabled') is not True:
+        raise ValueError('player_feedback.transition_review requires simple_agent.tools.enabled=true')
+
+
 def validate_player_feedback_eval_contract(
     model_cfgs: List[Dict[str, Any]],
     eval_cfg: Dict[str, Any],
     hooks_cfg: Dict[str, Any] | None = None,
 ) -> None:
-    enabled = any(
-        isinstance(model_cfg, dict)
-        and _normalize_player_feedback_cfg(model_cfg.get('player_feedback', None)).get('enabled', False)
-        for model_cfg in (model_cfgs or [])
-    )
-    if not enabled:
+    feedback_cfgs = []
+    for model_cfg in model_cfgs or []:
+        if isinstance(model_cfg, dict):
+            feedback_cfg = _normalize_player_feedback_cfg(model_cfg.get('player_feedback'))
+            _validate_transition_review(model_cfg, feedback_cfg)
+            feedback_cfgs.append(feedback_cfg)
+    if not any(feedback_cfg['enabled'] for feedback_cfg in feedback_cfgs):
         return
 
     hooks_cfg = dict(hooks_cfg or {})
@@ -148,6 +167,8 @@ def validate_player_feedback_eval_contract(
             'Codex player_feedback requires eval.player_observation_modality '
             'to be multimodal or text'
         )
+    if observation_modality != 'multimodal' and any(cfg.get('transition_review') for cfg in feedback_cfgs):
+        raise ValueError('player_feedback.transition_review requires eval.player_observation_modality: multimodal')
     if (
         observation_modality == 'multimodal'
         and not _coerce_bool(save_cfg.get('include_images', True), default=True)
@@ -675,10 +696,11 @@ def build_model_runtimes(
 
         base_url = model_cfg.get('base_url', None)
         player_feedback_cfg = _normalize_player_feedback_cfg(model_cfg.get('player_feedback', None))
+        _validate_transition_review(model_cfg, player_feedback_cfg)
         if player_feedback_cfg.get('enabled', False) and provider != 'codex':
             raise ValueError('player_feedback is currently supported only with provider: codex')
         if provider == 'codex' and agent_spec.name == 'simple':
-            if player_feedback_cfg.get('enabled', False):
+            if player_feedback_cfg['enabled'] and not player_feedback_cfg.get('transition_review', False):
                 raise ValueError('SimpleAgent Codex backend does not implement CodexAgent player_feedback')
             if model_cfg.get('cwd', None) not in (None, ''):
                 raise ValueError('SimpleAgent Codex backend requires an isolated empty cwd')
@@ -1076,6 +1098,7 @@ def _run_case_rollout(
     hooks_cfg: Dict[str, Any] | None = None,
     phase: str = 'eval',
     include_final_obs: bool = False,
+    terminal_transition_records: List[Dict[str, Any]] | None = None,
     _completed_steps_limit: int | None = None,
 ) -> Dict[str, Any]:
     agent = model_runtime['agent']
@@ -1100,10 +1123,16 @@ def _run_case_rollout(
     agent.reset()
     take_transition_frames = getattr(env, 'take_transition_frames', None)
     queue_transition_frames = getattr(agent, 'queue_transition_frames', None)
+    publish_transition_frames = getattr(agent, 'publish_transition_frames', None)
 
     unity_id = pick_single_unity_agent(obs)
     initial_obs = obs[unity_id]
     initial_env_cfg = getattr(env, '_selected_env_cfg', None) or getattr(env.sub_env.env_info_mgr, 'env_config', {}) or {}
+    on_demand_transitions = EnvWrapper._on_demand_video_enabled(initial_env_cfg)
+    if on_demand_transitions:
+        enable_transition_tools = getattr(agent, 'enable_transition_tools', None)
+        if callable(enable_transition_tools):
+            enable_transition_tools()
     resolved_max_attempts, max_steps_per_attempt, rollout_step_budget = require_rollout_step_budget(
         max_attempts=getattr(env, 'max_attempts', None),
         max_steps_per_attempt=getattr(env, 'max_steps_per_attempt', None),
@@ -1124,8 +1153,9 @@ def _run_case_rollout(
     failed_turn: dict = {}
     failure_trace: dict = {}
     initial_attempt_index = int(start_attempt_index or (info.get('attempt', {}) or {}).get('index', 1))
+    turn_limit = rollout_step_budget if _completed_steps_limit is None else min(rollout_step_budget, _completed_steps_limit)
     try:
-        for turn_idx in range(rollout_step_budget if _completed_steps_limit is None else min(rollout_step_budget, _completed_steps_limit)):
+        for turn_idx in range(turn_limit):
             failed_turn = {'turn_index': int(turn_idx), 'phase': 'prepare_request', 'env_action_status': 'not_submitted'}
             failure_trace = {}
             request_messages = collect_step_messages(obs)
@@ -1233,12 +1263,24 @@ def _run_case_rollout(
             rollout_success = bool(rollout_info.get('success', False))
             rollout_truncated = bool(rollout_info.get('truncated', False))
             obs = next_obs
-            if rollout_success or rollout_truncated:
-                break
-            if callable(take_transition_frames) and callable(queue_transition_frames):
+            terminal = rollout_success or rollout_truncated or turn_idx + 1 == turn_limit
+            if callable(take_transition_frames) and (on_demand_transitions or (not terminal and callable(queue_transition_frames))):
                 frames = take_transition_frames()
                 if frames:
-                    queue_transition_frames(frames)
+                    if terminal and terminal_transition_records is not None:
+                        terminal_transition_records.extend({
+                            'turn_index': turn_idx,
+                            'agent_id': agent_id,
+                            'attempt': transition['attempt'],
+                            'step': transition['step'],
+                            'cameras': dict(transition['cameras']),
+                        } for agent_id, transition in frames.items())
+                    if callable(publish_transition_frames):
+                        publish_transition_frames(frames, terminal=terminal)
+                    elif not terminal and callable(queue_transition_frames):
+                        queue_transition_frames(frames)
+            if rollout_success or rollout_truncated:
+                break
     except Exception as exc:
         # Attach evidence to the original exception; callers still receive the
         # original type and stop-on-error behavior. No runtime/model retry occurs.
@@ -1324,6 +1366,7 @@ def evaluate_case(
     *,
     hook_manager: HookManager | None = None,
     hooks_cfg: Dict[str, Any] | None = None,
+    terminal_transition_records: List[Dict[str, Any]] | None = None,
     _completed_steps_limit: int | None = None,
 ) -> Dict[str, Any]:
     player_feedback_cfg = _normalize_player_feedback_cfg(model_runtime.get('player_feedback', None))
@@ -1337,6 +1380,7 @@ def evaluate_case(
         hooks_cfg=hooks_cfg,
         phase='eval',
         include_final_obs=player_feedback_enabled,
+        terminal_transition_records=terminal_transition_records,
         _completed_steps_limit=_completed_steps_limit,
     )
     attempt_summary = summarize_attempt_rewards(rollout['step_records'], rollout['reset_info'])
@@ -1348,7 +1392,13 @@ def evaluate_case(
 
     player_feedback = None
     if player_feedback_enabled:
-        collector = getattr(model_runtime.get('agent'), 'collect_player_feedback', None)
+        agent = model_runtime.get('agent')
+        collector = getattr(agent, 'collect_player_feedback', None)
+        if (player_feedback_cfg.get('transition_review') is True
+                and EnvWrapper._on_demand_video_enabled(rollout['final_env_cfg'])):
+            transition_collector = getattr(agent, 'collect_transition_feedback', None)
+            if callable(transition_collector):
+                collector = transition_collector
         if not callable(collector):
             player_feedback = {
                 'status': 'error',
@@ -1716,6 +1766,15 @@ def build_trajectory_writer(eval_cfg: Dict[str, Any]) -> TrajectoryJsonlWriter |
     return TrajectoryJsonlWriter(output_path, append=append)
 
 
+def _terminal_transition_archive(
+    eval_cfg: Dict[str, Any], writer: TrajectoryJsonlWriter | None,
+) -> List[Dict[str, Any]] | None:
+    save_cfg = _trajectory_cfg(eval_cfg, 'trajectory_save')
+    if writer is not None and _coerce_bool(save_cfg.get('include_images', True), default=True):
+        return []
+    return None
+
+
 def _trajectory_result_matches_condition(result: Dict[str, Any], save_cfg: Dict[str, Any]) -> bool:
     condition = str(save_cfg.get('condition', 'all') or 'all').strip().lower()
     threshold = float(save_cfg.get('reward_threshold', 0.0) or 0.0)
@@ -1740,6 +1799,7 @@ def maybe_save_eval_trajectory(
     model_runtime: Dict[str, Any],
     eval_cfg: Dict[str, Any],
     writer: TrajectoryJsonlWriter | None,
+    terminal_transition_records: List[Dict[str, Any]] | None = None,
 ) -> Dict[str, Any] | None:
     if writer is None or isinstance(result.get('partial_rollout'), dict):
         return None
@@ -1761,6 +1821,7 @@ def maybe_save_eval_trajectory(
         prefix_attempts=prefix_attempts,
         include_images=include_images,
         include_agent_trace=_coerce_bool(save_cfg.get('include_agent_trace', True), default=True),
+        terminal_transition_records=terminal_transition_records,
     )
     writer.write(record)
     result['trajectory'] = {
@@ -2021,12 +2082,14 @@ def main(args):
                 runtime_env_cfg['hooks'] = hooks_cfg
                 env = ArkEnv(runtime_env_cfg)
                 try:
+                    terminal_transition_records = _terminal_transition_archive(eval_cfg, trajectory_writer)
                     result = evaluate_case(
                         env=env,
                         model_runtime=model_runtime,
                         case=case,
                         hook_manager=hook_manager,
                         hooks_cfg=hooks_cfg,
+                        terminal_transition_records=terminal_transition_records,
                     )
                     maybe_save_eval_trajectory(
                         env=env,
@@ -2035,6 +2098,7 @@ def main(args):
                         model_runtime=model_runtime,
                         eval_cfg=eval_cfg,
                         writer=trajectory_writer,
+                        terminal_transition_records=terminal_transition_records,
                     )
                 except Exception as e:
                     result = build_error_result(model_runtime, case, e)

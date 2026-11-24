@@ -223,3 +223,89 @@ def test_ordinary_turns_can_reclaim_all_shared_record_capacity(tmp_path):
         assert set(workspace._records) == {"turn-000001", "turn-000002", "turn-000003"}
     finally:
         agent.close()
+
+
+def test_batch_sampling_is_opt_in_and_keeps_native_order_and_quota(tmp_path):
+    backend = ModelStub()
+    agent = make_agent(backend, tmp_path)
+    record = "transition-a000001-s000001"
+    first = tuple(png(red) for red in range(1, 5))
+    second = tuple(png(red) for red in range(5, 9))
+    try:
+        agent.enable_transition_tools()
+        agent.forward(observation("Initial."))
+        assert "view_transition" in {spec.name for spec in backend.requests[-1].tools}
+        agent.publish_transition_frames({0: clip(1, 1, {0: first, 1: second})})
+        assert record in agent._states[0].workspace._records
+        backend.rounds.extend([
+            (tool("native", "view_transition", record_id=record, camera_ids=[1, 0],
+                  indices=[4, 1], format="frames"),),
+            (tool("exhausted", "view_transition", record_id=record),),
+        ])
+        agent.forward(observation("First result."))
+        request = backend.requests[-1]
+        parts = result_parts(request, "native")
+        assert [part.data for part in parts if isinstance(part, ImagePart)] == [
+            second[0], first[0], second[3], first[3]]
+        assert not any(isinstance(part, ImagePart) for part in result_parts(request, "exhausted"))
+        assert "exhausted" in result_parts(request, "exhausted")[0].text
+
+        backend.rounds.append((tool("sheet", "view_transition", record_id=record, samples=3),))
+        agent.forward(observation("Another result."))
+        parts = result_parts(backend.requests[-1], "sheet")
+        assert [row["frame"] for row in json.loads(parts[0].text)["selected"]] == [1, 1, 2, 2, 4, 4]
+        with Image.open(BytesIO(parts[1].data)) as sheet:
+            assert sheet.width == 960 and sheet.height == 1134
+
+        agent.reset()
+        agent.forward(observation("A different, legacy task."))
+        assert "view_transition" not in {spec.name for spec in backend.requests[-1].tools}
+    finally:
+        agent.close()
+
+
+@pytest.mark.parametrize("suppressed_decision", [False, True])
+def test_terminal_clip_survives_full_regular_quota_and_is_reviewable(tmp_path, suppressed_decision):
+    record = "transition-a000001-s000001"
+    final_frame = png(10)
+    feedback = {
+        "summary": "The final image was available.",
+        "information_reveal_assessment": {"classification": "complete_initially",
+                                          "evidence": "Saw the image.", "attempts_considered": [1]},
+        "task_defects": [], "non_defect_observations": [], "uncertainties": [],
+    }
+
+    class ReviewStub(ModelStub):
+        async def complete(self, request):
+            if any(spec.name == "submit_action" for spec in request.tools):
+                return await super().complete(request)
+            self.requests.append(request)
+            assert "submit_action" not in {spec.name for spec in request.tools}
+            if not image_data(request, role="tool"):
+                assert record in text(request)
+                return ModelCompletion("", tool_calls=(tool(
+                    "read-final", "view_transition", record_id=record, format="frames"),))
+            return ModelCompletion("<player_feedback>" + json.dumps(feedback) + "</player_feedback>")
+
+    backend = ReviewStub()
+    agent = make_agent(backend, tmp_path, limits={"max_records": 1})
+    try:
+        agent.enable_transition_tools()
+        agent.forward(observation("Initial."))
+        state = agent._states[0]
+        agent.publish_transition_frames({0: clip(1, 1, {0: (final_frame,)})}, terminal=True)
+        assert set(state.workspace._records) == {"turn-000001", record}
+        assert not agent._pending_transitions
+        before = state.runtime.working_snapshot
+        terminal = ({"skip_infer": True, "step_msg": "The final action failed.",
+                     "vis": [[Image.new("RGB", (1, 1), (11, 0, 0))]]}
+                    if suppressed_decision else observation("Final.", image=png(11))[0])
+        value = agent.collect_transition_feedback(terminal, agent_idx=0)
+        assert value["status"] == "ok" and value["terminal_record_id"] == record
+        assert value["record_reads"][0]["success"]
+        assert image_data(backend.requests[-1], role="tool") == [final_frame]
+        assert len(image_data(backend.requests[-1], role="user")) == 1
+        assert state.turn == 1
+        assert state.runtime.working_snapshot == before
+    finally:
+        agent.close()

@@ -537,7 +537,9 @@ class SimpleAgent(BaseAgent):
         self._run_id = uuid.uuid4().hex
         self._case_id = uuid.uuid4().hex
         self._states: dict[Any, _AgentState] = {}
+        self._transition_tools_enabled = False
         self._pending_transitions: dict[int, _TransitionRecord] = {}
+        self._terminal_transitions: dict[int, _TransitionRecord] = {}
         self.last_trace_by_agent: dict = {}
 
     def _state(self, agent_idx: Any) -> _AgentState:
@@ -549,7 +551,8 @@ class SimpleAgent(BaseAgent):
                 parent = Path(self.tools_config["workspace_parent"])
                 parent.mkdir(parents=True, exist_ok=True)
                 directory = TemporaryDirectory(prefix="agentark-simple-case-", dir=parent)
-                workspace = FileWorkspace(directory.name, limits=self.tool_limits)
+                workspace = FileWorkspace(directory.name, limits=self.tool_limits,
+                                          transition_tools=self._transition_tools_enabled)
                 registry = workspace
             elif self._tool_setup is not None:
                 registry = ToolRegistry(limits=self.tool_limits)
@@ -697,6 +700,13 @@ class SimpleAgent(BaseAgent):
                 out[agent_idx] = chat_messages(pins + previous + dynamic)
             return out
 
+    def enable_transition_tools(self) -> None:
+        """Enable batch process-frame tools before an on-demand case's first decision."""
+        with self._lock:
+            if self._states or self._closed:
+                raise AgentReuseError("enable transition tools before the first decision")
+            self._transition_tools_enabled = self.tools_enabled
+
     def queue_transition_frames(self, records: Mapping[int, Mapping[str, Any]]) -> None:
         """Stage the latest step's optional clips for the next real decisions."""
         with self._lock:
@@ -715,6 +725,21 @@ class SimpleAgent(BaseAgent):
                     transition, size = staged
                     self._pending_transitions[agent_idx] = transition
                     remaining -= size
+
+    def publish_transition_frames(self, records: Mapping[int, Mapping[str, Any]], *, terminal: bool = False) -> None:
+        """Archive each action under its producing identity, including the terminal action."""
+        with self._lock:
+            self.queue_transition_frames(records)
+            for agent_idx, transition in tuple(self._pending_transitions.items()):
+                workspace = self._states[agent_idx].workspace
+                try:
+                    workspace.publish(transition.snapshot, transition.source, supplemental=True, terminal=terminal)
+                except (AgentLimitError, AgentReuseError):
+                    self._pending_transitions.pop(agent_idx)
+                    continue
+                if terminal:
+                    self._terminal_transitions[agent_idx] = transition
+                    self._pending_transitions.pop(agent_idx)
 
     def _transition_record(self, source: AgentInputIdentity, record: Mapping[str, Any], bound: int) -> tuple[_TransitionRecord, int] | None:
         attempt, step, cameras = record.get("attempt"), record.get("step"), record.get("cameras")
@@ -746,9 +771,13 @@ class SimpleAgent(BaseAgent):
             return None
         record_id = f"transition-a{attempt:06d}-s{step:06d}"
         snapshot = RecordSnapshot(record_id, tuple(files))
+        inspect = (f'Use view_transition with record_id "{record_id}" to sample multiple frames or cameras '
+                   "in one contact sheet, or request selected original images. "
+                   if self._transition_tools_enabled else
+                   f'Use list_files with path "records/{record_id}", then view_image to inspect selected PNGs. ')
         index = Message.text("user", (
             f"Action transition frames from attempt {attempt}, step {step}. "
-            f'Use list_files with path "records/{record_id}", then view_image to inspect selected PNGs. '
+            + inspect +
             f"Frame counts by camera ID: {', '.join(counts)}. "
             "Frame names start at 0001.png and follow chronological order within each camera. "
             "Older transition records may expire; list_files shows available paths."
@@ -917,6 +946,91 @@ class SimpleAgent(BaseAgent):
     def forward(self, obs: dict) -> dict:
         return {agent_idx: value["action"] for agent_idx, value in self.forward_with_details(obs).items()}
 
+    def collect_transition_feedback(self, final_obs: dict, *, agent_idx: int) -> dict:
+        """Optional read-only playtest reflection, with no environment action tools."""
+        from ...interaction.serialization import serialize_images
+        from ..codex_agent import CodexAgent
+
+        with self._lock:
+            state = self._states.get(agent_idx)
+            if (not self._transition_tools_enabled or state is None or state.workspace is None
+                    or state.last_identity is None or self._loop is None):
+                return {"status": "error", "error_type": "TransitionFeedbackUnavailable",
+                        "error": "an experienced on-demand player with read-only tools is required"}
+            if final_obs.get("messages"):
+                _, _, terminal, _, _ = self._prepare(agent_idx, final_obs, preview=True)
+            else:
+                # A terminal script error may deliberately suppress another decision.
+                # Its public step message and fresh camera views still support review.
+                step_message = final_obs.get("step_msg")
+                parts = (TextPart(step_message if isinstance(step_message, str) else "The rollout ended."),)
+                terminal = (Message("user", parts + tuple(
+                    self._image(image["url"]) for image in serialize_images(final_obs.get("vis")))),)
+            transition = self._terminal_transitions.get(agent_idx)
+            instructions = Message.text("system", (
+                CodexAgent._PLAYER_FEEDBACK_PROMPT + "\n\n"
+                "The declared read-only tools provide access solely to your own public interaction images. "
+                "You may use them here, including the final action's process frames when indexed. "
+                "There is no action or reset tool. Read the motion if it helps explain the result, "
+                "and distinguish observed evidence from any inference."
+            ))
+            recent = state.runtime.working_snapshot
+            ending = terminal
+            if transition is not None:
+                ending += (transition.index,)
+            ending += (instructions,)
+            last_view = next((message for message in reversed(recent) if message.role == "user"
+                              and any(isinstance(part, ImagePart) for part in message.parts)), None)
+            concise = state.pins + ((last_view,) if last_view else ()) + (
+                Message.text("assistant", state.last_final or ""),) + ending
+            workspace = state.workspace
+            allowed = tuple(spec for spec in workspace.specs
+                            if spec.name in ("list_files", "view_image", "view_transition"))
+            session = workspace.begin(AgentRequest(state.last_identity, ending, "carry"))
+
+            async def review():
+                context = recent + ending
+                reads, usages, exchange = [], [], ()
+                names = {spec.name for spec in allowed}
+                rounds = min(4, self.tool_limits.max_model_rounds)
+                for index in range(rounds):
+                    if not state.runtime._fits(context):
+                        context = concise + exchange
+                    if not state.runtime._fits(context):
+                        return {"status": "context_limit", "report": None, "record_reads": reads}
+                    tools = allowed if index + 1 < rounds else ()
+                    purpose = "action" if tools else "summary"
+                    completion = await self._backend.complete(ModelRequest(
+                        context, purpose=purpose, tools=tools, max_output_tokens=4096))
+                    usages.append(completion.usage)
+                    if not completion.tool_calls:
+                        report, error = CodexAgent._parse_player_feedback(completion.text)
+                        result = {"status": "ok" if report is not None else "unparsed", "report": report,
+                                  "assistant_raw": completion.text, "usage": _total_usage(usages),
+                                  "method": "simple_read_only_transition_feedback", "record_reads": reads,
+                                  "terminal_record_id": transition.snapshot.record_id if transition else None}
+                        if error:
+                            result["parse_error"] = error
+                        return result
+                    if not tools or any(call.name not in names for call in completion.tool_calls):
+                        raise ModelResponseError("feedback requested an unavailable read-only tool")
+                    reply = (Message("assistant", (TextPart(completion.text),), completion.tool_calls,
+                                     native_assistant=completion.native_assistant),)
+                    for call in completion.tool_calls:
+                        result = workspace.execute(call, session)
+                        reads.append({"name": call.name, "success": result.success,
+                                      "images": [sha256(part.data).hexdigest() for part in result.parts
+                                                 if isinstance(part, ImagePart)]})
+                        reply += (Message("tool", result.parts, tool_call_id=call.call_id),)
+                    exchange += reply
+                    context += reply
+                raise ModelResponseError("transition feedback did not finish")
+
+            try:
+                return self._loop.run(asyncio.wait_for(review(), timeout=min(300, self.timeout_s or 300)))
+            finally:
+                session.close()
+
     def reset(self, obs: Any = None) -> None:
         """Start a fresh case; no observation is consumed until forward()."""
         with self._lock:
@@ -931,7 +1045,9 @@ class SimpleAgent(BaseAgent):
                 if state.directory is not None:
                     state.directory.cleanup()
             self._states.clear()
+            self._transition_tools_enabled = False
             self._pending_transitions.clear()
+            self._terminal_transitions.clear()
             self._case_id = uuid.uuid4().hex
             self.last_trace_by_agent = {}
 
