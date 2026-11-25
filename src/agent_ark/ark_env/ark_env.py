@@ -1227,11 +1227,14 @@ class ArkEnv(object):
             first_attempt_group_seed = None
             if self._attempt_group_seed_history:
                 first_attempt_group_seed = self._coerce_group_seed(self._attempt_group_seed_history[0])
+            env_cfg = self._selected_env_cfg or self.sub_env.env_info_mgr.env_config or {}
+            # On-demand clients need the current decision images at each attempt boundary.
             omit_reset_obs_images = (
                 not isinstance(realtime_info, dict)
                 and next_attempt_index > 1
                 and first_attempt_group_seed is not None
                 and next_attempt_group_seed == first_attempt_group_seed
+                and not EnvWrapper._on_demand_video_enabled(env_cfg)
             )
             reset_obs_image_omitted_reason = None
             if omit_reset_obs_images:
@@ -1254,7 +1257,7 @@ class ArkEnv(object):
             history_snapshot = self._merge_history_snapshot(history_snapshot, finalized_attempts)
             self._last_reset_plan['history_snapshot'] = deepcopy(history_snapshot)
             rollout_obs = self.rollout_ctx.on_attempt_reset(
-                env_cfg=self._selected_env_cfg or self.sub_env.env_info_mgr.env_config or {},
+                env_cfg=env_cfg,
                 obs=reset_obs_by_unity_id,
                 history_snapshot=history_snapshot,
                 current_attempt_index=previous_attempt_index,

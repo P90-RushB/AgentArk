@@ -3,6 +3,7 @@ import json
 import struct
 import subprocess
 import unittest
+from base64 import b64decode
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -239,6 +240,49 @@ class OnDemandTransitionEnvTest(unittest.TestCase):
         self.assertEqual(env.take_transition_frames(), {
             0: {'attempt': 2, 'step': 1, 'cameras': {0: (third,)}},
         })
+
+    def test_same_seed_auto_reset_keeps_on_demand_decision_images_in_messages(self):
+        for mode in ('on_demand', 'decision_only'):
+            with self.subTest(mode=mode):
+                env, sub = self.make_env(mode=mode)
+                process = png(23)
+                sub.env.results.append(([], [101, 202], {0: image_message(0, {0: [process]})}, {}))
+                exchange = sub.env.step
+
+                def failing_step():
+                    exchange()
+                    terminal = sub.env.current[1]
+                    terminal.reward[:] = 0
+                    terminal.obs[0][:] = 0.5
+                    terminal.obs[1][:] = 0.75
+
+                with patch.object(sub.env, 'step', side_effect=failing_step):
+                    obs, _, done, info = env.step({0: 'source text'})
+                self.assertTrue(info['attempt']['auto_reset'])
+                self.assertFalse(info['attempt']['success'])
+                self.assertFalse(done['__all__'])
+                self.assertEqual(info['attempt']['attempt_group_seed'], info['attempt']['next_attempt_group_seed'])
+
+                parts = obs[0]['messages'][-1]['content']
+                text = '\n'.join(part['text'] for part in parts if part['type'] == 'text')
+                colors = []
+                for part in parts:
+                    if part['type'] == 'image_url':
+                        png_bytes = b64decode(part['image_url']['url'].split(',', 1)[1])
+                        with Image.open(io.BytesIO(png_bytes)) as image:
+                            colors.append(image.getpixel((0, 0)))
+                self.assertEqual(colors[:2], [(127, 127, 127), (191, 191, 191)])
+                if mode == 'on_demand':
+                    self.assertIn('Terminal observation image(s):', text)
+                    self.assertIn('New attempt observation image(s):', text)
+                    self.assertEqual(colors[2:], [(0, 0, 0), (0, 0, 0)])
+                    self.assertEqual(env.take_transition_frames(), {
+                        0: {'attempt': 1, 'step': 1, 'cameras': {0: (process,)}},
+                    })
+                else:
+                    self.assertIn('uses the same task seed', text)
+                    self.assertEqual(colors[2:], [])
+                    self.assertEqual(env.take_transition_frames(), {})
 
     def test_archive_limits_and_retains_temporal_order(self):
         env, sub = self.make_env()
