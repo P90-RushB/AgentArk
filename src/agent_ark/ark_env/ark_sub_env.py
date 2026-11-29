@@ -379,6 +379,13 @@ class ArkSubEnv(object):
                 continue
             unity_id = self.ml_unity_id_map[ml_id]
             channel_step_msgs = self.code_act_channels[unity_id].get_step_msgs()
+            if done.get(ml_id):
+                # ML-Agents can start a new episode while returning the previous terminal frame.
+                # Read its prompt only when the caller actually resets.
+                channel_step_msgs = [
+                    part for part in channel_step_msgs
+                    if not part.lstrip().lower().startswith(('<task_prompt>', '<system_prompt>'))
+                ]
             if ml_id in func_render_errors:
                 step_msgs[ml_id] = self._merge_step_message_parts(func_render_errors[ml_id], channel_step_msgs)
             else:

@@ -1,6 +1,8 @@
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -12,6 +14,7 @@ from agent_ark.ark_env.ark_sub_env import ArkSubEnv  # noqa: E402
 
 class FakeSteps:
     def __init__(self, agent_ids):
+        self.agent_id = SimpleNamespace(tolist=lambda: list(agent_ids))
         self.agent_id_to_index = {
             int(agent_id): index for index, agent_id in enumerate(agent_ids)
         }
@@ -100,6 +103,41 @@ class ResetStepBatchSemanticsTest(unittest.TestCase):
             EnvWrapper._await_reset_step_batch(wrapper, max_advance_steps=1)
 
         self.assertEqual(wrapper.env.advance_count, 1)
+
+    def test_terminal_frame_keeps_action_feedback_and_omits_new_episode_prompt(self):
+        wrapper = self._build_wrapper(ArkSubEnv, ([101], [99]))
+        decision, terminal = wrapper.env.get_steps(wrapper.behavior_name)
+        decision.reward = [0.0]
+        terminal.reward = [1.0]
+        terminal.interrupted = [False]
+        wrapper.env.set_actions = Mock()
+        wrapper.env_spec = Mock()
+        wrapper.env_info_mgr = SimpleNamespace(env_config={})
+        wrapper.ml_unity_id_map = {99: 0, 101: 1}
+        wrapper.agent_done_dict = {99: False, 101: False}
+        wrapper.image_channels = []
+        wrapper.get_empty_obs = lambda agent_id_list: {agent_id: {'skip_infer': False} for agent_id in agent_id_list}
+        wrapper._get_agent_visual_observations = lambda steps, agent_id: [agent_id]
+        wrapper._attach_image_payloads_to_obs = Mock()
+        wrapper.post_process_obs = lambda obs: obs
+        wrapper._render_func_code_actions = lambda actions, **_: (actions, {})
+        wrapper.send_code_act = Mock()
+        reached = '<step_context>Exit reached.</step_context>'
+        state = '<observation_context>Beyond the door.</observation_context>'
+        prompt = '<task_prompt>Restart</task_prompt>\n<reset_context>At the start.</reset_context>'
+        legacy_prompt = '<system_prompt>New run</system_prompt>'
+        wrapper.code_act_channels = [
+            FakeCodeActionChannel([reached, prompt, state, legacy_prompt]),
+            FakeCodeActionChannel([prompt]),
+        ]
+
+        obs, reward, done, _ = wrapper.step({})
+
+        self.assertEqual(obs[99]['step_msg'], [reached, state])
+        self.assertEqual(obs[99]['vis'], [99])
+        self.assertEqual(obs[101]['step_msg'], [prompt])
+        self.assertEqual(reward, {99: 1.0, 101: 0.0})
+        self.assertEqual(done, {99: True, 101: False, '__all__': False})
 
 
 if __name__ == '__main__':
