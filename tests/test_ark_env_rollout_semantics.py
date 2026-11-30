@@ -146,6 +146,18 @@ class ArkEnvRolloutSemanticsTest(unittest.TestCase):
         full = build_eval_trajectory_record(**kwargs, prefix_attempts=None)
         self.assertEqual(full['agent_trace']['steps'], original['steps'])
 
+    def test_realtime_success_uses_terminal_reward_instead_of_background_shaping_sum(self):
+        for cumulative_reward, terminal_reward, success in ((5.0, -1.0, False), (-2.0, 1.0, True)):
+            with self.subTest(cumulative_reward=cumulative_reward, terminal_reward=terminal_reward):
+                metadata = {'terminal_reward': terminal_reward, 'terminal': True}
+                env = make_env([
+                    ({1: {'step_msg': 'terminal', 'realtime': metadata}},
+                     {1: cumulative_reward}, {1: True, '__all__': True}, {'realtime': metadata}),
+                ], max_attempts=1)
+                _, reward, _, info = env.step({1: 'action'})
+                self.assertEqual(reward[1], cumulative_reward)
+                self.assertEqual(info['rollout']['success'], success)
+
     def test_intermediate_success_auto_resets_instead_of_terminating_rollout(self):
         env = make_env([
             ({1: {'step_msg': 'attempt-1-done'}}, {1: 1.0}, {1: True, '__all__': True}, {}),

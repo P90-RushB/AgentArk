@@ -208,6 +208,7 @@ def build_eval_trajectory_record(
     prefix_attempts: Optional[int],
     include_images: bool = True,
     include_agent_trace: bool = True,
+    terminal_transition_records: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     prefix_snapshot = slice_history_snapshot(history_snapshot, prefix_attempts)
     prefix_attempt_count = count_history_prefix_attempts(prefix_snapshot)
@@ -281,6 +282,11 @@ def build_eval_trajectory_record(
             'model_trace_images': (referenced_image_assets(steps, result.get('model_trace_images', {}) or {})
                                    if include_images else {}),
         }
+    if include_images and terminal_transition_records:
+        transitions = [transition for transition in terminal_transition_records
+                       if prefix_attempts is None or 1 <= transition['attempt'] <= prefix_attempt_count]
+        if transitions:
+            record['terminal_transition_records'] = deepcopy(transitions)
     return record
 
 

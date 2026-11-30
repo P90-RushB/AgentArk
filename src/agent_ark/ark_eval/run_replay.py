@@ -239,6 +239,11 @@ class ReplayAgent(BaseAgent):
         self,
         obs: Dict[int, dict],
     ) -> tuple[Dict[int, Dict[str, Optional[str]]], Dict[int, Dict[str, Any]]]:
+        if any(isinstance(value, dict) and isinstance(value.get('realtime'), dict) for value in (obs or {}).values()):
+            raise RuntimeError(
+                'Realtime replay requires scheduling commands at their recorded simulation ticks; '
+                'the legacy action-list replay runner does not support realtime tasks yet.'
+            )
         step = self._current_step()
         responses: Dict[int, Dict[str, Optional[str]]] = {}
         trace_by_agent: Dict[int, Dict[str, Any]] = {}

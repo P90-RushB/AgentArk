@@ -199,6 +199,8 @@ AgentArk 的长期目标是实现模型与环境共同演化：智能体识别�
 
 ## 包结构
 
+任务可手动启用[实时异步执行](docs/realtime.md)，使 Unity 在模型推理期间继续运行；默认仍为同步模式。
+
 - `agent_ark.ark_env`：Unity 运行时生命周期、任务 reset/step 协议、运行时沙箱、
   环境服务、预热和 HTTP client 工具。
 - `agent_ark.ark_eval`：API 模型评测、并行评测、回放以及轨迹保存/加载。

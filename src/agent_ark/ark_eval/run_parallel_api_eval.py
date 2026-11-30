@@ -22,6 +22,7 @@ from agent_ark.ark_eval.run_api_agent import (
     _normalize_codex_disabled_mcp_servers,
     _normalize_codex_reasoning_effort,
     _normalize_codex_thread_mode,
+    _terminal_transition_archive,
     _to_jsonable,
     apply_trajectory_load_to_cases,
     build_error_result,
@@ -375,12 +376,14 @@ def make_parallel_job_runner(
             runtime_env_cfg = resolve_runtime_sandbox_cfg(runtime_env_cfg)
 
             env = ArkEnv(runtime_env_cfg)
+            terminal_transition_records = _terminal_transition_archive(eval_cfg, trajectory_writer)
             result = evaluate_case(
                 env=env,
                 model_runtime=model_runtime,
                 case=job['case'],
                 hook_manager=hook_manager,
                 hooks_cfg=hooks_cfg,
+                terminal_transition_records=terminal_transition_records,
             )
             maybe_save_eval_trajectory(
                 env=env,
@@ -389,6 +392,7 @@ def make_parallel_job_runner(
                 model_runtime=model_runtime,
                 eval_cfg=eval_cfg,
                 writer=trajectory_writer,
+                terminal_transition_records=terminal_transition_records,
             )
             return _attach_job_metadata(result, job, worker_index=worker_index, slot_index=slot_index)
         except Exception as exc:

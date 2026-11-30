@@ -391,6 +391,35 @@ new cases clear it, and close removes the private working directories. Host tool
 do not receive project directories, hidden state, source, credentials, a shell,
 or a game client. Their bounded inner loop returns one final action in the task's
 existing format. Tool and summary calls do not allocate environment steps.
+
+For a synchronous task that benefits from occasional motion inspection, opt in
+through its task config:
+
+```yaml
+obs_mode: video
+capture_interval: 4
+env_wrapper_cfg:
+  video_frame_selection: on_demand
+```
+
+Set the capture interval from measured task motion. The example interval is
+counted in Unity FixedUpdate ticks. A task can advance multiple simulation
+ticks per FixedUpdate. For this mode, keep reset warmup disabled.
+
+ArkEnv returns the usual decision images. Before the next SimpleAgent decision
+with file tools enabled, captured action frames become an immutable record in
+the same workspace and the model receives a text index. The existing
+`list_files` and `view_image` tools can read current or retained earlier frames
+without advancing the environment. The index names the attempt and step that
+produced the frames, including across an automatic reset. Transition records
+share the workspace budget and are evicted ahead of ordinary turn records.
+They are available during the case, up to eight records or 32 MiB per agent.
+Only images opened by the tools become model inputs and are eligible for model
+trace export. Use the recorded `model_requests` to audit what the model saw.
+Other harnesses get decision images without a file index. A trusted Python
+caller of ArkEnv can call `take_transition_frames()` after a step for the same
+one-shot frame handoff.
+
 When a host tool registry is present, SimpleAgent also declares the reserved
 `submit_action` control function. It accepts `format` (`tool_call`, `params`,
 `code`, or `raw`) and a string `content`. Supply the inner action body without

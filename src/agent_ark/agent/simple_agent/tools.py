@@ -16,6 +16,7 @@ import time
 from types import MappingProxyType
 import uuid
 
+from .transition_tools import transition_view_parts, transition_view_spec
 from .types import (
     AgentError, AgentInputIdentity, AgentLimitError, AgentRequest,
     AgentReuseError, ImagePart, TextPart, ToolCall, ToolResult, ToolSpec,
@@ -374,13 +375,21 @@ class ToolRegistry:
 
 class FileWorkspace(ToolRegistry):
     """Private notes and immutable, explicitly published own-record snapshots."""
-    def __init__(self, work_directory: str | Path, *, limits: ToolLimits | None = None) -> None:
+
+    MAX_SUPPLEMENTAL_RECORDS = 8
+    MAX_SUPPLEMENTAL_BYTES = 32 * 1024 * 1024
+
+    def __init__(self, work_directory: str | Path, *, limits: ToolLimits | None = None,
+                 transition_tools: bool = False, realtime_transitions: bool = False) -> None:
         super().__init__(limits=limits)
         self._work_directory = Path(work_directory)
         self._root: Path | None = None
         self._workspace_id = uuid.uuid4().hex
         self._records: dict[str, tuple[RecordSnapshot, tuple[str, str, str], tuple[str, int]]] = {}
         self._published_bytes = 0
+        self._supplemental: dict[str, int] = {}
+        self._supplemental_bytes = 0
+        self._terminal_record: str | None = None
         self._notes: dict[tuple[str, str], tuple[int, str]] = {}
         path = {"type": "string", "maxLength": 512,
                 "description": "Exact logical file path discovered with list_files; never an arbitrary OS path."}
@@ -396,7 +405,8 @@ class FileWorkspace(ToolRegistry):
                       "filter by logical prefix and continue with next_offset until null.",
                       {"path": {"type": "string", "maxLength": 512,
                                 "description": "Use empty string or '.' for all files; 'records', 'notes' or a listed record root to filter. No trailing slash."},
-                       "offset": integer(0, self.limits.max_records * self.limits.max_record_files + self.limits.max_note_files,
+                       "offset": integer(0, (self.limits.max_records + int(transition_tools))
+                                         * self.limits.max_record_files + self.limits.max_note_files,
                                          "Start at 0; use the returned next_offset for the next page with the same path filter."),
                        "limit": integer(1, 100, "Maximum file rows per page (1-100).")}, self._list)
         self._builtin("read_file",
@@ -414,6 +424,8 @@ class FileWorkspace(ToolRegistry):
                       "and tool image/call/byte limits are available; SimpleAgent.reset() or SimpleAgent.close() clears this workspace. "
                       'If listed, example: view_image({"path":"records/turn-000001/images/0000.png"}).',
                       {"path": path}, self._image)
+        if transition_tools:
+            self.register(transition_view_spec(realtime=realtime_transitions), self._view_transition)
         self._builtin("write_note",
                       "Create or replace your UTF-8 model memory at notes/<name>, one filename with no nested directories. "
                       "Notes are your interpretations, not environment facts; records/ is immutable. Example: "
@@ -427,28 +439,62 @@ class FileWorkspace(ToolRegistry):
         self.register(ToolSpec(name, description, _json({"type": "object", "properties": properties,
                                                        "required": list(properties), "additionalProperties": False})), function)
 
-    def publish(self, snapshot: RecordSnapshot, identity: AgentInputIdentity) -> None:
+    def publish(self, snapshot: RecordSnapshot, identity: AgentInputIdentity, *,
+                supplemental: bool = False, terminal: bool = False) -> None:
         with self._lock:
             if not isinstance(snapshot, RecordSnapshot) or not isinstance(identity, AgentInputIdentity):
                 raise TypeError("publish requires a snapshot and its own agent identity")
             binding = (identity.run_id, identity.session_id, identity.agent_id)
             if self._binding is not None and binding != self._binding:
                 raise AgentReuseError("record belongs to another agent lifetime")
+            if supplemental and identity != self._current:
+                raise AgentReuseError("supplemental record must belong to the last accepted input")
+            if terminal and not supplemental:
+                raise ValueError("the terminal record must be a supplemental clip")
             prior = self._records.get(snapshot.record_id)
             item = (snapshot, binding, (identity.episode_id, identity.incarnation))
             if prior is not None:
-                if prior != item:
+                is_terminal = snapshot.record_id == self._terminal_record
+                if (prior != item or terminal != is_terminal
+                        or supplemental != (is_terminal or snapshot.record_id in self._supplemental)):
                     raise AgentReuseError("record ID is already bound to different bytes or scope")
                 return
             size = sum(len(data) for _, data in snapshot.files)
             if (len(snapshot.files) > self.limits.max_record_files or size > self.limits.max_record_bytes or
-                    any(len(data) > self.limits.max_record_file_bytes for _, data in snapshot.files) or
-                    len(self._records) >= self.limits.max_records or self._published_bytes + size > self.limits.max_published_bytes):
+                    any(len(data) > self.limits.max_record_file_bytes for _, data in snapshot.files)):
                 raise AgentLimitError("published record capacity exhausted")
             if self._records and any(value[1] != binding for value in self._records.values()):
                 raise AgentReuseError("published records cannot mix agent lifetimes")
+            if terminal:
+                # A single bounded terminal slot survives ordinary quota evictions.
+                if self._terminal_record is not None or size > self.MAX_SUPPLEMENTAL_BYTES:
+                    raise AgentLimitError("terminal clip capacity exhausted")
+                self._terminal_record = snapshot.record_id
+                self._records[snapshot.record_id] = item
+                return
+            ordinary_count = len(self._records) - len(self._supplemental) - int(self._terminal_record is not None)
+            available_count = self.limits.max_records - ordinary_count
+            available_bytes = self.limits.max_published_bytes - self._published_bytes
+            if available_count < 1 or size > available_bytes:
+                raise AgentLimitError("published record capacity exhausted")
+            if supplemental:
+                if size > self.MAX_SUPPLEMENTAL_BYTES:
+                    raise AgentLimitError("supplemental record capacity exhausted")
+                self._trim_supplemental(min(self.MAX_SUPPLEMENTAL_RECORDS, available_count) - 1,
+                                        min(self.MAX_SUPPLEMENTAL_BYTES, available_bytes) - size)
+                self._supplemental[snapshot.record_id] = size
+                self._supplemental_bytes += size
+            else:
+                self._trim_supplemental(available_count - 1, available_bytes - size)
+                self._published_bytes += size
             self._records[snapshot.record_id] = item
-            self._published_bytes += size
+
+    def _trim_supplemental(self, count_limit: int, byte_limit: int) -> None:
+        # Both kinds of record can evict optional clips to fit the workspace quota.
+        while len(self._supplemental) > count_limit or self._supplemental_bytes > byte_limit:
+            oldest = next(iter(self._supplemental))
+            self._supplemental_bytes -= self._supplemental.pop(oldest)
+            del self._records[oldest]
 
     def accept_input(self, request: AgentRequest) -> None:
         with self._lock:
@@ -548,6 +594,13 @@ class FileWorkspace(ToolRegistry):
         if len(data) > self.limits.max_image_bytes:
             raise ToolError("Image exceeds the per-image byte limit.")
         return (TextPart(_json({"path": args["path"], "digest": digest})), ImagePart(data, mime))
+
+    def _view_transition(self, args: dict, session: ToolSession) -> tuple[TextPart | ImagePart, ...]:
+        try:
+            return transition_view_parts(session.records.get(args["record_id"]), args,
+                                         remaining_images=self.limits.max_images - session.images)
+        except ValueError as error:
+            raise ToolError(str(error)) from None
 
     def _write(self, args: dict, session: ToolSession) -> tuple[TextPart, ...]:
         parts = _path(args["path"])

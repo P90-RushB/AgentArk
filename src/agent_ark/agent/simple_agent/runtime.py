@@ -343,8 +343,8 @@ class SimpleRuntime:
     def _reserve_tool_audit(self, identity: AgentInputIdentity, call: ToolCall, session) -> None:
         """Fail before executing if its bounded result cannot be archived.
 
-        FileWorkspace's four built-in handlers return at most one text and
-        one image part. Trusted custom handlers use the registry-wide limits;
+        FileWorkspace's built-in handlers return one text part and bounded
+        images. Trusted custom handlers use the registry-wide limits;
         accounting reserves per-part overhead as well as raw payload bytes.
         This reservation is conservative and never changes working context.
         """
@@ -355,6 +355,8 @@ class SimpleRuntime:
         image_count = max(0, limits.max_images - session.images)
         if type(self.tools) is FileWorkspace and call.name in ("list_files", "read_file", "write_note", "view_image"):
             image_count = min(1, image_count) if call.name == "view_image" else 0
+            part_count = 1 + image_count
+        elif type(self.tools) is FileWorkspace and call.name == "view_transition":
             part_count = 1 + image_count
         else:
             part_count = text_bound + 1 + image_count

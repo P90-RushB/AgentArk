@@ -3,7 +3,7 @@ import hashlib
 import os
 import uuid
 from copy import deepcopy
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Sequence
 
 from agent_ark.ark_env.ark_sub_env import (
     ArkSubEnv,
@@ -19,8 +19,12 @@ from agent_ark.ark_env.coordination import (
 )
 from agent_ark.ark_env.attempt_initial_images import load_attempt_initial_images
 from . import derive_rollout_step_budget, resolve_max_steps_per_attempt
-from agent_ark.ark_env.direct_env import EnvInfoManager
+from agent_ark.ark_env.direct_env import EnvInfoManager, EnvWrapper
 from agent_ark.ark_env.context_manager import HistoryContext, MessageContext
+from agent_ark.ark_env.realtime import execution_mode, snapshot_metadata
+from agent_ark.ark_env.transition_result import (
+    RealtimeObservationResult, VideoStepResult, _VideoOptions, capture_transitions, encode_transitions,
+)
 from agent_ark.interaction.hooks import ensure_hook_manager
 from agent_ark.interaction.serialization import serialize_action_details, serialize_obs_map
 
@@ -159,7 +163,9 @@ class ArkRolloutContext:
                 'reward': reward.get(unity_id),
                 'done': is_done,
             }
-            if has_func_render_error:
+            if isinstance(obs_dict.get('realtime'), dict):
+                transition['realtime'] = deepcopy(obs_dict['realtime'])
+            if has_func_render_error and not isinstance(obs_dict.get('realtime'), dict):
                 transition['omit_next_obs_images'] = True
                 transition['next_obs_image_omitted_reason'] = (
                     'omitted because the previous assistant tool/function-call was invalid and no Unity action was executed; '
@@ -299,6 +305,8 @@ class ArkRolloutContext:
                 messages_out = delta_messages if self.msg_ctx.return_mode == 'delta' else deepcopy(full_messages)
                 if self.msg_ctx.only_return_messages:
                     obs[unity_id] = {'messages': messages_out, 'skip_infer': bool(obs_dict.get('skip_infer', False))}
+                    if isinstance(obs_dict.get('realtime'), dict):
+                        obs[unity_id]['realtime'] = deepcopy(obs_dict['realtime'])
                 else:
                     obs_dict['messages'] = messages_out
         else:
@@ -378,7 +386,9 @@ class ArkRolloutContext:
 
         if bool(getattr(self.msg_ctx, 'append_only', False)):
             for unity_id, obs_dict in obs.items():
-                if not isinstance(obs_dict, dict) or obs_dict.get('skip_infer'):
+                if not isinstance(obs_dict, dict) or (
+                    obs_dict.get('skip_infer') and not (obs_dict.get('realtime') or {}).get('terminal')
+                ):
                     continue
 
                 cached = self._rollout_prompts_by_uid.get(unity_id, {}) if isinstance(self._rollout_prompts_by_uid, dict) else {}
@@ -424,12 +434,16 @@ class ArkRolloutContext:
 
                 if self.msg_ctx.only_return_messages:
                     obs[unity_id] = {'messages': messages_out, 'skip_infer': bool(obs_dict.get('skip_infer', False))}
+                    if isinstance(obs_dict.get('realtime'), dict):
+                        obs[unity_id]['realtime'] = deepcopy(obs_dict['realtime'])
                 else:
                     obs_dict['messages'] = messages_out
             return obs
 
         for unity_id, obs_dict in obs.items():
-            if not isinstance(obs_dict, dict) or obs_dict.get('skip_infer'):
+            if not isinstance(obs_dict, dict) or (
+                obs_dict.get('skip_infer') and not (obs_dict.get('realtime') or {}).get('terminal')
+            ):
                 continue
 
             history_episodes = obs_dict.get('history', []) if isinstance(obs_dict, dict) else []
@@ -457,6 +471,8 @@ class ArkRolloutContext:
                 self._hook_new_message_start_by_uid[unity_id] = max(0, len(messages) - new_count)
             if self.msg_ctx.only_return_messages:
                 obs[unity_id] = {'messages': messages, 'skip_infer': obs_dict.get('skip_infer', False)}
+                if isinstance(obs_dict.get('realtime'), dict):
+                    obs[unity_id]['realtime'] = deepcopy(obs_dict['realtime'])
             else:
                 obs_dict['messages'] = messages
         return obs
@@ -490,6 +506,9 @@ class ArkEnv(object):
 
         self.rollout_started = False
         self.current_attempt_index = 0
+        self._attempt_step = 0
+        self._realtime_observation_epoch = None
+        self._transition_frames: Dict[int, dict] = {}
         self.max_attempts = 1
         self.max_steps_per_attempt: Optional[int] = None
 
@@ -955,6 +974,9 @@ class ArkEnv(object):
         max_attempts: Optional[int] = None,
         start_attempt_index: Optional[int] = None,
     ):
+        self._transition_frames = {}
+        self._attempt_step = 0
+        self._realtime_observation_epoch = None
         self._clear_attempt_initial_images()
         sub_obs, sub_info = self.sub_env.reset(
             task_name=task_name,
@@ -993,6 +1015,7 @@ class ArkEnv(object):
             self._selected_env_cfg = self._build_selected_env_cfg(env_cfg, attempt_index=self.current_attempt_index)
 
         unity_obs = self._obs_to_unity_id(sub_obs)
+        self._realtime_observation_epoch = snapshot_metadata(unity_obs, sub_info).get('episode_epoch')
         self._start_attempt_initial_images(unity_obs)
         reset_plan = self._prepare_reset_plan(
             env_cfg=env_cfg,
@@ -1028,15 +1051,120 @@ class ArkEnv(object):
         )
         return rollout_obs, info
 
+    def take_transition_frames(self) -> Dict[int, dict]:
+        """Consume the last step's on-demand PNG archive by Unity agent ID.
+
+        Each value contains the action-producing attempt and step (both
+        1-based), and a mapping of camera indices to ordered tuples of PNG
+        bytes. Realtime windows also contain kind, timeline and history_truncated.
+        A new step, explicit reset, or close clears any untaken frames.
+        """
+        frames = self._transition_frames
+        self._transition_frames = {}
+        return frames
+
     def step(self, code_act: Dict[int, Any], info: Optional[Dict[str, Any]] = None):
+        return self._step(code_act, info)
+
+    def step_with_video(
+        self,
+        code_act: Dict[int, Any],
+        info: Optional[Dict[str, Any]] = None,
+        *,
+        video: str = 'frames',
+        camera_ids: Sequence[int] | None = None,
+        frame_stride: int = 1,
+        playback_fps: float | None = None,
+    ) -> VideoStepResult:
+        """Step once and return the action's actual final camera images and optional clips.
+
+        Clip options select from the task's on-demand PNG archive.
+        The final images belong to the action even when regular ``obs`` contains
+        a new attempt's first view after auto-reset.
+        """
+        if not self.rollout_started:
+            raise RuntimeError('ArkEnv.reset must be called before step')
+        if (EnvWrapper._obs_mode_is_video(self._selected_env_cfg)
+                and EnvWrapper._get_video_frame_selection(self._selected_env_cfg) == 'transition_only'):
+            raise ValueError('step_with_video requires a mode that returns actual final decision images')
+
+        options = self._video_options(video, camera_ids, frame_stride, playback_fps)
+        transitions = {}
+
+        def capture(obs):
+            transitions.update(capture_transitions(
+                obs, self._transition_frames,
+                attempt=self.current_attempt_index, step=self._attempt_step, options=options,
+            ))
+
+        obs, reward, done, info = self._step(code_act, info, on_transition=capture)
+        return VideoStepResult(obs, reward, done, info, encode_transitions(transitions, options))
+
+    def _video_options(self, video, camera_ids, frame_stride, playback_fps):
+        specs = getattr(getattr(self.sub_env, 'env_spec', None), 'observation_specs', None)
+        camera_count = sum(len(spec.shape) == 3 for spec in specs) if specs is not None else None
+        return _VideoOptions.validate(video, camera_ids, frame_stride, playback_fps, camera_count)
+
+    def observe_realtime(
+        self,
+        seconds: float = 0,
+        *,
+        camera_ids: Sequence[int] | None = None,
+        video: str = 'frames',
+        frame_stride: int = 1,
+        playback_fps: float | None = None,
+        expected_epoch: str | None = None,
+    ) -> RealtimeObservationResult:
+        """Read live observations for a simulation interval on an opted-in episode.
+
+        A zero duration returns the latest snapshot. A terminal episode returns
+        immediately. This never consumes step rewards or changes the observation
+        sequence used for default action submissions.
+        """
+        if not self.rollout_started or execution_mode(self._selected_env_cfg) != 'realtime':
+            raise RuntimeError('observe_realtime requires an active realtime episode')
+        if not EnvWrapper._on_demand_video_enabled(self._selected_env_cfg):
+            raise RuntimeError('observe_realtime requires env_wrapper_cfg.video_frame_selection=on_demand')
+        epoch = self._realtime_observation_epoch
+        if epoch is None:
+            raise RuntimeError('realtime observation interrupted by reset or close')
+        if expected_epoch is not None and expected_epoch != epoch:
+            raise ValueError('stale realtime observation: episode_epoch does not match')
+        attempt, step = self.current_attempt_index, self._attempt_step
+        options = self._video_options(video, camera_ids, frame_stride, playback_fps)
+        obs, metadata, archive, truncated = self.sub_env._observe_realtime(seconds, expected_epoch=epoch, options=options)
+        transitions = capture_transitions(
+            obs, archive, attempt=attempt, step=step, options=options,
+            default_kind='realtime_window', history_truncated=truncated,
+        )
+        return RealtimeObservationResult(obs, metadata, encode_transitions(transitions, options))
+
+    def _step(
+        self,
+        code_act: Dict[int, Any],
+        info: Optional[Dict[str, Any]],
+        *,
+        on_transition: Callable[[Dict[int, dict]], None] | None = None,
+    ):
+        self._transition_frames = {}
         if not self.rollout_started:
             raise RuntimeError('ArkEnv.reset must be called before step')
 
         unity_actions, subenv_actions = self._build_subenv_action(code_act or {})
         sub_next_obs, sub_reward, sub_done, sub_info = self.sub_env.step(subenv_actions, info=info)
+        take_frames = getattr(self.sub_env, '_take_transition_frames', None)
+        if callable(take_frames) or on_transition is not None:
+            self._attempt_step += 1
+        if callable(take_frames):
+            self._transition_frames = {
+                unity_id: {'attempt': self.current_attempt_index, 'step': self._attempt_step, **archive}
+                for unity_id, archive in take_frames().items()
+            }
 
         ml_to_unity_id_map = {int(ml_id): int(unity_id) for ml_id, unity_id in (self.sub_env.ml_unity_id_map or {}).items()}
         next_obs_by_unity_id = self._obs_to_unity_id(sub_next_obs)
+        if on_transition is not None:
+            on_transition(next_obs_by_unity_id)
         reward_by_unity_id = self._mapping_to_unity_id(sub_reward, ml_to_unity_id_map)
         attempt_done_by_unity_id = self._mapping_to_unity_id(sub_done, ml_to_unity_id_map)
         sub_truncated_by_unity_id = self._mapping_to_unity_id((sub_info or {}).get('truncated', {}), ml_to_unity_id_map)
@@ -1048,6 +1176,9 @@ class ArkEnv(object):
         transition_info = {}
         if func_render_errors_by_unity_id:
             transition_info['func_render_errors'] = func_render_errors_by_unity_id
+        realtime_info = (sub_info or {}).get('realtime')
+        if isinstance(realtime_info, dict):
+            transition_info['realtime'] = deepcopy(realtime_info)
 
         self.rollout_ctx.record_transition(
             next_obs=next_obs_by_unity_id,
@@ -1058,7 +1189,15 @@ class ArkEnv(object):
         )
 
         attempt_done = bool(attempt_done_by_unity_id.get('__all__', False))
-        attempt_success = self._attempt_success(attempt_done_by_unity_id, reward_by_unity_id)
+        success_rewards = reward_by_unity_id
+        if isinstance(realtime_info, dict):
+            # Background shaping rewards are returned without loss, but cannot
+            # turn a failed terminal result into a successful attempt.
+            success_rewards = {
+                uid: float(realtime_info.get('terminal_reward', 0.0))
+                for uid in reward_by_unity_id
+            }
+        attempt_success = self._attempt_success(attempt_done_by_unity_id, success_rewards)
         final_attempt = attempt_done and self.current_attempt_index >= self.max_attempts
         rollout_success = final_attempt and attempt_success
         rollout_truncated = final_attempt and not attempt_success
@@ -1076,19 +1215,26 @@ class ArkEnv(object):
             next_attempt_index = previous_attempt_index + 1
 
             self._clear_attempt_initial_images()
+            self._realtime_observation_epoch = None
             reset_sub_obs, reset_sub_info = self._reset_sub_env(attempt_index=next_attempt_index)
             reset_obs_by_unity_id = self._obs_to_unity_id(reset_sub_obs)
             self._start_attempt_initial_images(reset_obs_by_unity_id)
 
             self.current_attempt_index = next_attempt_index
+            self._attempt_step = 0
+            self._realtime_observation_epoch = snapshot_metadata(reset_obs_by_unity_id, reset_sub_info).get('episode_epoch')
             next_attempt_group_seed = self._coerce_group_seed(self._current_attempt_group_seed)
             first_attempt_group_seed = None
             if self._attempt_group_seed_history:
                 first_attempt_group_seed = self._coerce_group_seed(self._attempt_group_seed_history[0])
+            env_cfg = self._selected_env_cfg or self.sub_env.env_info_mgr.env_config or {}
+            # On-demand clients need the current decision images at each attempt boundary.
             omit_reset_obs_images = (
-                next_attempt_index > 1
+                not isinstance(realtime_info, dict)
+                and next_attempt_index > 1
                 and first_attempt_group_seed is not None
                 and next_attempt_group_seed == first_attempt_group_seed
+                and not EnvWrapper._on_demand_video_enabled(env_cfg)
             )
             reset_obs_image_omitted_reason = None
             if omit_reset_obs_images:
@@ -1096,7 +1242,10 @@ class ArkEnv(object):
                     f'omitted because attempt {next_attempt_index} uses the same task seed as attempt 1; '
                     'its initial view is the same as the first attempt initial observation.'
                 )
-            omit_terminal_obs_images_by_uid = {int(unity_id): True for unity_id in func_render_errors_by_unity_id.keys()}
+            omit_terminal_obs_images_by_uid = {
+                int(unity_id): True for unity_id in func_render_errors_by_unity_id.keys()
+                if not isinstance(realtime_info, dict)
+            }
             terminal_obs_image_omitted_reason_by_uid = {
                 int(unity_id): (
                     'omitted because the previous assistant tool/function-call was invalid and no Unity action was executed; '
@@ -1108,7 +1257,7 @@ class ArkEnv(object):
             history_snapshot = self._merge_history_snapshot(history_snapshot, finalized_attempts)
             self._last_reset_plan['history_snapshot'] = deepcopy(history_snapshot)
             rollout_obs = self.rollout_ctx.on_attempt_reset(
-                env_cfg=self._selected_env_cfg or self.sub_env.env_info_mgr.env_config or {},
+                env_cfg=env_cfg,
                 obs=reset_obs_by_unity_id,
                 history_snapshot=history_snapshot,
                 current_attempt_index=previous_attempt_index,
@@ -1247,6 +1396,8 @@ class ArkEnv(object):
         return rollout_obs, reward_by_unity_id, rollout_done_by_unity_id, info_out
 
     def close(self):
+        self._transition_frames = {}
+        self._realtime_observation_epoch = None
         self.sub_env.close()
         self.rollout_started = False
         self._clear_attempt_initial_images()
