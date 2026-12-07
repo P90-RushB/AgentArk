@@ -19,7 +19,7 @@ from agent_ark.ark_env.coordination import (
 )
 from agent_ark.ark_env.attempt_initial_images import load_attempt_initial_images
 from . import derive_rollout_step_budget, resolve_max_steps_per_attempt
-from agent_ark.ark_env.direct_env import EnvInfoManager, EnvWrapper
+from agent_ark.ark_env.direct_env import MAX_GROUP_SEED, EnvInfoManager, EnvWrapper
 from agent_ark.ark_env.context_manager import HistoryContext, MessageContext
 from agent_ark.ark_env.realtime import execution_mode, snapshot_metadata
 from agent_ark.ark_env.transition_result import (
@@ -491,7 +491,7 @@ class ArkEnv(object):
     reroll_group_seed_on_same_task.
     """
 
-    _MAX_GROUP_SEED = 2**31 - 2
+    _MAX_GROUP_SEED = MAX_GROUP_SEED
 
     def __init__(self, cfg):
         self.cfg = dict(cfg)
@@ -516,6 +516,7 @@ class ArkEnv(object):
         self._selected_rollout_group_seed = None
         self._current_attempt_group_seed = None
         self._attempt_group_seed_history: list[int] = []
+        self._qualified_canonical_seeds: tuple[int, ...] = ()
         self._reroll_group_seed_on_same_task = False
         self._selected_env_id = None
         self._selected_env_cfg: Dict[str, Any] = {}
@@ -620,6 +621,7 @@ class ArkEnv(object):
         rollout_group_seed: Optional[int],
         task_name: Optional[str],
         attempt_index: int,
+        qualified_seeds: Sequence[int] = (),
     ) -> Optional[int]:
         normalized_rollout_seed = cls._coerce_group_seed(rollout_group_seed)
         if normalized_rollout_seed is None:
@@ -630,6 +632,8 @@ class ArkEnv(object):
         material = f"{normalized_rollout_seed}::{str(task_name or '').strip()}::{int(attempt_index)}"
         digest = hashlib.sha256(material.encode('utf-8')).digest()
         derived = int.from_bytes(digest[:8], 'big')
+        if qualified_seeds:
+            return qualified_seeds[derived % len(qualified_seeds)]
         return (derived % cls._MAX_GROUP_SEED) + 1
 
     def _attempt_group_seed_for_index(self, attempt_index: int) -> Optional[int]:
@@ -639,6 +643,7 @@ class ArkEnv(object):
             self._selected_rollout_group_seed,
             self._selected_task_name,
             attempt_index,
+            getattr(self, '_qualified_canonical_seeds', ()),
         )
 
     def _record_attempt_group_seed(self, attempt_index: int, attempt_group_seed: Optional[int]):
@@ -974,17 +979,18 @@ class ArkEnv(object):
         max_attempts: Optional[int] = None,
         start_attempt_index: Optional[int] = None,
     ):
-        self._transition_frames = {}
-        self._attempt_step = 0
-        self._realtime_observation_epoch = None
-        self._clear_attempt_initial_images()
         sub_obs, sub_info = self.sub_env.reset(
             task_name=task_name,
             group_seed=group_seed,
             env_id=env_id,
         )
 
+        self._transition_frames = {}
+        self._attempt_step = 0
+        self._realtime_observation_epoch = None
+        self._clear_attempt_initial_images()
         env_cfg = self.sub_env.env_info_mgr.env_config or {}
+        self._qualified_canonical_seeds = getattr(self.sub_env.env_info_mgr, 'qualified_canonical_seeds', ())
         self._selected_task_name = env_cfg.get('task_name', task_name)
         initial_attempt_group_seed = env_cfg.get('group_seed', group_seed)
         self._selected_rollout_group_seed = self._coerce_group_seed(initial_attempt_group_seed)

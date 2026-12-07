@@ -318,7 +318,6 @@ class ArkSubEnv(object):
         group_seed=None,
         env_id=None,
     ):
-        self._transition_frames = {}
         worker = getattr(self, '_realtime_worker', None)
         if worker is not None:
             return worker.reset(task_name=task_name, group_seed=group_seed, env_id=env_id)
@@ -352,6 +351,7 @@ class ArkSubEnv(object):
         return obs, info
 
     def _reset_prepared(self):
+        self._transition_frames = {}
         for channel in getattr(self, 'code_act_channels', []):
             channel.realtime_snapshot = None
 
