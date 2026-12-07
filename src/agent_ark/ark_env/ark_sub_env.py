@@ -344,8 +344,12 @@ class ArkSubEnv(object):
         if execution_mode(self.env_info_mgr.env_config) == 'realtime':
             self._attach_realtime_metadata(obs, info)
             RealtimeWorker._require_protocol(info.get('realtime', {}))
-            self._delivered_realtime_metadata = deepcopy(info['realtime'])
+            self._delivered_realtime_metadata = deepcopy({key: value for key, value in info['realtime'].items()
+                                                         if key != 'fast_policy'})
             info['_realtime_worker_frame_history'] = EnvWrapper._on_demand_video_enabled(self.env_info_mgr.env_config)
+            realtime = self.env_info_mgr.env_config['realtime']
+            if realtime.get('fast_policy_version') == 1:
+                info['_realtime_worker_fast_interval'] = realtime.get('transport_interval_seconds', 0.1)
         else:
             info['_realtime_worker_sync'] = True
             self._delivered_realtime_metadata = None
@@ -381,6 +385,10 @@ class ArkSubEnv(object):
             return
         if capture_interval is not None:
             payload['capture_interval'] = capture_interval
+        if (payload.get('realtime') or {}).get('fast_policy_version') == 1:
+            # The new scene must have the same task parameters before its first
+            # observation, even if a reset returns a residual terminal batch.
+            payload['task_params'] = env_cfg.get('task_params') or {}
 
         try:
             serialized = json.dumps(payload)
@@ -402,6 +410,36 @@ class ArkSubEnv(object):
             info=step_info,
             include_window=True,
         )
+        return self._deliver_realtime_result(result, window)
+
+    def fast_policy_manifest(self):
+        return self._realtime_worker.fast_policy_manifest() if self._realtime_worker is not None else None
+
+    def run_fast_policy(self, code_act, *, source, fields, camera_ids, wait_seconds, tail_seconds, info=None):
+        from agent_ark.ark_env.fast_policy import validate_policy_action
+
+        worker = self._realtime_worker
+        if worker is None:
+            raise RuntimeError('fast policy requires an active opted-in realtime Func episode')
+        candidates = [(ml_id, value) for ml_id, value in code_act.items() if value]
+        if len(candidates) != 1:
+            raise ValueError('fast policy accepts exactly one ordinary Func action')
+        ml_id, action = candidates[0]
+        request_error = None
+        try:
+            validate_policy_action(action, self._tool_manifest_by_unity_id.get(self.ml_unity_id_map[ml_id]))
+        except ValueError:
+            request_error = 'Use exactly one advertised Func action with valid argument types and ranges.'
+        self._transition_frames = {}
+        step_info = dict(info or {})
+        step_info.setdefault('expected_epoch', (self._delivered_realtime_metadata or {}).get('episode_epoch'))
+        result, window = worker.run_fast_policy(
+            code_act, source=source, fields=fields, camera_ids=camera_ids, wait_seconds=wait_seconds,
+            tail_seconds=tail_seconds, info=step_info, request_error=request_error,
+        )
+        return self._deliver_realtime_result(result, window)
+
+    def _deliver_realtime_result(self, result, window):
         self._delivered_realtime_metadata = deepcopy(result[3].get('realtime'))
         if window is not None:
             self._transition_frames = encode_realtime_window(window, self.ml_unity_id_map, observed=result[0])

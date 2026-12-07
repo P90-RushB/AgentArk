@@ -190,11 +190,13 @@ def _prefix_agent_trace_steps(steps: list, attempt_count: int) -> list:
             # its terminal observation remains in history_snapshot.
             fields = ('turn_index', 'action_preview', 'assistant_preview',
                       'reward_total', 'reward_by_agent', 'done', 'request_messages',
-                      'raw_request_by_agent', 'raw_response_by_agent')
+                      'raw_request_by_agent', 'raw_response_by_agent', 'fast_policy_selection')
             step = {key: step[key] for key in fields if key in step}
             step['info'] = {'attempt': {key: deepcopy(attempt[key]) for key in (
                 'index', 'group_seed', 'attempt_group_seed', 'max_attempts',
                 'max_steps_per_attempt', 'done', 'success') if key in attempt}}
+            if 'fast_policy' in info:
+                step['info']['fast_policy'] = deepcopy(info['fast_policy'])
         selected.append(step)
     return selected
 
@@ -270,6 +272,22 @@ def build_eval_trajectory_record(
         },
         'history_snapshot': encode_history_snapshot(prefix_snapshot, include_images=include_images),
     }
+    if isinstance(result.get('fast_policy_eval'), dict):
+        record['fast_policy_eval'] = deepcopy(result['fast_policy_eval'])
+        delegations = []
+        for step in result.get('steps', []):
+            selection = step.get('fast_policy_selection')
+            if not isinstance(selection, dict):
+                continue
+            info = step.get('info', {})
+            attempt = info.get('attempt', {}).get('index')
+            if prefix_attempts is not None and (type(attempt) is not int or not 1 <= attempt <= prefix_attempt_count):
+                continue
+            delegations.append(deepcopy({
+                'turn_index': step['turn_index'], 'attempt': attempt, 'selection': selection,
+                'receipt': info.get('fast_policy'),
+            }))
+        record['fast_policy_delegations'] = delegations
     # Audit only: never merge this into history_snapshot or a resumed prompt.
     # Old v1 readers ignore the optional field. Prefix exports must not carry
     # decisions from later attempts, even as out-of-band audit information.

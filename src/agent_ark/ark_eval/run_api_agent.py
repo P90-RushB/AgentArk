@@ -27,6 +27,7 @@ from agent_ark.ark_env.direct_env import EnvInfoManager, EnvWrapper
 from agent_ark.ark_env.realtime import execution_mode
 from agent_ark.interaction import HookManager, HumanActionBroker, HumanInteractiveAgent, LocalViewerHook
 from agent_ark.interaction.serialization import observation_event_metadata, serialize_action_details, serialize_obs_map
+from .fast_policy import build_fast_policy_submission, eval_fast_policy_options, eval_task_resume_name, step_fast_policy
 from .model_trace import capture_image_reference, referenced_image_assets
 from .evaluation_identity import (
     build_evaluation_identity, identity_suffix, matching_resume_key, resolved_agent_name,
@@ -495,6 +496,7 @@ def _task_info_available_names(task_infos: List[Dict[str, Any]]) -> List[str]:
 
 
 def build_eval_cases(env_cfg: Dict[str, Any], eval_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+    fast_policy_options = eval_fast_policy_options(eval_cfg)
     uses_task_store = _eval_env_uses_task_store(env_cfg)
     available_task_names: List[str] = []
     if uses_task_store:
@@ -534,6 +536,7 @@ def build_eval_cases(env_cfg: Dict[str, Any], eval_cfg: Dict[str, Any]) -> List[
                 'case_id': case_id,
                 'task_name': task_name,
                 'group_seed': group_seed,
+                **fast_policy_options,
             }
             if env_id is not None:
                 case['env_id'] = int(env_id)
@@ -587,6 +590,7 @@ def build_eval_cases(env_cfg: Dict[str, Any], eval_cfg: Dict[str, Any]) -> List[
                 'case_id': f'{task_slug}-seed-{group_seed:04d}',
                 'task_name': task_name,
                 'group_seed': group_seed,
+                **fast_policy_options,
             }
             if fixed_env_id is not None:
                 case['env_id'] = int(fixed_env_id)
@@ -598,6 +602,7 @@ def build_eval_cases(env_cfg: Dict[str, Any], eval_cfg: Dict[str, Any]) -> List[
             'case_id': f'case-{idx:04d}',
             'task_name': task_name,
             'group_seed': int(rng.randint(1, _MAX_GROUP_SEED)),
+            **fast_policy_options,
         }
         if fixed_env_id is not None:
             case['env_id'] = int(fixed_env_id)
@@ -1129,6 +1134,20 @@ def _run_case_rollout(
     unity_id = pick_single_unity_agent(obs)
     initial_obs = obs[unity_id]
     initial_env_cfg = getattr(env, '_selected_env_cfg', None) or getattr(env.sub_env.env_info_mgr, 'env_config', {}) or {}
+    fast_policy_cfg = case.get('fast_policy_eval')
+    enable_fast_policy = getattr(agent, 'enable_alternate_submission', None)
+    get_fast_policy_manifest = getattr(env, 'fast_policy_manifest', None)
+    fast_policy_enabled = False
+    manifest = None
+    if (isinstance(fast_policy_cfg, dict) and callable(enable_fast_policy) and callable(get_fast_policy_manifest)
+            and callable(getattr(env, 'run_fast_policy', None)) and execution_mode(initial_env_cfg) == 'realtime'
+            and initial_env_cfg.get('action_mode') == 'func'):
+        manifest = get_fast_policy_manifest()
+        if manifest is not None:
+            enable_fast_policy(build_fast_policy_submission(manifest))
+            fast_policy_enabled = True
+        elif (initial_env_cfg.get('realtime') or {}).get('fast_policy_version') == 1:
+            raise RuntimeError('Requested fast policy profile did not receive a task/Player capability handshake')
     on_demand_transitions = EnvWrapper._on_demand_video_enabled(initial_env_cfg)
     if on_demand_transitions:
         enable_transition_tools = getattr(agent, 'enable_transition_tools', None)
@@ -1157,7 +1176,10 @@ def _run_case_rollout(
     failed_turn: dict = {}
     failure_trace: dict = {}
     initial_attempt_index = int(start_attempt_index or (info.get('attempt', {}) or {}).get('index', 1))
-    turn_limit = rollout_step_budget if _completed_steps_limit is None else min(rollout_step_budget, _completed_steps_limit)
+    tool_turn_budget = (fast_policy_cfg.get('tool_turn_budget') or rollout_step_budget) if fast_policy_enabled else None
+    turn_limit = tool_turn_budget or rollout_step_budget
+    if _completed_steps_limit is not None:
+        turn_limit = min(turn_limit, _completed_steps_limit)
     try:
         for turn_idx in range(turn_limit):
             failed_turn = {'turn_index': int(turn_idx), 'phase': 'prepare_request', 'env_action_status': 'not_submitted'}
@@ -1242,7 +1264,8 @@ def _run_case_rollout(
             if realtime_observation is not None:
                 action_info['expected_epoch'] = realtime_observation['episode_epoch']
                 action_info['observation_seq'] = realtime_observation['observation_seq']
-            next_obs, reward, done, step_info = env.step(code_act, info=action_info)
+            transition, selection = step_fast_policy(env, code_act, action_info, enabled=fast_policy_enabled)
+            next_obs, reward, done, step_info = transition
             failed_turn.update(phase='env_result', env_action_status='returned')
             rollout_info = step_info.get('rollout', {}) if isinstance(step_info, dict) else {}
 
@@ -1260,6 +1283,7 @@ def _run_case_rollout(
                 'raw_request_by_agent': raw_request_by_agent,
                 'raw_response_by_agent': raw_response_by_agent,
                 'step_messages': collect_step_messages(next_obs),
+                **({'fast_policy_selection': _to_jsonable(selection)} if selection is not None else {}),
             })
 
             completed_actions.append(failed_turn['actions'])
@@ -1267,6 +1291,9 @@ def _run_case_rollout(
             rollout_success = bool(rollout_info.get('success', False))
             rollout_truncated = bool(rollout_info.get('truncated', False))
             obs = next_obs
+            if (fast_policy_enabled and (step_info.get('attempt') or {}).get('auto_reset')
+                    and get_fast_policy_manifest() != manifest):
+                raise RuntimeError('Fast policy capability changed after attempt reset')
             terminal = rollout_success or rollout_truncated or turn_idx + 1 == turn_limit
             if callable(take_transition_frames) and (on_demand_transitions or (not terminal and callable(queue_transition_frames))):
                 frames = take_transition_frames()
@@ -1358,6 +1385,10 @@ def _run_case_rollout(
         'max_steps_per_attempt': max_steps_per_attempt,
         'rollout_step_budget': rollout_step_budget,
         'rollout_budget_exhausted': rollout_budget_exhausted,
+        **({'fast_policy_eval': {
+            **fast_policy_cfg, 'enabled': fast_policy_enabled, 'effective_tool_turn_budget': tool_turn_budget,
+            'tool_turn_budget_exhausted': fast_policy_enabled and rollout_budget_exhausted,
+        }} if isinstance(fast_policy_cfg, dict) else {}),
         'rollout_success': rollout_success,
         'rollout_truncated': rollout_truncated,
         'step_records': step_records,
@@ -1486,6 +1517,7 @@ def evaluate_case(
         'max_steps_per_attempt': rollout['max_steps_per_attempt'],
         'rollout_step_budget': rollout['rollout_step_budget'],
         'rollout_budget_exhausted': rollout['rollout_budget_exhausted'],
+        **({'fast_policy_eval': rollout['fast_policy_eval']} if 'fast_policy_eval' in rollout else {}),
         'attempt_count': attempt_summary['attempt_count'],
         'score_reward': attempt_summary['last_attempt_reward'],
         'last_attempt_index': attempt_summary['last_attempt_index'],
@@ -1549,6 +1581,7 @@ def build_error_result(model_runtime: Dict[str, Any], case: Dict[str, Any], erro
         'error_type': type(error).__name__,
         'error': str(error),
         'traceback': traceback.format_exc(limit=8),
+        **({'fast_policy_eval': deepcopy(case['fast_policy_eval'])} if 'fast_policy_eval' in case else {}),
         **({'agent_failure_trace': failure_trace} if failure_trace else {}),
         **({'model_trace_images': failure_images} if failure_images else {}),
     }
@@ -1593,7 +1626,7 @@ def _stable_resume_value(value: Any) -> str:
 def _eval_case_model_resume_key(case: Dict[str, Any], model_name: str | Dict[str, Any]) -> ResumeKey:
     runtime = model_name if isinstance(model_name, dict) else {'name': model_name}
     return (
-        str(case.get('task_name', '') or ''),
+        eval_task_resume_name(str(case.get('task_name', '') or ''), case),
         _stable_resume_value(case.get('group_seed', '')),
         _stable_resume_value(case.get('env_id', '')),
         str(runtime.get('name', '') or ''),
@@ -1608,7 +1641,7 @@ def _eval_result_resume_key(record: Dict[str, Any]) -> ResumeKey | None:
     if not model_name or not task_name or group_seed is None:
         return None
     return (
-        task_name,
+        eval_task_resume_name(task_name, record),
         _stable_resume_value(group_seed),
         _stable_resume_value(env_id),
         model_name,

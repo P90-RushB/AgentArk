@@ -37,6 +37,7 @@ from agent_ark.ark_eval.run_api_agent import (
     validate_player_feedback_eval_contract,
 )
 from .trajectory_io import TrajectoryJsonlWriter
+from .fast_policy import eval_task_resume_name
 from .evaluation_identity import (
     build_evaluation_identity, identity_suffix, matching_resume_key, resolved_agent_name,
 )
@@ -172,7 +173,7 @@ def _stable_resume_value(value: Any) -> str:
 def _parallel_job_resume_key(job: Dict[str, Any]) -> ResumeKey:
     case = job.get('case', {}) if isinstance(job.get('case', {}), dict) else {}
     return (
-        str(case.get('task_name', '') or ''),
+        eval_task_resume_name(str(case.get('task_name', '') or ''), case),
         _stable_resume_value(case.get('group_seed', '')),
         _stable_resume_value(case.get('env_id', '')),
         str(job.get('model_name', '') or ''),
@@ -187,7 +188,7 @@ def _parallel_result_resume_key(record: Dict[str, Any]) -> ResumeKey | None:
     if not model_name or not task_name or group_seed is None:
         return None
     return (
-        task_name,
+        eval_task_resume_name(task_name, record),
         _stable_resume_value(group_seed),
         _stable_resume_value(env_id),
         model_name,

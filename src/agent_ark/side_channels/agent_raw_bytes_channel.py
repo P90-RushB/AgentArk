@@ -59,6 +59,8 @@ class AgentRawBytesChannel(SideChannel):
         payload = {key: command[key] for key in (
             'protocol_version', 'episode_epoch', 'command_seq', 'observation_seq',
         )}
+        if 'deadline_tick' in command:
+            payload['deadline_tick'] = command['deadline_tick']
         payload['source'] = source
         self._send_payload('[realtime_act]', json.dumps(payload, ensure_ascii=False, separators=(',', ':')))
 

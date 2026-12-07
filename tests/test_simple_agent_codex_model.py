@@ -283,6 +283,151 @@ def test_simple_codex_trace_includes_outer_transport_without_changing_completion
         agent.close()
 
 
+@pytest.mark.parametrize(
+    "requested, execution, action_mode, advertised, delegated",
+    [(True, "realtime", "func", True, True),
+     (False, "realtime", "func", True, False),
+     (True, "realtime", "func", False, False),
+     (True, "realtime", "code", True, False),
+     (True, "sync", "func", True, False)],
+)
+def test_fast_policy_codex_sdk_rollout_opt_in(fake_sdk, requested, execution, action_mode, advertised, delegated):
+    import base64
+
+    from agent_ark.ark_eval.run_api_agent import _run_case_rollout
+    from agent_ark.ark_eval.trajectory_io import build_eval_trajectory_record
+
+    source = (
+        "def on_sample(sample, state):\n"
+        "    if sample['phase'] is not None and sample['phase'] > 10:\n"
+        "        return 'trigger'\n"
+        "    return 'wait'\n"
+    )
+    func_action = {"name": "MoveHand", "arguments": {"movement": 0.125}}
+    selection = {"action": func_action, "source": source, "fields": ["phase"], "camera_ids": [0],
+                 "wait_ms": 2500, "tail_ms": 350}
+    calls = [call("run_fast_policy", selection)] if delegated else ()
+    fake_sdk.scripts = [successful(envelope("Use the visible control.", calls))]
+    png = base64.b64encode(encode_png(b"\x01\x02\x03", 1, 1)).decode("ascii")
+    obs = {0: {
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "Visible control"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64," + png}},
+        ]}],
+        **({"realtime": {"episode_epoch": "test-epoch", "observation_seq": 71}}
+           if execution == "realtime" else {}),
+    }}
+    receipt = {"status": "completed", "dispatched": True, "trigger_observation_seq": 72}
+
+    class Env:
+        max_attempts = 1
+        max_steps_per_attempt = 3
+        _selected_env_cfg = {"execution_mode": execution, "action_mode": action_mode}
+        step_calls = 0
+        delegation_calls = 0
+        manifest_calls = 0
+
+        def reset(self, **kwargs):
+            return obs, {}
+
+        def fast_policy_manifest(self):
+            self.manifest_calls += 1
+            if advertised:
+                return {"version": 1, "fields": {"phase": {"type": "number", "unit": "degrees",
+                                                        "visibility": "fast_only", "wrap": 360}},
+                        "cameras": [0], "values": {"phase": "hidden test payload"}}
+
+        def step(self, action, info):
+            self.step_calls += 1
+            assert action[0]["action"] == "Use the visible control."
+            return obs, {0: 1.0}, {"__all__": True}, {
+                "attempt": {"index": 1, "done": True, "success": True},
+                "rollout": {"success": True, "truncated": False},
+            }
+
+        def run_fast_policy(self, action, **kwargs):
+            self.delegation_calls += 1
+            assert json.loads(action[0]["action"].split("<tool_call>", 1)[1].split("</tool_call>", 1)[0]) == func_action
+            assert kwargs == {
+                "source": source, "fields": ["phase"], "camera_ids": [0],
+                "wait_seconds": 2.5, "tail_seconds": 0.35,
+                "info": {"turn_index": 0, "expected_epoch": "test-epoch", "observation_seq": 71},
+            }
+            return obs, {0: 1.0}, {"__all__": True}, {
+                "attempt": {"index": 1, "done": True, "success": True},
+                "rollout": {"success": True, "truncated": False},
+                "fast_policy": receipt,
+            }
+
+    env = Env()
+    case = {"case_id": "test", "task_name": "visible-control", "group_seed": 11}
+    if requested:
+        case["fast_policy_eval"] = {"tool_turn_budget": 6}
+    runtime = build_model_runtimes([{"name": "SDK", "provider": "codex", "agent_type": "simple"}])[0]
+    try:
+        rollout = _run_case_rollout(env, runtime, case)
+    finally:
+        runtime["agent"].close()
+    assert len(fake_sdk.requests) == 1
+    inputs, params = fake_sdk.requests[0]
+    assert any(item["type"] == "image" for item in inputs)
+    assert "hidden test payload" not in str(inputs)
+    assert rollout["total_reward"] == 1 and rollout["rollout_success"]
+    assert rollout["rollout_step_budget"] == 3
+    assert env.manifest_calls == int(requested and execution == "realtime" and action_mode == "func")
+    if delegated:
+        assert env.delegation_calls == 1
+        assert env.step_calls == 0
+        assert rollout["fast_policy_eval"]["effective_tool_turn_budget"] == 6
+        assert params["output_schema"]["properties"]["tool_calls"]["items"]["properties"]["name"]["enum"] == [
+            "submit_action", "run_fast_policy",
+        ]
+        assert '"phase":{"type":"number"' in str(inputs)
+        record = build_eval_trajectory_record(
+            result={**rollout, "steps": rollout["step_records"]}, case=case, model_runtime=runtime,
+            history_snapshot={}, prefix_attempts=None, include_agent_trace=False,
+        )
+        assert record["fast_policy_delegations"] == [{
+            "turn_index": 0, "attempt": 1, "selection": {"name": "run_fast_policy", "arguments": selection},
+            "receipt": receipt,
+        }]
+    else:
+        assert env.step_calls == 1
+        assert env.delegation_calls == 0
+        assert "run_fast_policy" not in str(inputs)
+        assert "run_fast_policy" not in str(params)
+
+
+def test_fast_policy_sdk_selection_rejects_mixed_batch_and_does_not_leak_across_reset(fake_sdk):
+    from agent_ark.ark_eval.fast_policy import build_fast_policy_submission
+
+    manifest = {"version": 1, "fields": {}, "cameras": []}
+    source = "def on_sample(sample, state):\n    return 'trigger'"
+    fast = {"action": {"name": "Act", "arguments": {}}, "source": source}
+    ordinary = {"format": "tool_call", "content": '{"name":"Act","arguments":{}}'}
+    fake_sdk.scripts = [
+        successful(envelope("ambiguous selection", [call("run_fast_policy", fast, "fast1"),
+                                                      call("submit_action", ordinary, "ordinary1")])),
+        successful(envelope("Select the direct action.", [call("submit_action", ordinary, "ordinary2")])),
+        successful(envelope("old-case action")),
+    ]
+    obs = {0: {"messages": [{"role": "user", "content": "Visible control."}]}}
+    agent = SimpleAgent(provider="codex", reasoning_effort="low")
+    try:
+        agent.enable_alternate_submission(build_fast_policy_submission(manifest))
+        responses, trace = agent.forward_with_trace(obs)
+        assert trace[0]["model_requests"][0]["status"] == "rejected"
+        assert "submit_action or run_fast_policy" in str(fake_sdk.requests[1][0])
+        assert responses[0]["action"] == "<tool_call>" + ordinary["content"] + "</tool_call>"
+        assert "action_selection" not in responses[0]
+        agent.reset()
+        responses, _ = agent.forward_with_trace(obs)
+        assert responses[0]["action"] == "old-case action"
+        assert "run_fast_policy" not in str(fake_sdk.requests[2])
+    finally:
+        agent.close()
+
+
 @pytest.mark.parametrize("effort", [None, "high", "max"])
 def test_codex_summary_preserves_action_effort_in_actual_turn_and_audit(fake_sdk, effort):
     fake_sdk.scripts = [successful(envelope("action")), successful(envelope("concise notes"))]

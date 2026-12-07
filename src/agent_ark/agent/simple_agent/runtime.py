@@ -512,8 +512,10 @@ class SimpleRuntime:
             "The separate host-call budget counts charged attempts, including rejected batches.")
         if remaining == 1:
             if any(spec.name == "submit_action" for spec in self.tools.specs):
+                alternate = getattr(self._model, "alternate_submission", None)
+                final_tool = "the exposed submit_action tool" if alternate is None else f"submit_action or {alternate.spec.name}"
                 instruction += (" This is the final available main-model response. Submit the final action now using "
-                                "the exposed submit_action tool and its current schema; do not spend it on host exploration.")
+                                f"{final_tool} and its current schema; do not spend it on host exploration.")
             else:
                 instruction += (" This is the final available main-model response. Return the final response now in "
                                 "the task's required response format; do not spend it on another host-tool call.")
@@ -1610,11 +1612,14 @@ class SimpleRuntime:
         """
         self._deadline.check()
         calls = failure.completion.tool_calls
+        alternate = getattr(self._model, "alternate_submission", None)
+        retry = ("Call host tools separately; finish with exactly one standalone submit_action "
+                 "whose arguments contain only format and content." if alternate is None else
+                 f"Call host tools separately. Finish with one standalone submit_action or {alternate.spec.name}, "
+                 "using the selected tool's arguments.")
         text = json.dumps({"error": "invalid_action_submission", "detail": failure.reason,
             "batch_rejected": True, "executed": False,
-            "retry": "No call in this batch executed. Correct the format and use new call IDs. "
-                     "Call host tools separately; finish with exactly one standalone submit_action "
-                     "whose arguments contain only format and content."}, separators=(",", ":"))
+            "retry": "No call in this batch executed. Correct the format and use new call IDs. " + retry}, separators=(",", ":"))
         size = len(text.encode("utf-8"))
         limits = self.tools.limits
         # Match ToolRegistry's scope and call-ID rules without invoking any

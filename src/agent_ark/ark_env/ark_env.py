@@ -1066,6 +1066,30 @@ class ArkEnv(object):
     def step(self, code_act: Dict[int, Any], info: Optional[Dict[str, Any]] = None):
         return self._step(code_act, info)
 
+    def fast_policy_manifest(self):
+        """Return the current task's opted-in public sensor manifest, if available."""
+        if not self.rollout_started:
+            return None
+        manifest = getattr(self.sub_env, 'fast_policy_manifest', None)
+        return manifest() if manifest is not None else None
+
+    def run_fast_policy(
+        self, code_act: Dict[int, Any], *, source: str, fields=(), camera_ids=(),
+        wait_seconds: float = 5.0, tail_seconds: float = 0.0, info: Optional[dict] = None,
+    ):
+        """Delegate the timing of one ordinary Func action and commit one transition."""
+        if self.fast_policy_manifest() is None:
+            raise RuntimeError('fast policy is unavailable for the current task and Player')
+        unity_actions, subenv_actions = self._build_subenv_action(code_act or {})
+        result = self.sub_env.run_fast_policy(
+            subenv_actions, source=source, fields=fields, camera_ids=camera_ids,
+            wait_seconds=wait_seconds, tail_seconds=tail_seconds, info=info,
+        )
+        receipt = result[3]['fast_policy']
+        if not receipt['sent_to_unity']:
+            unity_actions = {}
+        return self._finish_step(unity_actions, *result)
+
     def step_with_video(
         self,
         code_act: Dict[int, Any],
@@ -1151,7 +1175,11 @@ class ArkEnv(object):
             raise RuntimeError('ArkEnv.reset must be called before step')
 
         unity_actions, subenv_actions = self._build_subenv_action(code_act or {})
-        sub_next_obs, sub_reward, sub_done, sub_info = self.sub_env.step(subenv_actions, info=info)
+        result = self.sub_env.step(subenv_actions, info=info)
+        return self._finish_step(unity_actions, *result, on_transition=on_transition)
+
+    def _finish_step(self, unity_actions, sub_next_obs, sub_reward, sub_done, sub_info, *, on_transition=None):
+        self._transition_frames = {}
         take_frames = getattr(self.sub_env, '_take_transition_frames', None)
         if callable(take_frames) or on_transition is not None:
             self._attempt_step += 1
@@ -1179,6 +1207,18 @@ class ArkEnv(object):
         realtime_info = (sub_info or {}).get('realtime')
         if isinstance(realtime_info, dict):
             transition_info['realtime'] = deepcopy(realtime_info)
+        fast_receipt = (sub_info or {}).get('fast_policy')
+        if fast_receipt is not None:
+            transition_info['fast_policy'] = deepcopy(fast_receipt)
+            receipt_text = ' '.join(
+                f'{key}={fast_receipt[key]}' for key in (
+                    'status', 'action_status', 'command_seq', 'trigger_sim_time', 'applied_sim_time',
+                    'completion_sim_time', 'ended_sim_time', 'remaining_delegations',
+                ) if fast_receipt.get(key) is not None
+            )
+            for observation in next_obs_by_unity_id.values():
+                context = observation.get('step_context') or ''
+                observation['step_context'] = f'{context}\n<fast_policy_receipt>{receipt_text}</fast_policy_receipt>'
 
         self.rollout_ctx.record_transition(
             next_obs=next_obs_by_unity_id,
@@ -1310,6 +1350,8 @@ class ArkEnv(object):
                     'history_bucket_key': self._last_reset_plan.get('history_bucket_key', None),
                 },
             }
+            if fast_receipt is not None:
+                info_out['fast_policy'] = deepcopy(fast_receipt)
             self._emit_env_event(
                 'env_step',
                 {
@@ -1378,6 +1420,8 @@ class ArkEnv(object):
                 'history_bucket_key': self._last_reset_plan.get('history_bucket_key', None),
             },
         }
+        if fast_receipt is not None:
+            info_out['fast_policy'] = deepcopy(fast_receipt)
         self._emit_env_event(
             'env_step',
             {

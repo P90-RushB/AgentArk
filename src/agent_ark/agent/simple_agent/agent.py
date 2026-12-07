@@ -31,7 +31,7 @@ from .types import (
     AgentInputIdentity, AgentLimitError, AgentRequest, AgentReuseError, ImagePart, Message, ModelCompletion,
     ModelRequest, ModelUsage, NativeAssistantState, TextPart, ToolCall,
 )
-from .action_submission import NATIVE_INSTRUCTIONS, SUBMISSION_NAME, register_submission, translate_submission
+from .action_submission import AlternateSubmission, NATIVE_INSTRUCTIONS, SUBMISSION_NAME, register_submission, translate_submission
 from .prompt_adapter import adapt_native_environment_pin
 
 
@@ -308,11 +308,13 @@ class _OpenAIModel:
 
 
 class _TracedModel:
-    def __init__(self, backend: Any, *, native_submission: bool = False, config=None, tool_choice: str = "required") -> None:
+    def __init__(self, backend: Any, *, native_submission: bool = False, config=None, tool_choice: str = "required",
+                 alternate_submission: AlternateSubmission | None = None) -> None:
         self.backend = backend
         self.native_submission = native_submission
         self.config = config
         self.tool_choice = tool_choice
+        self.alternate_submission = alternate_submission
         self.calls: list[dict] = []
         self.usages: list[tuple[str, ModelUsage]] = []
         self.events: list[dict] = []
@@ -384,7 +386,8 @@ class _TracedModel:
                 try:
                     translated, event = translate_submission(completion,
                         max_bytes=self.config.max_action_output_bytes,
-                        max_characters=self.config.max_action_output_characters)
+                        max_characters=self.config.max_action_output_characters,
+                        alternate=self.alternate_submission)
                 except ModelResponseError as error:
                     # A structurally valid provider reply with a bad action
                     # selection is correctable within this decision. Preserve
@@ -538,6 +541,7 @@ class SimpleAgent(BaseAgent):
         self._run_id = uuid.uuid4().hex
         self._case_id = uuid.uuid4().hex
         self._states: dict[Any, _AgentState] = {}
+        self._alternate_submission: AlternateSubmission | None = None
         self._transition_tools_enabled = False
         self._realtime_transitions = False
         self._pending_transitions: dict[int, _TransitionRecord] = {}
@@ -557,20 +561,21 @@ class SimpleAgent(BaseAgent):
                                           transition_tools=self._transition_tools_enabled,
                                           realtime_transitions=self._realtime_transitions)
                 registry = workspace
-            elif self._tool_setup is not None:
+            elif self._tool_setup is not None or self._alternate_submission is not None:
                 registry = ToolRegistry(limits=self.tool_limits)
             native = registry is not None
             try:
                 if native:
                     # Reserve before any caller-owned tool registration.
-                    register_submission(registry)
+                    register_submission(registry, self._alternate_submission)
                 if self._tool_setup is not None:
                     self._tool_setup(registry)
             except BaseException:
                 if directory is not None:
                     directory.cleanup()
                 raise
-            traced = _TracedModel(self._backend, native_submission=native, config=self.context_config, tool_choice=self.tool_choice)
+            traced = _TracedModel(self._backend, native_submission=native, config=self.context_config,
+                                  tool_choice=self.tool_choice, alternate_submission=self._alternate_submission)
             self._states[agent_idx] = _AgentState(
                 SimpleRuntime(traced, self.context_config, tools=registry), traced, workspace, directory)
         return self._states[agent_idx]
@@ -635,9 +640,11 @@ class SimpleAgent(BaseAgent):
         env_pins = tuple(message for message in messages if message.role in ("system", "developer"))
         dynamic = tuple(message for message in messages if message.role not in ("system", "developer"))
         if not state.initialized:
-            native = self.tools_enabled or self._tool_setup is not None
+            native = self.tools_enabled or self._tool_setup is not None or self._alternate_submission is not None
             if native:
-                pins = (Message.text("system", NATIVE_INSTRUCTIONS),) + tuple(
+                instructions = (self._alternate_submission.native_instructions()
+                                if self._alternate_submission is not None else NATIVE_INSTRUCTIONS)
+                pins = (Message.text("system", instructions),) + tuple(
                     Message("developer", (TextPart("Environment task instructions (task rules and available actions):\n"),)
                             + adapt_native_environment_pin(message).parts)
                     for message in env_pins)
@@ -702,6 +709,15 @@ class SimpleAgent(BaseAgent):
                 previous = tuple(message for message in state.runtime.working_snapshot if message.role not in ("system", "developer"))
                 out[agent_idx] = chat_messages(pins + previous + dynamic)
             return out
+
+    def enable_alternate_submission(self, submission: AlternateSubmission) -> None:
+        """Select an alternate final-action tool for the next live case."""
+        with self._lock:
+            if self._states or self._closed or self._alternate_submission is not None:
+                raise AgentReuseError("enable an alternate submission before the first decision")
+            if submission.spec.name == SUBMISSION_NAME:
+                raise ValueError("alternate action tool must have a distinct name")
+            self._alternate_submission = submission
 
     def enable_transition_tools(self, *, realtime: bool = False) -> None:
         """Enable batch process-frame tools before an on-demand case's first decision."""
@@ -821,7 +837,7 @@ class SimpleAgent(BaseAgent):
         image_count = 0
         extensions = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif"}
         for message in messages:
-            if self.tools_enabled or self._tool_setup is not None:
+            if self.tools_enabled or self._tool_setup is not None or self._alternate_submission is not None:
                 message = adapt_native_environment_pin(message)
             parts = []
             for part in message.parts:
@@ -878,7 +894,8 @@ class SimpleAgent(BaseAgent):
                 "tool_choice": self.tool_choice,
                 "env_message_mode": "delta", "sdk_max_retries": self.max_retries,
                 "custom_tools": self._tool_setup is not None, "tools_enabled": self.tools_enabled,
-                "native_action_submission": self.tools_enabled or self._tool_setup is not None}
+                "native_action_submission": (self.tools_enabled or self._tool_setup is not None
+                                             or self._alternate_submission is not None)}
         if self.backend == "litellm":
             summary.update({"backend": "litellm", "litellm": dict(self.litellm_config)})
         return summary
@@ -958,6 +975,9 @@ class SimpleAgent(BaseAgent):
                 state.last_identity = request.identity
                 traces[agent_idx] = self._trace(state, archive_start, final=result.text, action=action, extra_events=(snapshot_event,))
                 responses[agent_idx] = {"action": action, "assistant": result.text}
+                selection = next((event["selection"] for event in reversed(state.model.events) if "selection" in event), None)
+                if selection is not None:
+                    responses[agent_idx]["action_selection"] = selection
             return responses, traces
 
     def forward_with_details(self, obs: dict) -> dict:
@@ -1068,6 +1088,7 @@ class SimpleAgent(BaseAgent):
                 if state.directory is not None:
                     state.directory.cleanup()
             self._states.clear()
+            self._alternate_submission = None
             self._transition_tools_enabled = False
             self._realtime_transitions = False
             self._pending_transitions.clear()

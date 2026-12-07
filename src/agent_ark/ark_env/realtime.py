@@ -139,6 +139,11 @@ def execution_mode(config):
 def validate_realtime_config(config):
     """Validate the effective contract without changing old synchronous defaults."""
     if execution_mode(config) == 'sync':
+        rt = config.get('realtime')
+        if isinstance(rt, dict) and 'fast_policy_version' in rt:
+            version = rt['fast_policy_version']
+            if type(version) is not int or version != 0:
+                raise ValueError('realtime.fast_policy_version requires realtime execution')
         return None
     rt = config.get('realtime')
     if not isinstance(rt, dict):
@@ -167,6 +172,15 @@ def validate_realtime_config(config):
     initial = wrapper.get('initial_observation') or {} if isinstance(wrapper, dict) else {}
     if isinstance(initial, dict) and initial.get('enabled', False) not in (False, None, 0, 'false', 'False', '0'):
         raise ValueError('realtime v1 does not support initial_observation warmup')
+    version = rt.get('fast_policy_version', 0)
+    if type(version) is not int or version not in (0, 1):
+        raise ValueError('realtime.fast_policy_version must be 0 or 1')
+    if version == 1 and config.get('action_mode') != 'func':
+        raise ValueError('realtime.fast_policy_version requires action_mode: func')
+    if version == 1:
+        window = config.get('time_between_decisions')
+        if type(window) not in (int, float) or not 0 < window <= 3.402e38:
+            raise ValueError('realtime.fast_policy_version requires a positive time_between_decisions')
     return {'transport_interval_seconds': interval, 'max_episode_sim_seconds': deadline}
 
 
@@ -221,6 +235,10 @@ class RealtimeWorker:
         self._observation_generation = 0
         self._capture_history = False
         self._history = _SnapshotHistory()
+        self._fast_snapshot = None
+        self._fast_lease = None
+        self._fast_interval = None
+        self._fast_delegations = 0
         self._thread = threading.Thread(target=self._run, name='agentark-realtime-owner', daemon=True)
         self._thread.start()
 
@@ -234,6 +252,147 @@ class RealtimeWorker:
     def step(self, actions, *, expected_epoch=None, observation_seq=None, info=None, include_window=False):
         result, window = self._call('step', (deepcopy(actions), expected_epoch, observation_seq, deepcopy(info or {})))
         return (result, window) if include_window else result
+
+    def fast_policy_manifest(self):
+        with self._snapshots_changed:
+            generation = self._observation_generation
+            deadline = time.monotonic() + min(3.0, max(0.75, 4 * (self._fast_interval or 0)))
+            manifest = self._fast_policy_manifest()
+            while (manifest is None and self._fast_interval is not None and self._observing_ready
+                   and not self._terminal and self._error is None and generation == self._observation_generation):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._snapshots_changed.wait(remaining)
+                if generation != self._observation_generation:
+                    return None
+                manifest = self._fast_policy_manifest()
+            return manifest
+
+    def _fast_policy_manifest(self):
+        if self._fast_interval is None or self._fast_snapshot is None or not self._observing_ready:
+            return None
+        data = self._fast_snapshot
+        fields = data.get('fields')
+        delta = data.get('fixed_delta_seconds')
+        maximum = data.get('max_deadline_ticks')
+        if (data.get('version') != 1 or not isinstance(fields, dict)
+                or type(delta) not in (int, float) or not 0 < delta <= 1
+                or type(maximum) is not int or not 1 <= maximum <= 1000):
+            return None
+        sample = next(iter(self._latest[0].values()), {})
+        camera_count = len(sample.get('vis') or [])
+        declared = data.get('camera_ids', [])
+        cameras = [index for index in declared if type(index) is int and 0 <= index < camera_count]
+        return {'version': 1, 'fields': deepcopy(fields), 'cameras': cameras}
+
+    @staticmethod
+    def _split_fast_extension(obs, info):
+        # Sensor values stay in the worker mailbox, out of returned observations,
+        # public video metadata, evaluation history and the model's messages.
+        meta = info.get('realtime') or {}
+        extension = meta.pop('fast_policy', None)
+        for observation in obs.values():
+            observation_meta = observation.get('realtime')
+            if isinstance(observation_meta, dict):
+                candidate = observation_meta.pop('fast_policy', None)
+                if extension is None:
+                    extension = candidate
+        return extension if isinstance(extension, dict) else None
+
+    def run_fast_policy(self, actions, *, source, fields, camera_ids, wait_seconds, tail_seconds, info,
+                        request_error=None):
+        from agent_ark.ark_env.fast_policy import (
+            FastPolicyInterrupted, FastPolicyLease, MAX_DELEGATIONS, execute_policy, validate_policy_request,
+        )
+
+        if not self._api_lock.acquire(blocking=False):
+            raise RuntimeError('realtime foreground API is busy')
+        try:
+            with self._snapshots_changed:
+                manifest = self._fast_policy_manifest()
+                if manifest is None:
+                    raise RuntimeError('fast policy requires support from the opted-in task, Player and Python wrapper')
+                if self._fast_lease is not None:
+                    raise RuntimeError('a fast policy delegation is already running')
+                if info.get('expected_epoch', self._epoch) != self._epoch:
+                    raise ValueError('stale fast policy episode_epoch')
+                requested = validate_policy_request(manifest, fields, camera_ids, wait_seconds, tail_seconds)
+                meta = snapshot_metadata(self._latest[0], self._latest[3])
+                self._fast_delegations = min(MAX_DELEGATIONS + 1, self._fast_delegations + 1)
+                lease = FastPolicyLease(self._observation_generation, self._epoch, dict(meta), self._fast_snapshot,
+                                        self._fast_interval, MAX_DELEGATIONS - self._fast_delegations)
+                self._fast_lease = lease
+        finally:
+            self._api_lock.release()
+        try:
+            if request_error is None:
+                receipt = execute_policy(self, lease, actions, source, *requested)
+            else:
+                receipt = {'version': 1, 'episode_epoch': lease.epoch, 'status': 'invalid_action',
+                           'detail': request_error, 'samples': 0, 'remaining_delegations': lease.remaining}
+            with self._snapshots_changed:
+                if self._fast_lease is not lease:
+                    raise FastPolicyInterrupted(lease)
+                meta = snapshot_metadata(self._latest[0], self._latest[3])
+                if self._terminal:
+                    receipt.update(status='terminal', action_status=receipt.get('action_status', receipt['status']))
+                receipt.update(ended_sim_time=meta['simulation_time'], observation_seq=meta['observation_seq'],
+                               logical_actions_delta=meta.get('logical_actions', 0) - lease.start_meta.get('logical_actions', 0),
+                               sent_to_unity=lease.sent)
+                result = self._consume(info)
+                result[3]['fast_policy'] = receipt
+                window = self._take_history_window(meta)
+                return result, window
+        finally:
+            with self._snapshots_changed:
+                if self._fast_lease is lease:
+                    self._fast_lease = None
+
+    def read_fast_snapshot(self, lease, after_sequence, wall_deadline):
+        with self._snapshots_changed:
+            while self._fast_lease is lease and lease.generation == self._observation_generation:
+                meta = snapshot_metadata(self._latest[0], self._latest[3])
+                if self._fast_snapshot is None or self._error is not None or self._timed_out:
+                    return None
+                if self._terminal or meta['observation_seq'] > after_sequence:
+                    return self._latest[0], meta, self._fast_snapshot
+                remaining = wall_deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._snapshots_changed.wait(remaining)
+        return None
+
+    def schedule_fast_action(self, lease, actions, source_sequence, deadline_tick, wall_deadline):
+        with self._snapshots_changed:
+            if self._fast_lease is not lease or self._terminal:
+                return 'terminal' if self._terminal else 'rejected_epoch'
+            if lease.command is not None:
+                raise RuntimeError('fast policy submitted more than one action')
+            if self._fast_snapshot is None or self._fast_snapshot.get('action_open'):
+                return 'rejected_busy'
+            meta = snapshot_metadata(self._latest[0], self._latest[3])
+            if (meta['simulation_tick'] > deadline_tick or time.monotonic() >= wall_deadline):
+                return 'rejected_expired'
+            self._sequence += 1
+            lease.command = {
+                'protocol_version': PROTOCOL_VERSION, 'episode_epoch': lease.epoch,
+                'command_seq': self._sequence, 'observation_seq': source_sequence,
+                'actions': deepcopy(actions), 'deadline_tick': deadline_tick,
+            }
+            lease.send_deadline = wall_deadline
+        return None
+
+    def _take_fast_command(self):
+        with self._snapshots_changed:
+            lease = self._fast_lease
+            if lease is None or lease.command is None or lease.sent or self._terminal:
+                return None
+            meta = snapshot_metadata(self._latest[0], self._latest[3])
+            if (meta['simulation_tick'] > lease.command['deadline_tick'] or time.monotonic() >= lease.send_deadline):
+                return None
+            lease.sent = True
+            return lease.command
 
     def observe(self, seconds, *, expected_epoch=None, capture_frames=True):
         """Wait for a forward simulation interval without entering the Unity owner queue."""
@@ -287,6 +446,8 @@ class RealtimeWorker:
             self._observing_ready = False
             self._capture_history = False
             self._history = _SnapshotHistory()
+            self._fast_lease = None
+            self._fast_snapshot = None
             self._snapshots_changed.notify_all()
 
     def close(self):
@@ -317,6 +478,10 @@ class RealtimeWorker:
                     self._closed = True
                     return
                 raise RuntimeError('realtime owner failed; close this environment') from self._error
+            if kind == 'step':
+                with self._snapshots_changed:
+                    if self._fast_lease is not None:
+                        raise RuntimeError('realtime action belongs to the active fast policy delegation')
             future = Future()
             if kind in ('reset', 'close'):
                 self._invalidate_observers()
@@ -339,7 +504,7 @@ class RealtimeWorker:
                 try:
                     request = self._requests.get(block=not self._active)
                 except queue.Empty:
-                    self._advance(None)
+                    self._advance(self._take_fast_command())
                     continue
                 kind, payload, future = request
                 try:
@@ -368,8 +533,13 @@ class RealtimeWorker:
                         self._messages = {}
                         self._func_errors = {}
                         capture_history = info.pop('_realtime_worker_frame_history', False)
+                        fast_interval = info.pop('_realtime_worker_fast_interval', None)
+                        extension = self._split_fast_extension(obs, info)
                         with self._snapshots_changed:
                             self._latest = (obs, {}, {'__all__': self._terminal}, info)
+                            self._fast_interval = fast_interval
+                            self._fast_snapshot = extension
+                            self._fast_delegations = 0
                             self._observing_ready = True
                             self._capture_history = capture_history
                             if capture_history:
@@ -423,23 +593,26 @@ class RealtimeWorker:
                 self._error = exc
                 self._snapshots_changed.notify_all()
             raise
-        for uid, reward in rewards.items():
-            self._rewards[uid] = self._rewards.get(uid, 0.0) + float(reward)
-        self._func_errors.update((info or {}).get('func_render_errors', {}))
-        for uid, value in obs.items():
-            messages = value.get('step_msg') or []
-            if isinstance(messages, str):
-                messages = [messages]
-            if messages:
-                retained = self._messages.setdefault(uid, [])
-                retained.extend(messages)
-                # Keep feedback bounded independently of the image mailbox.
-                self._messages[uid] = retained[-256:]
+        extension = self._split_fast_extension(obs, info)
         with self._snapshots_changed:
+            for uid, reward in rewards.items():
+                self._rewards[uid] = self._rewards.get(uid, 0.0) + float(reward)
+            self._func_errors.update((info or {}).get('func_render_errors', {}))
+            for uid, value in obs.items():
+                messages = value.get('step_msg') or []
+                if isinstance(messages, str):
+                    messages = [messages]
+                if messages:
+                    retained = self._messages.setdefault(uid, [])
+                    retained.extend(messages)
+                    # Keep feedback bounded independently of the image mailbox.
+                    self._messages[uid] = retained[-256:]
             self._latest = result
+            self._fast_snapshot = extension
             self._terminal = bool(done.get('__all__', False) or meta.get('terminal'))
             if self._capture_history:
                 self._history.append(_camera_snapshot(obs, meta))
+            if self._capture_history or self._fast_interval is not None:
                 self._snapshots_changed.notify_all()
         if self._terminal:
             self._active = False
@@ -499,14 +672,17 @@ class RealtimeWorker:
                     '<action_feedback>The submitted action was not executed because '
                     + reason + '.</action_feedback>'
                 )
-        window = None
-        if self._capture_history:
-            meta = result[3]['realtime']
-            sequence = meta['observation_seq']
-            with self._snapshots_changed:
-                window = self._history.window(self._history.delivered_sequence + 1, sequence)
-                self._history.start_window(sequence, meta['simulation_time'])
+        with self._snapshots_changed:
+            window = self._take_history_window(result[3]['realtime'])
         return result, window
+
+    def _take_history_window(self, meta):
+        if not self._capture_history:
+            return None
+        sequence = meta['observation_seq']
+        window = self._history.window(self._history.delivered_sequence + 1, sequence)
+        self._history.start_window(sequence, meta['simulation_time'])
+        return window
 
     def _consume(self, caller_info):
         obs, _, done, info = deepcopy(self._latest)

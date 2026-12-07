@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 import math
 import re
+from dataclasses import dataclass
 from importlib.resources import files
+from typing import Callable
 
 from .models import ModelResponseError
 from .types import Message, ModelCompletion, TextPart, ToolSpec
@@ -26,6 +28,28 @@ SUBMISSION_SPEC = ToolSpec(
 NATIVE_INSTRUCTIONS = files(__package__).joinpath("info", "native_system_prompt.txt").read_text(encoding="utf-8")
 
 _ENVELOPE = re.compile(r"<\s*/?\s*(?:tool_call|params|code)\b[^>]*>", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class AlternateSubmission:
+    """A trusted, case-scoped final selection with a normal action payload."""
+
+    spec: ToolSpec
+    instructions: str
+    normalize: Callable[[dict], tuple[dict, dict]]
+
+    def native_instructions(self) -> str:
+        return (
+            "SimpleAgent native action transport protocol. Use only the supplied task rules, "
+            "observations and visible interaction history. Use declared observation or note "
+            "tools in separate calls if needed. Finish every decision with exactly one standalone "
+            "call to submit_action or " + self.spec.name + ". Put a brief action rationale in "
+            "the assistant message, separate from the tool arguments. For submit_action use "
+            "format tool_call and set content to a JSON string with exactly name and arguments "
+            "from the task's available functions. Task examples describe actions within this "
+            "transport. The adapter selects the action. Read the execution outcome in the next "
+            "observation. Summaries and notes may help you remember prior observations.\n\n" + self.instructions
+        )
 
 
 def _error(detail: str) -> ModelResponseError:
@@ -68,18 +92,22 @@ def _unreachable_submission(args, session):
     raise _error("submission cannot execute as a host tool")
 
 
-def register_submission(registry) -> None:
+def register_submission(registry, alternate: AlternateSubmission | None = None) -> None:
     """Reserve the declaration before caller-owned host tool registration."""
     registry.register(SUBMISSION_SPEC, _unreachable_submission)
+    if alternate is not None:
+        registry.register(alternate.spec, _unreachable_submission)
 
 
-def translate_submission(completion: ModelCompletion, *, max_bytes: int, max_characters: int):
+def translate_submission(completion: ModelCompletion, *, max_bytes: int, max_characters: int,
+                         alternate: AlternateSubmission | None = None):
     """Return (completion, event) while preserving the provider's native pair.
 
     A final submission consumes one finite control slot per decision. It never
     enters ToolRegistry.execute, and ordinary host calls remain runtime-owned.
     """
-    calls = [call for call in completion.tool_calls if call.name == SUBMISSION_NAME]
+    names = {SUBMISSION_NAME} if alternate is None else {SUBMISSION_NAME, alternate.spec.name}
+    calls = [call for call in completion.tool_calls if call.name in names]
     if not calls:
         return completion, None
     if len(calls) != 1 or len(completion.tool_calls) != 1 or completion.context_messages:
@@ -88,9 +116,19 @@ def translate_submission(completion: ModelCompletion, *, max_bytes: int, max_cha
     if len(call.arguments_json.encode("utf-8")) > 131072:
         raise _error("native arguments exceed their byte bound")
     arguments = _strict_json(call.arguments_json)
-    if not isinstance(arguments, dict) or set(arguments) != {"format", "content"}:
-        raise _error("arguments must contain only format and content")
-    kind, content = arguments["format"], arguments["content"]
+    selection = None
+    if alternate is not None and call.name == alternate.spec.name:
+        if not isinstance(arguments, dict):
+            raise _error(f"{call.name} arguments must be an object")
+        try:
+            action, selection = alternate.normalize(arguments)
+        except ValueError as error:
+            raise _error(f"{call.name}: {error}") from None
+        kind, content = "tool_call", json.dumps(action, ensure_ascii=False, allow_nan=False)
+    else:
+        if not isinstance(arguments, dict) or set(arguments) != {"format", "content"}:
+            raise _error("arguments must contain only format and content")
+        kind, content = arguments["format"], arguments["content"]
     if kind not in ("tool_call", "params", "code", "raw") or not isinstance(content, str) or not content.strip():
         raise _error("unsupported format or empty content")
     try:
@@ -128,4 +166,6 @@ def translate_submission(completion: ModelCompletion, *, max_bytes: int, max_cha
         "Synthetic adapter acknowledgement: Adapter selected action; not executed yet; next observation gives outcome."),), tool_call_id=call.call_id)
     event = {"kind": "action_translation", "call_id": call.call_id,
              "format": kind, "translated_action": translated, "source": "simple_agent_adapter"}
+    if selection is not None:
+        event["selection"] = {"name": call.name, "arguments": selection}
     return ModelCompletion(translated, completion.usage, context_messages=(assistant, ack)), event
