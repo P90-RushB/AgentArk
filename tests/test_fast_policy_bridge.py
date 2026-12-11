@@ -13,13 +13,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from agent_ark.ark_env import fast_policy
 from agent_ark.ark_env.ark_sub_env import ArkSubEnv
 from agent_ark.ark_env.fast_policy_rules import FastPolicyWorker
-from agent_ark.ark_env.realtime import RealtimeWorker
+from agent_ark.ark_env.realtime import RealtimeWorker, validate_realtime_config
 from test_ark_env_rollout_semantics import make_env
 
 
 _WAIT = "def on_sample(sample, state):\n    return 'wait'"
 _TRIGGER = "def on_sample(sample, state):\n    return 'trigger'"
 _PING = '<tool_call>{"name":"Ping","arguments":{}}</tool_call>'
+
+
+@pytest.mark.parametrize("version", (1, 2))
+def test_fast_policy_requires_func_and_positive_decision_window(version):
+    config = {"execution_mode": "realtime", "action_mode": "func", "time_between_decisions": 1,
+              "engine_para": {"time_scale": 1},
+              "realtime": {"max_episode_sim_seconds": 120, "fast_policy_version": version}}
+    assert validate_realtime_config(config)
+    with pytest.raises(ValueError, match="action_mode: func"):
+        validate_realtime_config(dict(config, action_mode="code"))
+    with pytest.raises(ValueError, match="positive time_between_decisions"):
+        validate_realtime_config(dict(config, time_between_decisions=0))
 
 
 class FakePlayer:
@@ -154,6 +166,109 @@ def delegate(worker, source, *, fields=(), cameras=(), wait=2.0, tail=0.0, epoch
     return worker.run_fast_policy(
         {1: _PING}, source=source, fields=fields, camera_ids=cameras, wait_seconds=wait, tail_seconds=tail, info=info,
     )
+
+
+def test_scoped_subscription_refuses_ambiguous_seat_mapping():
+    from types import SimpleNamespace
+    from agent_ark.ark_env.ark_sub_env import ArkSubEnv
+
+    request = {"fast_policy_subscription": {"active": True}}
+    for seat_map in ({}, {1: 0, 2: 1}):
+        worker = SimpleNamespace(ml_unity_id_map=seat_map)
+        with pytest.raises(ValueError, match="one acting Unity seat"):
+            ArkSubEnv._realtime_transport_step(worker, request)
+
+
+def test_scoped_delegation_binds_revision_and_subscribes_only_requested_sensor(monkeypatch):
+    class ScopedPlayer(FakePlayer):
+        def __init__(self):
+            super().__init__()
+            self.revision = 0
+            self.scope = None
+            self.subscription = None
+            self.subscriptions = []
+            self.echoed_camera = None
+
+        def tick(self, command):
+            if command and "fast_policy_subscription" in command:
+                request = command["fast_policy_subscription"]
+                self.subscriptions.append(request)
+                self.subscription = request if request["active"] else None
+                command = command if "command_seq" in command else None
+            return super().tick(command)
+
+        def _result(self, index, reward):
+            obs, rewards, done, info = super()._result(index, reward)
+            extension = info["realtime"]["fast_policy"]
+            subscription = self.subscription if self.scope else None
+            fields = dict(extension["fields"], speed={"type": "number"}) if self.scope else {}
+            values = {name: 45 for name in subscription["fields"]} if subscription else {}
+            extension.update(version=2, scope_id=self.scope, scope_revision=self.revision,
+                             ready=self.scope is not None, actions=["Ping"] if self.scope else [],
+                             fields=fields, values=values, sample_valid=bool(subscription),
+                             subscription_id=subscription["subscription_id"] if subscription else None,
+                             camera_id=self.echoed_camera if subscription else None)
+            obs[1]["realtime"] = deepcopy(info["realtime"])
+            return obs, rewards, done, info
+
+    player = ScopedPlayer()
+    player.camera_enabled = True
+    worker = RealtimeWorker(player.reset, player.tick, player.close, timeout=2)
+    pack_rgb = fast_policy.pack_rgb
+
+    def require_no_rgb(observations, index):
+        assert index is None
+        return pack_rgb(observations, index)
+
+    monkeypatch.setattr(fast_policy, "pack_rgb", require_no_rgb)
+
+    def run(revision, source=_TRIGGER, fields=(), cameras=()):
+        result, _ = worker.run_fast_policy(
+            {1: _PING}, source=source, fields=fields, camera_ids=cameras, wait_seconds=2, tail_seconds=0,
+            info={"fast_policy_scope_revision": revision}, action_name="Ping",
+        )
+        assert "fast_policy" not in result[0][1]["realtime"]
+        return result[3]["fast_policy"]
+
+    try:
+        worker.reset()
+        assert worker.fast_policy_manifest()["scope_id"] is None
+        assert run(0)["status"] == "rejected_scope"
+        player.revision, player.scope = 1, "cabinet"
+        player.clock.set()
+        deadline = time.monotonic() + 2
+        while worker.fast_policy_manifest()["scope_id"] is None and time.monotonic() < deadline:
+            time.sleep(.01)
+        manifest = worker.fast_policy_manifest()
+        assert set(manifest["fields"]) == {"orbit_deg", "speed"} and manifest["cameras"] == []
+        assert run(0)["status"] == "rejected_scope"
+        assert run(1, fields=["other_cabinet"])["status"] == "rejected_subscription"
+        assert run(1, cameras=[0])["status"] == "rejected_subscription"
+        assert not player.commands and not player.subscriptions
+        receipt = run(1, fields=["orbit_deg"], source=(
+            "def on_sample(sample, state):\n"
+            "    if sample['orbit_deg'] == 45:\n"
+            "        return 'trigger'\n"
+            "    return 'wait'"
+        ))
+        assert receipt["status"] == "completed" and receipt["logical_actions_delta"] == 1
+        assert len(player.commands) == 1
+        assert player.commands[0]["scope_revision"] == 1 and player.commands[0]["subscription_id"] == 1
+        subscription = player.subscriptions[0]
+        assert subscription["active"] and subscription["fields"] == ["orbit_deg"] and subscription["camera_id"] is None
+        player.accepted = player.completed = None
+        player.camera_allowed = True
+        player.echoed_camera = 1
+        player.revision, player.scope = 2, "another_cabinet"
+        deadline = time.monotonic() + 2
+        while worker.fast_policy_manifest()["scope_revision"] != 2 and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert run(1)["status"] == "rejected_scope" and len(player.commands) == 1
+        assert any(not item["active"] for item in player.subscriptions)
+        assert run(2, cameras=[0])["status"] == "rejected_subscription"
+        assert len(player.commands) == 1
+    finally:
+        worker.close()
 
 
 def test_structured_sample_is_private_and_dispatch_waits_for_correlation_and_tail(bridge):

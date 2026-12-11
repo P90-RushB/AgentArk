@@ -59,10 +59,15 @@ class AgentRawBytesChannel(SideChannel):
         payload = {key: command[key] for key in (
             'protocol_version', 'episode_epoch', 'command_seq', 'observation_seq',
         )}
-        if 'deadline_tick' in command:
-            payload['deadline_tick'] = command['deadline_tick']
+        for key in ('deadline_tick', 'scope_revision', 'subscription_id'):
+            if key in command:
+                payload[key] = command[key]
         payload['source'] = source
         self._send_payload('[realtime_act]', json.dumps(payload, ensure_ascii=False, separators=(',', ':')))
+
+    def send_fast_policy_subscription(self, subscription: dict) -> None:
+        self._send_payload('[fast_policy_subscription]',
+                           json.dumps(subscription, ensure_ascii=False, separators=(',', ':')))
 
     def clear_step_msgs(self) -> None:
         self.step_msgs = []

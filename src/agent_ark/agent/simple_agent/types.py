@@ -423,6 +423,7 @@ class AgentRequest:
     identity: AgentInputIdentity
     messages: tuple[Message, ...]
     history_policy: Literal["carry", "omit"] = "omit"
+    decision_context: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.identity, AgentInputIdentity):
@@ -433,8 +434,14 @@ class AgentRequest:
             raise ValueError("messages must be a nonempty immutable tuple")
         if self.history_policy not in ("carry", "omit"):
             raise ValueError("unsupported history policy")
+        if not isinstance(self.decision_context, str):
+            raise ValueError("decision context must be text")
         if any(m.role == "tool" or m.tool_calls or m.native_assistant is not None for m in self.messages):
             raise ValueError("environment input cannot supply runtime tool interactions")
+
+    @property
+    def decision_messages(self) -> tuple[Message, ...]:
+        return (Message.text("developer", self.decision_context),) if self.decision_context else ()
 
 
 @dataclass(frozen=True, slots=True)

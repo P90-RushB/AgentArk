@@ -398,6 +398,69 @@ def test_fast_policy_codex_sdk_rollout_opt_in(fake_sdk, requested, execution, ac
         assert "run_fast_policy" not in str(params)
 
 
+def test_scoped_fast_policy_sdk_sends_only_current_capability_and_binds_its_revision(fake_sdk):
+    from agent_ark.ark_eval.run_api_agent import _run_case_rollout
+
+    action = {"name": "MoveHand", "arguments": {}}
+    ordinary = {"format": "tool_call", "content": json.dumps(action)}
+    selection = {"action": action, "source": "def on_sample(sample, state):\n    return 'trigger'",
+                 "fields": ["orbit_deg"]}
+    fake_sdk.scripts = [
+        successful(envelope("Approach.", [call("submit_action", ordinary)])),
+        successful(envelope("Time the press.", [call("run_fast_policy", selection)])),
+    ]
+
+    class Env:
+        max_attempts = 1
+        max_steps_per_attempt = 3
+        _selected_env_cfg = {"execution_mode": "realtime", "action_mode": "func",
+                             "realtime": {"fast_policy_version": 2}}
+        turn = 0
+
+        def observation(self):
+            return {0: {"messages": [{"role": "user", "content": f"Visible observation {self.turn}"}],
+                        "realtime": {"episode_epoch": "epoch", "observation_seq": self.turn + 1}}}
+
+        def reset(self, **kwargs):
+            return self.observation(), {}
+
+        def fast_policy_manifest(self):
+            active = self.turn == 1
+            return {"version": 2, "scope_id": "cabinet_02" if active else None,
+                    "scope_revision": self.turn, "ready": active, "cameras": [],
+                    "actions": ["MoveHand"] if active else [],
+                    "fields": {"orbit_deg": {"type": "number"}} if active else {},
+                    "values": {"orbit_deg": "private telemetry"}}
+
+        def step(self, action, info):
+            assert info["fast_policy_scope_revision"] == 0
+            self.turn = 1
+            return self.observation(), {}, {"__all__": False}, {"attempt": {"index": 1}}
+
+        def run_fast_policy(self, actions, **kwargs):
+            assert kwargs["fields"] == ["orbit_deg"] and kwargs["camera_ids"] == []
+            assert kwargs["info"] == {"fast_policy_scope_revision": 1, "turn_index": 1,
+                                      "expected_epoch": "epoch", "observation_seq": 2}
+            return self.observation(), {0: 1}, {"__all__": True}, {
+                "attempt": {"index": 1, "done": True, "success": True},
+                "rollout": {"success": True}, "fast_policy": {"status": "completed"},
+            }
+
+    case = {"case_id": "scoped", "task_name": "visible-control", "group_seed": 11,
+            "fast_policy_eval": {"tool_turn_budget": 3}}
+    runtime = build_model_runtimes([{"name": "SDK", "provider": "codex", "agent_type": "simple"}])[0]
+    try:
+        assert _run_case_rollout(Env(), runtime, case)["rollout_success"]
+    finally:
+        runtime["agent"].close()
+    first, second = [str(inputs) for inputs, _ in fake_sdk.requests]
+    assert "capability for this decision: inactive" in first and "orbit_deg" not in first
+    assert "cabinet_02" in second and "orbit_deg" in second
+    assert "capability for this decision: inactive" not in second
+    assert "private telemetry" not in first + second
+    assert fake_sdk.requests[0][1]["output_schema"] == fake_sdk.requests[1][1]["output_schema"]
+
+
 def test_fast_policy_sdk_selection_rejects_mixed_batch_and_does_not_leak_across_reset(fake_sdk):
     from agent_ark.ark_eval.fast_policy import build_fast_policy_submission
 

@@ -30,10 +30,12 @@ def eval_task_resume_name(task_name: str, case_or_result: dict) -> str:
 
 def build_fast_policy_submission(manifest: dict) -> AlternateSubmission:
     """Turn the verified public capability into a final selection spec."""
-    if type(manifest.get('version')) is not int or manifest['version'] != 1:
+    version = manifest.get('version')
+    if type(version) is not int or version not in (1, 2):
         raise ValueError('Unsupported fast-policy manifest version')
-    fields = manifest['fields']
-    cameras = manifest['cameras']
+    scoped = version == 2
+    fields = {} if scoped else manifest['fields']
+    cameras = [] if scoped else manifest['cameras']
 
     def normalize(request: dict) -> tuple[dict, dict]:
         if set(request) - {'action', 'source', 'fields', 'camera_ids', 'wait_ms', 'tail_ms'}:
@@ -53,12 +55,15 @@ def build_fast_policy_submission(manifest: dict) -> AlternateSubmission:
         if size > 4096:
             raise ValueError('source must be at most 4096 UTF-8 bytes')
         names = request.get('fields', [])
-        if (type(names) is not list or len(names) > 32 or any(type(name) is not str or name not in fields for name in names)
+        if (type(names) is not list or len(names) > 32
+                or any(type(name) is not str or not name or len(name) > 64
+                       or (not scoped and name not in fields) for name in names)
                 or len(set(names)) != len(names)):
-            raise ValueError('fields must contain unique names from the manifest')
+            raise ValueError('fields must contain unique sensor names')
         camera_ids = request.get('camera_ids', [])
         if (type(camera_ids) is not list or len(camera_ids) > 1
-                or any(type(camera) is not int or camera not in cameras for camera in camera_ids)):
+                or any(type(camera) is not int or (scoped and not 0 <= camera < 1024)
+                       or (not scoped and camera not in cameras) for camera in camera_ids)):
             raise ValueError('camera_ids must contain zero or one camera from the manifest')
         wait_ms = request.get('wait_ms', 5000)
         tail_ms = request.get('tail_ms', 0)
@@ -121,10 +126,22 @@ def build_fast_policy_submission(manifest: dict) -> AlternateSubmission:
         'wait_ms (default 5000) limits waiting for a trigger. tail_ms (default 0) requests additional '
         'observation after action completion. Both are simulation milliseconds. A receipt distinguishes '
         'dispatch and completion from rejections, timeouts, and episode termination. '
-        'The manifest below lists the available sensors and camera IDs.\n'
-        + json.dumps({'fields': fields, 'cameras': cameras}, ensure_ascii=False, separators=(',', ':'))
     )
+    if scoped:
+        instructions += ('Use the current decision\'s Fast policy capability. Submit a rule only when it is '
+                         'ready, using its listed sensors, camera, and action names. Otherwise use submit_action.')
+    else:
+        instructions += ('The manifest below lists the available sensors and camera IDs.\n'
+                         + json.dumps({'fields': fields, 'cameras': cameras}, ensure_ascii=False, separators=(',', ':')))
     return AlternateSubmission(spec, instructions, normalize)
+
+
+def fast_policy_scope_context(manifest: dict) -> str:
+    if manifest['scope_id'] is None:
+        return 'Fast policy capability for this decision: inactive. Use ordinary actions.'
+    public_data = {key: manifest[key] for key in ('scope_id', 'ready', 'fields', 'cameras', 'actions')}
+    return ('Fast policy capability for this decision: '
+            + json.dumps(public_data, ensure_ascii=False, separators=(',', ':')))
 
 
 def step_fast_policy(env: Any, code_act: dict, info: dict, *, enabled: bool):

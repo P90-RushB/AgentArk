@@ -377,7 +377,8 @@ class SimpleRuntime:
             raise TypeError("input must be AgentRequest")
         identity = request.identity
         self._check_binding(identity)
-        digest = hashlib.sha256(encoded_messages(request.messages) + request.history_policy.encode("ascii")).hexdigest()
+        digest = hashlib.sha256(encoded_messages(request.messages + request.decision_messages)
+                                + request.history_policy.encode("ascii")).hexdigest()
         prior = self._inputs.get(identity)
         if prior is not None:
             if digest != prior:
@@ -1495,11 +1496,11 @@ class SimpleRuntime:
 
     async def _complete_decision(self, request: AgentRequest, session) -> AgentResponse:
         included_events = self._required_events.copy()
-        pinned = self._pinned or ()
+        pinned = (self._pinned or ()) + request.decision_messages
         visible_budget = self.tools is not None and self.config.round_budget_policy == "visible_v1"
         budget_entry = self._append_round_budget(request.identity, session, 1) if visible_budget else None
         round_events = included_events | ({budget_entry.sequence} if budget_entry is not None else set())
-        messages, local_working = await self._compact(request.identity, fresh_decision=True,
+        messages, local_working = await self._compact(request.identity, pinned=pinned, fresh_decision=True,
             **({"required_events": frozenset(round_events)} if visible_budget else {}))
         self._action_attempted.add(request.identity)
         usages: list[ModelUsage] = []

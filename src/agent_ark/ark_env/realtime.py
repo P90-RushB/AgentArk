@@ -173,11 +173,11 @@ def validate_realtime_config(config):
     if isinstance(initial, dict) and initial.get('enabled', False) not in (False, None, 0, 'false', 'False', '0'):
         raise ValueError('realtime v1 does not support initial_observation warmup')
     version = rt.get('fast_policy_version', 0)
-    if type(version) is not int or version not in (0, 1):
-        raise ValueError('realtime.fast_policy_version must be 0 or 1')
-    if version == 1 and config.get('action_mode') != 'func':
-        raise ValueError('realtime.fast_policy_version requires action_mode: func')
-    if version == 1:
+    if type(version) is not int or version not in (0, 1, 2):
+        raise ValueError('realtime.fast_policy_version must be 0, 1 or 2')
+    if version:
+        if config.get('action_mode') != 'func':
+            raise ValueError('realtime.fast_policy_version requires action_mode: func')
         window = config.get('time_between_decisions')
         if type(window) not in (int, float) or not 0 < window <= 3.402e38:
             raise ValueError('realtime.fast_policy_version requires a positive time_between_decisions')
@@ -238,7 +238,10 @@ class RealtimeWorker:
         self._fast_snapshot = None
         self._fast_lease = None
         self._fast_interval = None
+        self._fast_version = None
         self._fast_delegations = 0
+        self._fast_subscription_sequence = 0
+        self._pending_fast_subscription = None
         self._thread = threading.Thread(target=self._run, name='agentark-realtime-owner', daemon=True)
         self._thread.start()
 
@@ -276,15 +279,32 @@ class RealtimeWorker:
         fields = data.get('fields')
         delta = data.get('fixed_delta_seconds')
         maximum = data.get('max_deadline_ticks')
-        if (data.get('version') != 1 or not isinstance(fields, dict)
+        version = data.get('version')
+        if (type(version) is not int or version not in (1, 2) or not isinstance(fields, dict)
+                or (self._fast_version is not None and version != self._fast_version)
                 or type(delta) not in (int, float) or not 0 < delta <= 1
                 or type(maximum) is not int or not 1 <= maximum <= 1000):
             return None
         sample = next(iter(self._latest[0].values()), {})
         camera_count = len(sample.get('vis') or [])
         declared = data.get('camera_ids', [])
+        if not isinstance(declared, list):
+            return None
         cameras = [index for index in declared if type(index) is int and 0 <= index < camera_count]
-        return {'version': 1, 'fields': deepcopy(fields), 'cameras': cameras}
+        manifest = {'version': version, 'fields': deepcopy(fields), 'cameras': cameras}
+        if version == 2:
+            scope_id, revision = data.get('scope_id'), data.get('scope_revision')
+            actions, ready = data.get('actions'), data.get('ready')
+            if (type(revision) is not int or revision < 0 or type(ready) is not bool
+                    or not isinstance(actions, list) or any(type(name) is not str for name in actions)):
+                return None
+            if scope_id is None:
+                if ready or fields or actions or declared:
+                    return None
+            elif type(scope_id) is not str or not scope_id or revision == 0 or not actions:
+                return None
+            manifest.update(scope_id=scope_id, scope_revision=revision, ready=ready, actions=list(actions))
+        return manifest
 
     @staticmethod
     def _split_fast_extension(obs, info):
@@ -301,7 +321,7 @@ class RealtimeWorker:
         return extension if isinstance(extension, dict) else None
 
     def run_fast_policy(self, actions, *, source, fields, camera_ids, wait_seconds, tail_seconds, info,
-                        request_error=None):
+                        request_error=None, action_name=None):
         from agent_ark.ark_env.fast_policy import (
             FastPolicyInterrupted, FastPolicyLease, MAX_DELEGATIONS, execute_policy, validate_policy_request,
         )
@@ -317,19 +337,47 @@ class RealtimeWorker:
                     raise RuntimeError('a fast policy delegation is already running')
                 if info.get('expected_epoch', self._epoch) != self._epoch:
                     raise ValueError('stale fast policy episode_epoch')
-                requested = validate_policy_request(manifest, fields, camera_ids, wait_seconds, tail_seconds)
+                version = manifest['version']
+                rejection = None
+                if version == 2:
+                    revision = info.get('fast_policy_scope_revision')
+                    if (manifest['scope_id'] is None or type(revision) is not int
+                            or revision != manifest['scope_revision']):
+                        rejection = 'rejected_scope'
+                    elif not manifest['ready']:
+                        rejection = 'rejected_not_ready'
+                    elif request_error is None and action_name not in manifest['actions']:
+                        rejection = 'rejected_action'
+                requested = None
+                if rejection is None:
+                    try:
+                        requested = validate_policy_request(manifest, fields, camera_ids, wait_seconds, tail_seconds)
+                    except ValueError:
+                        if version == 1:
+                            raise
+                        rejection = 'rejected_subscription'
                 meta = snapshot_metadata(self._latest[0], self._latest[3])
                 self._fast_delegations = min(MAX_DELEGATIONS + 1, self._fast_delegations + 1)
                 lease = FastPolicyLease(self._observation_generation, self._epoch, dict(meta), self._fast_snapshot,
                                         self._fast_interval, MAX_DELEGATIONS - self._fast_delegations)
+                if version == 2:
+                    lease.scope_revision = manifest['scope_revision']
+                    if (rejection is None and request_error is None and lease.remaining >= 0
+                            and not meta.get('terminal') and not lease.start_extension.get('action_open')):
+                        self._fast_subscription_sequence += 1
+                        lease.subscription_id = self._fast_subscription_sequence
+                        self._pending_fast_subscription = self._subscription_request(lease, *requested[:2])
                 self._fast_lease = lease
         finally:
             self._api_lock.release()
         try:
-            if request_error is None:
+            if rejection is not None:
+                receipt = {'version': lease.version, 'episode_epoch': lease.epoch, 'status': rejection,
+                           'samples': 0, 'remaining_delegations': lease.remaining}
+            elif request_error is None:
                 receipt = execute_policy(self, lease, actions, source, *requested)
             else:
-                receipt = {'version': 1, 'episode_epoch': lease.epoch, 'status': 'invalid_action',
+                receipt = {'version': lease.version, 'episode_epoch': lease.epoch, 'status': 'invalid_action',
                            'detail': request_error, 'samples': 0, 'remaining_delegations': lease.remaining}
             with self._snapshots_changed:
                 if self._fast_lease is not lease:
@@ -347,7 +395,17 @@ class RealtimeWorker:
         finally:
             with self._snapshots_changed:
                 if self._fast_lease is lease:
+                    if lease.subscription_id is not None:
+                        self._pending_fast_subscription = self._subscription_request(lease, (), None, active=False)
                     self._fast_lease = None
+
+    @staticmethod
+    def _subscription_request(lease, fields, camera, *, active=True):
+        return {
+            'episode_epoch': lease.epoch, 'scope_revision': lease.scope_revision,
+            'subscription_id': lease.subscription_id, 'active': active,
+            'fields': list(fields), 'camera_id': camera,
+        }
 
     def read_fast_snapshot(self, lease, after_sequence, wall_deadline):
         with self._snapshots_changed:
@@ -371,6 +429,9 @@ class RealtimeWorker:
                 raise RuntimeError('fast policy submitted more than one action')
             if self._fast_snapshot is None or self._fast_snapshot.get('action_open'):
                 return 'rejected_busy'
+            rejection = self._fast_scope_rejection(lease)
+            if rejection is not None:
+                return rejection
             meta = snapshot_metadata(self._latest[0], self._latest[3])
             if (meta['simulation_tick'] > deadline_tick or time.monotonic() >= wall_deadline):
                 return 'rejected_expired'
@@ -380,13 +441,22 @@ class RealtimeWorker:
                 'command_seq': self._sequence, 'observation_seq': source_sequence,
                 'actions': deepcopy(actions), 'deadline_tick': deadline_tick,
             }
+            if lease.version == 2:
+                lease.command.update(scope_revision=lease.scope_revision, subscription_id=lease.subscription_id)
             lease.send_deadline = wall_deadline
         return None
+
+    def _fast_scope_rejection(self, lease):
+        from agent_ark.ark_env.fast_policy import scope_rejection
+
+        return scope_rejection(lease, self._fast_snapshot)
 
     def _take_fast_command(self):
         with self._snapshots_changed:
             lease = self._fast_lease
             if lease is None or lease.command is None or lease.sent or self._terminal:
+                return None
+            if self._fast_scope_rejection(lease) is not None:
                 return None
             meta = snapshot_metadata(self._latest[0], self._latest[3])
             if (meta['simulation_tick'] > lease.command['deadline_tick'] or time.monotonic() >= lease.send_deadline):
@@ -448,6 +518,7 @@ class RealtimeWorker:
             self._history = _SnapshotHistory()
             self._fast_lease = None
             self._fast_snapshot = None
+            self._pending_fast_subscription = None
             self._snapshots_changed.notify_all()
 
     def close(self):
@@ -534,12 +605,15 @@ class RealtimeWorker:
                         self._func_errors = {}
                         capture_history = info.pop('_realtime_worker_frame_history', False)
                         fast_interval = info.pop('_realtime_worker_fast_interval', None)
+                        fast_version = info.pop('_realtime_worker_fast_version', None)
                         extension = self._split_fast_extension(obs, info)
                         with self._snapshots_changed:
                             self._latest = (obs, {}, {'__all__': self._terminal}, info)
                             self._fast_interval = fast_interval
+                            self._fast_version = fast_version
                             self._fast_snapshot = extension
                             self._fast_delegations = 0
+                            self._fast_subscription_sequence = 0
                             self._observing_ready = True
                             self._capture_history = capture_history
                             if capture_history:
@@ -582,6 +656,11 @@ class RealtimeWorker:
 
     def _advance(self, command):
         try:
+            with self._snapshots_changed:
+                subscription = self._pending_fast_subscription
+                self._pending_fast_subscription = None
+            if subscription is not None:
+                command = {**(command or {}), 'fast_policy_subscription': subscription}
             result = self._tick(command)
             obs, rewards, done, info = result
             meta = snapshot_metadata(obs, info)

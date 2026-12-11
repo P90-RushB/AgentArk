@@ -348,8 +348,11 @@ class ArkSubEnv(object):
                                                          if key != 'fast_policy'})
             info['_realtime_worker_frame_history'] = EnvWrapper._on_demand_video_enabled(self.env_info_mgr.env_config)
             realtime = self.env_info_mgr.env_config['realtime']
-            if realtime.get('fast_policy_version') == 1:
+            if realtime.get('fast_policy_version') == 2 and len(self.ml_unity_id_map) != 1:
+                raise ValueError('Scoped fast policy requires one acting Unity seat')
+            if realtime.get('fast_policy_version') in (1, 2):
                 info['_realtime_worker_fast_interval'] = realtime.get('transport_interval_seconds', 0.1)
+                info['_realtime_worker_fast_version'] = realtime['fast_policy_version']
         else:
             info['_realtime_worker_sync'] = True
             self._delivered_realtime_metadata = None
@@ -385,7 +388,7 @@ class ArkSubEnv(object):
             return
         if capture_interval is not None:
             payload['capture_interval'] = capture_interval
-        if (payload.get('realtime') or {}).get('fast_policy_version') == 1:
+        if (payload.get('realtime') or {}).get('fast_policy_version') in (1, 2):
             # The new scene must have the same task parameters before its first
             # observation, even if a reset returns a residual terminal batch.
             payload['task_params'] = env_cfg.get('task_params') or {}
@@ -426,8 +429,9 @@ class ArkSubEnv(object):
             raise ValueError('fast policy accepts exactly one ordinary Func action')
         ml_id, action = candidates[0]
         request_error = None
+        action_name = None
         try:
-            validate_policy_action(action, self._tool_manifest_by_unity_id.get(self.ml_unity_id_map[ml_id]))
+            action_name = validate_policy_action(action, self._tool_manifest_by_unity_id.get(self.ml_unity_id_map[ml_id]))
         except ValueError:
             request_error = 'Use exactly one advertised Func action with valid argument types and ranges.'
         self._transition_frames = {}
@@ -435,7 +439,7 @@ class ArkSubEnv(object):
         step_info.setdefault('expected_epoch', (self._delivered_realtime_metadata or {}).get('episode_epoch'))
         result, window = worker.run_fast_policy(
             code_act, source=source, fields=fields, camera_ids=camera_ids, wait_seconds=wait_seconds,
-            tail_seconds=tail_seconds, info=step_info, request_error=request_error,
+            tail_seconds=tail_seconds, info=step_info, request_error=request_error, action_name=action_name,
         )
         return self._deliver_realtime_result(result, window)
 
@@ -505,10 +509,16 @@ class ArkSubEnv(object):
         )
 
     def _realtime_transport_step(self, command):
+        subscription = (command or {}).get('fast_policy_subscription')
+        if subscription is not None and len(self.ml_unity_id_map) != 1:
+            raise ValueError('Scoped fast policy requires one acting Unity seat')
         dummy_act = self.env_spec.action_spec.empty_action(self.env_num)
         self.env.set_actions(self.behavior_name, dummy_act)
         func_render_errors = {}
-        if command is None:
+        if subscription is not None:
+            unity_id = next(iter(self.ml_unity_id_map.values()))
+            self.code_act_channels[unity_id].send_fast_policy_subscription(subscription)
+        if command is None or 'actions' not in command:
             self.send_code_act(agent_id=-1, code_act={})
         else:
             actions = command['actions'] or {}

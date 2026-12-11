@@ -690,7 +690,7 @@ class SimpleAgent(BaseAgent):
                         if matches:
                             attempt = max(attempt, int(matches[-1]))
         identity = AgentInputIdentity(self._run_id, self._case_id, "attempt-" + str(attempt), str(agent_idx), 0, "turn-" + str(state.turn + 1))
-        return state, AgentRequest(identity, pins + dynamic, "carry"), dynamic, attempt, messages
+        return state, AgentRequest(identity, pins + dynamic, "carry", obs_dict.get("decision_context", "")), dynamic, attempt, messages
 
     def build_request_messages(self, obs: dict) -> dict:
         """Preview pre-compaction context without accepting or consuming input.
@@ -707,7 +707,7 @@ class SimpleAgent(BaseAgent):
                 state, request, dynamic, _, _ = self._prepare(agent_idx, obs_dict, preview=True)
                 pins = tuple(message for message in request.messages if message.role in ("system", "developer"))
                 previous = tuple(message for message in state.runtime.working_snapshot if message.role not in ("system", "developer"))
-                out[agent_idx] = chat_messages(pins + previous + dynamic)
+                out[agent_idx] = chat_messages(pins + request.decision_messages + previous + dynamic)
             return out
 
     def enable_alternate_submission(self, submission: AlternateSubmission) -> None:

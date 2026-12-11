@@ -27,6 +27,12 @@ class FastPolicyLease:
     command: dict | None = None
     sent: bool = False
     send_deadline: float = 0.0
+    scope_revision: int | None = None
+    subscription_id: int | None = None
+
+    @property
+    def version(self):
+        return 2 if self.scope_revision is not None else FAST_POLICY_VERSION
 
 
 class FastPolicyInterrupted(RuntimeError):
@@ -35,7 +41,7 @@ class FastPolicyInterrupted(RuntimeError):
     def __init__(self, lease):
         super().__init__('fast policy delegation was interrupted by reset or close')
         self.receipt = {
-            'version': FAST_POLICY_VERSION, 'episode_epoch': lease.epoch,
+            'version': lease.version, 'episode_epoch': lease.epoch,
             'status': 'interrupted', 'sent_to_unity': lease.sent,
             'command_seq': lease.command['command_seq'] if lease.command else None,
             'action_status': 'unknown' if lease.sent else 'not_sent',
@@ -91,6 +97,7 @@ def validate_policy_action(action, manifest):
         if not correct:
             raise ValueError(f'fast policy action argument {key} does not match its advertised scalar type')
     render_tool_call_to_csharp(action, manifest)
+    return name
 
 
 def pack_rgb(observations, index):
@@ -104,6 +111,19 @@ def pack_rgb(observations, index):
         return None
     image = original.convert('RGB')
     return FastPolicyRgbFrame(image.width, image.height, image.tobytes())
+
+
+def scope_rejection(lease, extension, *, require_subscription=True):
+    if lease.version == 1:
+        return None
+    scope = extension or {}
+    if scope.get('scope_id') is None or scope.get('scope_revision') != lease.scope_revision:
+        return 'rejected_scope'
+    if not scope.get('ready'):
+        return 'rejected_not_ready'
+    if require_subscription and scope.get('subscription_id') != lease.subscription_id:
+        return 'rejected_subscription'
+    return None
 
 
 def _command_state(lease, meta, extension, receipt):
@@ -134,7 +154,7 @@ def execute_policy(owner, lease, actions, source, fields, camera, wait_seconds, 
     start = lease.start_meta
     sequence = start['observation_seq']
     receipt = {
-        'version': FAST_POLICY_VERSION, 'episode_epoch': lease.epoch,
+        'version': lease.version, 'episode_epoch': lease.epoch,
         'started_sim_time': start['simulation_time'], 'samples': 0, 'remaining_delegations': lease.remaining,
     }
     if start.get('terminal'):
@@ -160,6 +180,14 @@ def execute_policy(owner, lease, actions, source, fields, camera, wait_seconds, 
                     return dict(receipt, status='terminal')
                 if meta['simulation_time'] >= cutoff:
                     return dict(receipt, status='no_trigger')
+                if lease.version == 2:
+                    rejection = scope_rejection(lease, extension, require_subscription=False)
+                    if rejection:
+                        return dict(receipt, status=rejection)
+                    if extension.get('subscription_id') != lease.subscription_id:
+                        continue
+                    if extension.get('camera_id') != camera:
+                        return dict(receipt, status='rejected_subscription')
                 if extension.get('sample_valid') is False:
                     continue
                 receipt['samples'] += 1
@@ -209,5 +237,9 @@ def execute_policy(owner, lease, actions, source, fields, camera, wait_seconds, 
             return dict(receipt, status='action_in_flight' if lease.sent else 'observation_stalled')
         _, meta, extension = read
         sequence = meta['observation_seq']
-        if not lease.sent and (meta['simulation_tick'] > deadline_tick or time.monotonic() >= lease.send_deadline):
-            return dict(receipt, status='rejected_expired')
+        if not lease.sent:
+            rejection = scope_rejection(lease, extension)
+            if rejection:
+                return dict(receipt, status=rejection)
+            if meta['simulation_tick'] > deadline_tick or time.monotonic() >= lease.send_deadline:
+                return dict(receipt, status='rejected_expired')

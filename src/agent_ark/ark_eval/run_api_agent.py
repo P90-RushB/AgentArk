@@ -27,7 +27,8 @@ from agent_ark.ark_env.direct_env import EnvInfoManager, EnvWrapper
 from agent_ark.ark_env.realtime import execution_mode
 from agent_ark.interaction import HookManager, HumanActionBroker, HumanInteractiveAgent, LocalViewerHook
 from agent_ark.interaction.serialization import observation_event_metadata, serialize_action_details, serialize_obs_map
-from .fast_policy import build_fast_policy_submission, eval_fast_policy_options, eval_task_resume_name, step_fast_policy
+from .fast_policy import (build_fast_policy_submission, eval_fast_policy_options, eval_task_resume_name,
+                          fast_policy_scope_context, step_fast_policy)
 from .model_trace import capture_image_reference, referenced_image_assets
 from .evaluation_identity import (
     build_evaluation_identity, identity_suffix, matching_resume_key, resolved_agent_name,
@@ -1139,15 +1140,18 @@ def _run_case_rollout(
     get_fast_policy_manifest = getattr(env, 'fast_policy_manifest', None)
     fast_policy_enabled = False
     manifest = None
+    requested_fast_policy_version = (initial_env_cfg.get('realtime') or {}).get('fast_policy_version')
     if (isinstance(fast_policy_cfg, dict) and callable(enable_fast_policy) and callable(get_fast_policy_manifest)
             and callable(getattr(env, 'run_fast_policy', None)) and execution_mode(initial_env_cfg) == 'realtime'
             and initial_env_cfg.get('action_mode') == 'func'):
         manifest = get_fast_policy_manifest()
-        if manifest is not None:
+        expected_version = 1 if requested_fast_policy_version is None else requested_fast_policy_version
+        if manifest is not None and manifest['version'] == expected_version:
             enable_fast_policy(build_fast_policy_submission(manifest))
             fast_policy_enabled = True
-        elif (initial_env_cfg.get('realtime') or {}).get('fast_policy_version') == 1:
+        elif requested_fast_policy_version in (1, 2):
             raise RuntimeError('Requested fast policy profile did not receive a task/Player capability handshake')
+    scoped_fast_policy = fast_policy_enabled and manifest['version'] == 2
     on_demand_transitions = EnvWrapper._on_demand_video_enabled(initial_env_cfg)
     if on_demand_transitions:
         enable_transition_tools = getattr(agent, 'enable_transition_tools', None)
@@ -1184,8 +1188,17 @@ def _run_case_rollout(
         for turn_idx in range(turn_limit):
             failed_turn = {'turn_index': int(turn_idx), 'phase': 'prepare_request', 'env_action_status': 'not_submitted'}
             failure_trace = {}
+            decision_manifest = None
+            model_obs = obs
+            if scoped_fast_policy:
+                decision_manifest = get_fast_policy_manifest()
+                if decision_manifest is None or decision_manifest['version'] != 2:
+                    raise RuntimeError('Scoped fast policy capability handshake unavailable for this decision')
+                capability = fast_policy_scope_context(decision_manifest)
+                model_obs = {agent_id: {**value, 'decision_context': capability}
+                             for agent_id, value in obs.items()}
             request_messages = collect_step_messages(obs)
-            raw_request_by_agent = collect_raw_request_messages(agent, obs)
+            raw_request_by_agent = collect_raw_request_messages(agent, model_obs)
             hooks.emit(
                 'agent_request',
                 {
@@ -1217,7 +1230,7 @@ def _run_case_rollout(
                 except (AttributeError, TypeError):
                     pass
             try:
-                code_act, raw_response_by_agent = forward_agent_with_trace(agent, obs, image_assets=model_trace_images)
+                code_act, raw_response_by_agent = forward_agent_with_trace(agent, model_obs, image_assets=model_trace_images)
             except Exception:
                 # Failed calls have useful audit input/output too. Publish only the
                 # recorded trace, never provider exception text or a guessed action.
@@ -1264,6 +1277,8 @@ def _run_case_rollout(
             if realtime_observation is not None:
                 action_info['expected_epoch'] = realtime_observation['episode_epoch']
                 action_info['observation_seq'] = realtime_observation['observation_seq']
+            if decision_manifest is not None:
+                action_info['fast_policy_scope_revision'] = decision_manifest['scope_revision']
             transition, selection = step_fast_policy(env, code_act, action_info, enabled=fast_policy_enabled)
             next_obs, reward, done, step_info = transition
             failed_turn.update(phase='env_result', env_action_status='returned')
@@ -1291,7 +1306,7 @@ def _run_case_rollout(
             rollout_success = bool(rollout_info.get('success', False))
             rollout_truncated = bool(rollout_info.get('truncated', False))
             obs = next_obs
-            if (fast_policy_enabled and (step_info.get('attempt') or {}).get('auto_reset')
+            if (fast_policy_enabled and not scoped_fast_policy and (step_info.get('attempt') or {}).get('auto_reset')
                     and get_fast_policy_manifest() != manifest):
                 raise RuntimeError('Fast policy capability changed after attempt reset')
             terminal = rollout_success or rollout_truncated or turn_idx + 1 == turn_limit
