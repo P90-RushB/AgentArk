@@ -23,9 +23,33 @@ def eval_fast_policy_options(eval_cfg: dict) -> dict:
 
 def eval_task_resume_name(task_name: str, case_or_result: dict) -> str:
     options = case_or_result.get('fast_policy_eval')
-    if not isinstance(options, dict):
-        return task_name
-    return json.dumps([task_name, TOOL_NAME, 1, options.get('tool_turn_budget')], separators=(',', ':'))
+    name = (json.dumps([task_name, TOOL_NAME, 1, options.get('tool_turn_budget')], separators=(',', ':'))
+            if isinstance(options, dict) else task_name)
+    replay = case_or_result.get('realtime_replay')
+    mode = case_or_result.get('record_realtime_replay')
+    if mode is False:
+        return json.dumps([name, 'realtime_replay', False], separators=(',', ':'))
+    request = case_or_result.get('realtime_replay_request')
+    if not isinstance(request, dict):
+        request = (realtime_replay_request(case_or_result) if 'task_name' in case_or_result else {})
+    automatic = isinstance(replay, dict) and replay.get('automatic') is True
+    if mode is True or (isinstance(replay, dict) and replay.get('version') == 1 and not automatic):
+        # A completed legacy result has no dispatch ledger and cannot satisfy
+        # an explicitly requested replay recording run.
+        return json.dumps([name, 'realtime_replay', 1, request.get('start_attempt_index'),
+                           request.get('max_attempts')], separators=(',', ':'))
+    # Default runs retain the ordinary key. Separate explicit attempt overrides
+    # so two schedules sharing a task and seed cannot overwrite one another.
+    if request and not options and (automatic or 'task_name' in case_or_result):
+        return json.dumps([name, 'automatic_realtime_replay', 1, request.get('start_attempt_index'),
+                           request.get('max_attempts')], separators=(',', ':'))
+    return name
+
+
+def realtime_replay_request(case: dict) -> dict:
+    """Keep explicit attempt overrides distinct from the effective run budget."""
+    return {key: str(case[key]) for key in ('start_attempt_index', 'max_attempts')
+            if case.get(key) is not None}
 
 
 def build_fast_policy_submission(manifest: dict) -> AlternateSubmission:

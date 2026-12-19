@@ -28,7 +28,7 @@ from agent_ark.ark_env.realtime import execution_mode
 from agent_ark.interaction import HookManager, HumanActionBroker, HumanInteractiveAgent, LocalViewerHook
 from agent_ark.interaction.serialization import observation_event_metadata, serialize_action_details, serialize_obs_map
 from .fast_policy import (build_fast_policy_submission, eval_fast_policy_options, eval_task_resume_name,
-                          fast_policy_scope_context, step_fast_policy)
+                          fast_policy_scope_context, realtime_replay_request, step_fast_policy)
 from .model_trace import capture_image_reference, referenced_image_assets
 from .evaluation_identity import (
     build_evaluation_identity, identity_suffix, matching_resume_key, resolved_agent_name,
@@ -498,6 +498,11 @@ def _task_info_available_names(task_infos: List[Dict[str, Any]]) -> List[str]:
 
 def build_eval_cases(env_cfg: Dict[str, Any], eval_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
     fast_policy_options = eval_fast_policy_options(eval_cfg)
+    replay_options = {}
+    if 'record_realtime_replay' in eval_cfg:
+        if not isinstance(eval_cfg['record_realtime_replay'], bool):
+            raise ValueError('eval.record_realtime_replay must be boolean')
+        replay_options['record_realtime_replay'] = eval_cfg['record_realtime_replay']
     uses_task_store = _eval_env_uses_task_store(env_cfg)
     available_task_names: List[str] = []
     if uses_task_store:
@@ -538,6 +543,7 @@ def build_eval_cases(env_cfg: Dict[str, Any], eval_cfg: Dict[str, Any]) -> List[
                 'task_name': task_name,
                 'group_seed': group_seed,
                 **fast_policy_options,
+                **replay_options,
             }
             if env_id is not None:
                 case['env_id'] = int(env_id)
@@ -553,6 +559,11 @@ def build_eval_cases(env_cfg: Dict[str, Any], eval_cfg: Dict[str, Any]) -> List[
             ):
                 if optional_field in case_cfg:
                     case[optional_field] = deepcopy(case_cfg[optional_field])
+            if 'record_realtime_replay' in case_cfg:
+                enabled = case_cfg['record_realtime_replay']
+                if not isinstance(enabled, bool):
+                    raise ValueError(f'eval.cases[{idx}].record_realtime_replay must be boolean')
+                case['record_realtime_replay'] = enabled
             cases.append(case)
 
         if len(task_names_in_cases) > 1:
@@ -592,6 +603,7 @@ def build_eval_cases(env_cfg: Dict[str, Any], eval_cfg: Dict[str, Any]) -> List[
                 'task_name': task_name,
                 'group_seed': group_seed,
                 **fast_policy_options,
+                **replay_options,
             }
             if fixed_env_id is not None:
                 case['env_id'] = int(fixed_env_id)
@@ -604,6 +616,7 @@ def build_eval_cases(env_cfg: Dict[str, Any], eval_cfg: Dict[str, Any]) -> List[
             'task_name': task_name,
             'group_seed': int(rng.randint(1, _MAX_GROUP_SEED)),
             **fast_policy_options,
+            **replay_options,
         }
         if fixed_env_id is not None:
             case['env_id'] = int(fixed_env_id)
@@ -1095,6 +1108,37 @@ def _exact_action_details(code_act: Dict[int, Any]) -> Dict[str, Any]:
             for uid, payload in code_act.items()}
 
 
+def _validate_codex_player_delta_contract(env: ArkEnv, model_runtime: Dict[str, Any]) -> None:
+    """Check the effective contract before a persistent Codex player receives input."""
+    if (resolved_agent_name(model_runtime) != 'codex'
+            or not _normalize_player_feedback_cfg(model_runtime.get('player_feedback'))['enabled']):
+        return
+
+    # The packaged evaluation runner always uses ArkEnv. Other callers may
+    # supply their own environment implementation to evaluate_case.
+    rollout_ctx = getattr(env, 'rollout_ctx', None)
+    if rollout_ctx is None:
+        return
+    messages = rollout_ctx.msg_ctx
+    required = {
+        'enabled': True,
+        'only_return_messages': True,
+        'append_only': True,
+        'return_mode': 'delta',
+        'history_only_on_attempt_start': True,
+    }
+    invalid = [f'{key}={getattr(messages, key, None)!r} (expected {value!r})'
+               for key, value in required.items() if getattr(messages, key, None) != value]
+    if invalid:
+        raise ValueError('CodexAgent player_feedback requires effective incremental messages: '
+                         + ', '.join(invalid))
+
+
+def _has_history_prefix(snapshot):
+    # A zero-attempt prefix is normally represented as {seat: []}.
+    return any(snapshot.values()) if isinstance(snapshot, dict) else bool(snapshot)
+
+
 def _run_case_rollout(
     env: ArkEnv,
     model_runtime: Dict[str, Any],
@@ -1117,6 +1161,19 @@ def _run_case_rollout(
     history_snapshot = case.get('history_snapshot', None) if isinstance(case, dict) else None
     start_attempt_index = case.get('start_attempt_index', None) if isinstance(case, dict) else None
     case_max_attempts = case.get('max_attempts', max_attempts) if isinstance(case, dict) else max_attempts
+    sub_env = getattr(env, 'sub_env', None)
+    recording_requested = case.get('record_realtime_replay')
+    if recording_requested is True:
+        if _has_history_prefix(history_snapshot):
+            raise ValueError('Realtime replay recording v1 does not support loaded history prefixes')
+        if 'fast_policy_eval' in case:
+            raise ValueError('Realtime replay recording v1 does not support fast policy')
+        if not callable(getattr(sub_env, 'enable_realtime_recording', None)):
+            raise ValueError('Realtime replay recording requires an ArkSubEnv')
+        sub_env.enable_realtime_recording()
+    elif (getattr(sub_env, 'realtime_recording_enabled', False)
+            and not getattr(sub_env, 'realtime_replay_enabled', False)):
+        sub_env.enable_realtime_recording(False)
 
     started_at = time.time()
     obs, info = env.reset(
@@ -1127,6 +1184,7 @@ def _run_case_rollout(
         max_attempts=case_max_attempts,
         start_attempt_index=start_attempt_index,
     )
+    _validate_codex_player_delta_contract(env, model_runtime)
     agent.reset()
     take_transition_frames = getattr(env, 'take_transition_frames', None)
     queue_transition_frames = getattr(agent, 'queue_transition_frames', None)
@@ -1135,6 +1193,26 @@ def _run_case_rollout(
     unity_id = pick_single_unity_agent(obs)
     initial_obs = obs[unity_id]
     initial_env_cfg = getattr(env, '_selected_env_cfg', None) or getattr(env.sub_env.env_info_mgr, 'env_config', {}) or {}
+    record_realtime = getattr(sub_env, 'realtime_recording_enabled', False) is True
+    if recording_requested is True and not record_realtime:
+        raise RuntimeError('Realtime replay recording was not activated')
+    reset_plan = getattr(env, '_last_reset_plan', None)
+    seeded = isinstance(reset_plan, dict) and _has_history_prefix(reset_plan.get('history_snapshot'))
+    if record_realtime and seeded:
+        raise ValueError('Realtime replay recording v1 does not support loaded history prefixes')
+    automatic = False
+    if (recording_requested is None and not record_realtime and not model_runtime.get('replay')
+            and execution_mode(initial_env_cfg) == 'realtime' and 'fast_policy_eval' not in case
+            and not _has_history_prefix(history_snapshot) and not seeded):
+        # The first reset resolves the selected task and the actual Player protocol.
+        # Carry the decision on step requests. A separate owner call here would
+        # consume a heartbeat and change the first dispatch boundary.
+        try_record = getattr(sub_env, 'try_enable_realtime_recording', None)
+        automatic = callable(try_record) and try_record() is True
+        record_realtime = automatic
+    replay_header = {'version': 1, 'fast_policy_version': 0}
+    if automatic:
+        replay_header['automatic'] = True
     fast_policy_cfg = case.get('fast_policy_eval')
     enable_fast_policy = getattr(agent, 'enable_alternate_submission', None)
     get_fast_policy_manifest = getattr(env, 'fast_policy_manifest', None)
@@ -1152,6 +1230,8 @@ def _run_case_rollout(
         elif requested_fast_policy_version in (1, 2):
             raise RuntimeError('Requested fast policy profile did not receive a task/Player capability handshake')
     scoped_fast_policy = fast_policy_enabled and manifest['version'] == 2
+    if record_realtime and fast_policy_enabled:
+        raise ValueError('Realtime replay recording v1 requires ordinary realtime actions, without fast policy')
     on_demand_transitions = EnvWrapper._on_demand_video_enabled(initial_env_cfg)
     if on_demand_transitions:
         enable_transition_tools = getattr(agent, 'enable_transition_tools', None)
@@ -1288,6 +1368,7 @@ def _run_case_rollout(
             total_reward += reward_total
             step_records.append({
                 'turn_index': int(turn_idx),
+                **({'actions': failed_turn['actions']} if record_realtime else {}),
                 'action_preview': preview_action(code_act),
                 'assistant_preview': preview_assistant(code_act),
                 'reward_total': reward_total,
@@ -1348,6 +1429,7 @@ def _run_case_rollout(
             'max_steps_per_attempt': max_steps_per_attempt,
             'rollout_step_budget': rollout_step_budget,
             'start_attempt_index': initial_attempt_index,
+            **({'realtime_replay': replay_header} if record_realtime else {}),
             'initial_env_cfg': _to_jsonable(initial_env_cfg),
             'final_env_cfg': _to_jsonable(getattr(env, '_selected_env_cfg', None) or initial_env_cfg),
             'duration_s': round(time.time() - started_at, 4),
@@ -1367,7 +1449,7 @@ def _run_case_rollout(
         try:
             partial['initial_observation'] = _trajectory_io.encode_trajectory_value({unity_id: initial_obs})
             partial['current_observation'] = _trajectory_io.encode_trajectory_value(obs)
-            if isinstance(history_snapshot, dict):
+            if isinstance(history_snapshot, dict) and not record_realtime:
                 partial['reset_history_snapshot'] = _trajectory_io.encode_history_snapshot(history_snapshot)
         except Exception as capture_error:
             partial['observation_capture_error_type'] = type(capture_error).__name__
@@ -1393,7 +1475,9 @@ def _run_case_rollout(
         **({'final_obs': obs} if include_final_obs else {}),
         'reset_info': info or {},
         'loaded_history_attempt_count': count_history_prefix_attempts(history_snapshot),
-        'start_attempt_index': getattr(env, 'current_attempt_index', start_attempt_index or 1),
+        'start_attempt_index': (initial_attempt_index if record_realtime
+                                else getattr(env, 'current_attempt_index', start_attempt_index or 1)),
+        **({'realtime_replay': replay_header} if record_realtime else {}),
         'turns': len(step_records),
         'total_reward': total_reward,
         'max_attempts': resolved_max_attempts,
@@ -1414,6 +1498,34 @@ def _run_case_rollout(
     }
 
 
+def _finalize_realtime_record(result, case, *, current_attempt_index=None):
+    """Publish only complete automatic schedules. Explicit recording stays strict."""
+    from agent_ark.ark_env.realtime_replay import validate_realtime_record
+
+    automatic = result['realtime_replay'].get('automatic') is True
+    if automatic:
+        result['realtime_replay_request'] = realtime_replay_request(case)
+    try:
+        validate_realtime_record(result)
+    except ValueError as exc:
+        if not automatic:
+            result.update(status='error', error_type='RealtimeReplayRecordError', error=str(exc))
+            return
+        # A later receipt or attempt may lack v1 counters even on a Player
+        # that supplied all of them at reset. Preserve the live evaluation
+        # and the existing partial-rollout evidence, without claiming replay.
+        print(f'[run_api_agent] Automatic realtime record not replayable: {exc}')
+        result.pop('realtime_replay')
+        result.pop('realtime_replay_request')
+        if current_attempt_index is not None:
+            result['start_attempt_index'] = current_attempt_index
+        for step in result['steps']:
+            if 'partial_rollout' not in result:
+                step.pop('actions', None)
+            meta = step['info'].get('sub_env', {}).get('step', {}).get('realtime', {})
+            meta.pop('dispatch', None)
+
+
 def evaluate_case(
     env: ArkEnv,
     model_runtime: Dict[str, Any],
@@ -1426,18 +1538,25 @@ def evaluate_case(
 ) -> Dict[str, Any]:
     player_feedback_cfg = _normalize_player_feedback_cfg(model_runtime.get('player_feedback', None))
     player_feedback_enabled = bool(player_feedback_cfg.get('enabled', False)) and _completed_steps_limit is None
-    rollout = _run_case_rollout(
-        env=env,
-        model_runtime=model_runtime,
-        case=case,
-        max_attempts=None,
-        hook_manager=hook_manager,
-        hooks_cfg=hooks_cfg,
-        phase='eval',
-        include_final_obs=player_feedback_enabled,
-        terminal_transition_records=terminal_transition_records,
-        _completed_steps_limit=_completed_steps_limit,
-    )
+    try:
+        rollout = _run_case_rollout(
+            env=env,
+            model_runtime=model_runtime,
+            case=case,
+            max_attempts=None,
+            hook_manager=hook_manager,
+            hooks_cfg=hooks_cfg,
+            phase='eval',
+            include_final_obs=player_feedback_enabled,
+            terminal_transition_records=terminal_transition_records,
+            _completed_steps_limit=_completed_steps_limit,
+        )
+    finally:
+        # A caller may reuse the same ArkEnv for direct reset/step calls.
+        # Automatic dispatch evidence belongs only to this live evaluation.
+        sub_env = getattr(env, 'sub_env', None)
+        if getattr(sub_env, '_auto_record_realtime', False) is True:
+            sub_env.enable_realtime_recording(False)
     attempt_summary = summarize_attempt_rewards(rollout['step_records'], rollout['reset_info'])
     seed_summary = summarize_seed_fields(
         rollout.get('initial_env_cfg'),
@@ -1525,6 +1644,10 @@ def evaluate_case(
         'actual_env_id': rollout['final_env_cfg'].get('env_id', rollout['initial_env_cfg'].get('env_id')),
         'unity_id': rollout['unity_id'],
         'start_attempt_index': rollout.get('start_attempt_index', 1),
+        **({'realtime_replay': rollout['realtime_replay']} if 'realtime_replay' in rollout else {}),
+        **({'record_realtime_replay': False} if case.get('record_realtime_replay') is False else {}),
+        **({'realtime_replay_request': realtime_replay_request(case)}
+           if case.get('record_realtime_replay') is True else {}),
         'loaded_history_attempt_count': rollout.get('loaded_history_attempt_count', 0),
         'trajectory_ref_resolved': _to_jsonable(case.get('trajectory_ref_resolved', None)),
         'turns': rollout['turns'],
@@ -1564,6 +1687,8 @@ def evaluate_case(
         result.update(status='error', error_type='PartialRolloutReplay',
                       error='Replay of an incomplete rollout; no complete evaluation score',
                       rollout_complete=False, score_reward=None)
+    elif 'realtime_replay' in result:
+        _finalize_realtime_record(result, case, current_attempt_index=getattr(env, 'current_attempt_index', None))
     return result
 
 
@@ -1593,6 +1718,9 @@ def build_error_result(model_runtime: Dict[str, Any], case: Dict[str, Any], erro
         'requested_task_name': case['task_name'],
         'requested_group_seed': int(case['group_seed']),
         'requested_env_id': case.get('env_id', None),
+        **({'record_realtime_replay': case['record_realtime_replay']} if 'record_realtime_replay' in case else {}),
+        **({'realtime_replay_request': realtime_replay_request(case)}
+           if case.get('record_realtime_replay') is True else {}),
         'error_type': type(error).__name__,
         'error': str(error),
         'traceback': traceback.format_exc(limit=8),
@@ -1605,11 +1733,16 @@ def build_error_result(model_runtime: Dict[str, Any], case: Dict[str, Any], erro
         snapshot = {key: deepcopy(value) for key, value in partial.items() if key not in (
             'steps', 'turns', 'total_reward', 'model_trace_images', 'agent_failure_trace',
             'initial_env_cfg', 'final_env_cfg', 'reset_info', 'max_attempts',
-            'max_steps_per_attempt', 'rollout_step_budget', 'start_attempt_index', 'duration_s')}
+            'max_steps_per_attempt', 'rollout_step_budget', 'start_attempt_index', 'duration_s',
+            'realtime_replay')}
         result.update({key: deepcopy(partial[key]) for key in (
             'steps', 'turns', 'total_reward', 'reset_info', 'max_attempts',
             'max_steps_per_attempt', 'rollout_step_budget', 'start_attempt_index', 'duration_s')})
         result.update(rollout_complete=False, partial_rollout=snapshot)
+        if 'realtime_replay' in partial:
+            result['realtime_replay'] = deepcopy(partial['realtime_replay'])
+            if result['realtime_replay'].get('automatic'):
+                _finalize_realtime_record(result, case)
         initial_cfg, final_cfg = partial['initial_env_cfg'], partial['final_env_cfg']
         result['actual_task_name'] = final_cfg.get('task_name', initial_cfg.get('task_name'))
         result['actual_env_id'] = final_cfg.get('env_id', initial_cfg.get('env_id'))
@@ -1671,6 +1804,33 @@ def _expected_eval_resume_keys(cases: List[Dict[str, Any]], model_runtimes: List
     }
 
 
+def _matching_eval_resume_key(record, key, expected_models, cases):
+    match = matching_resume_key(record, key, expected_models)
+    if match is not None and record.get('status') == 'ok' and 'realtime_replay' in record:
+        from agent_ark.ark_env.realtime_replay import validate_realtime_record
+        try:
+            validate_realtime_record(record)
+        except ValueError:
+            return None
+    if key is None or match is not None or 'realtime_replay' in record or 'record_realtime_replay' in record:
+        return match
+    # Unmarked rows can come from sync, unsupported or old realtime runs.
+    # Honor skip_existing_results for compatible legacy results. Only strict
+    # recording requires a valid schedule to have been recorded previously.
+    reset = record.get('reset_info')
+    attempt = reset.get('attempt') if isinstance(reset, dict) else None
+    observed = {'start_attempt_index': attempt.get('index') if isinstance(attempt, dict) else None,
+                'max_attempts': record.get('max_attempts')}
+    names = {eval_task_resume_name(key[0], case) for case in cases
+             if case.get('task_name') == key[0] and 'record_realtime_replay' not in case
+             and 'fast_policy_eval' not in case and realtime_replay_request(case)
+             and all(value is None or case.get(field) is None or str(value) == str(case[field])
+                     for field, value in observed.items())}
+    aliases = {matching_resume_key(record, (name, *key[1:]), expected_models) for name in names}
+    aliases.discard(None)
+    return aliases.pop() if len(aliases) == 1 else None
+
+
 def load_existing_eval_results(
     output_path: str,
     cases: List[Dict[str, Any]],
@@ -1697,7 +1857,7 @@ def load_existing_eval_results(
                 continue
             if not isinstance(record, dict) or record.get('status') != 'ok':
                 continue
-            key = matching_resume_key(record, _eval_result_resume_key(record), expected_models)
+            key = _matching_eval_resume_key(record, _eval_result_resume_key(record), expected_models, cases)
             if key is None:
                 continue
             existing[key] = record
@@ -1732,7 +1892,7 @@ def compact_eval_results_file(
                 entries.append({'kind': 'raw', 'line': line.rstrip('\n'), 'key': None})
                 continue
 
-            key = (matching_resume_key(record, _eval_result_resume_key(record), expected_models)
+            key = (_matching_eval_resume_key(record, _eval_result_resume_key(record), expected_models, cases)
                    if isinstance(record, dict) else None)
             entry_index = len(entries)
             entries.append({'kind': 'record', 'record': record, 'key': key})
@@ -1805,6 +1965,104 @@ def write_eval_result(
     with writer.path.open('w', encoding='utf-8') as f:
         for item in kept_records:
             f.write(json.dumps(_to_jsonable(item), ensure_ascii=False) + '\n')
+
+
+class _RealtimeReplayWriter(JsonlWriter):
+    """Leave an existing sidecar untouched until the first eligible result."""
+
+    def __init__(self, path: str, *, append: bool):
+        self.path = Path(path)
+        self._append = append
+
+    def write(self, record):
+        encoded = json.dumps(_to_jsonable(record), ensure_ascii=False) + '\n'
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open('a' if self._append else 'w', encoding='utf-8') as stream:
+            stream.write(encoded)
+        self._append = True
+
+
+def build_realtime_replay_writer(
+    eval_cfg: Dict[str, Any], *, cases: List[Dict[str, Any]] | None = None, append: bool = False,
+) -> JsonlWriter | None:
+    path = eval_cfg.get('realtime_replay_output_path')
+    if path in (None, ''):
+        return None
+    if not isinstance(path, str):
+        raise ValueError('eval.realtime_replay_output_path must be a path string')
+    path = path.strip()
+    if not path:
+        raise ValueError('eval.realtime_replay_output_path must be a nonempty path')
+    configured = eval_cfg.get('cases') or []
+    default = eval_cfg.get('record_realtime_replay')
+    modes = [(case, case.get('record_realtime_replay', default))
+             for case in (cases if cases is not None else configured or [{}]) if isinstance(case, dict)]
+    if any(mode is True and _has_history_prefix(case.get('history_snapshot')) for case, mode in modes):
+        raise ValueError('Realtime replay recording v1 does not support loaded history prefixes')
+    if all(mode is False for _, mode in modes):
+        raise ValueError('eval.realtime_replay_output_path cannot be used when all recording is disabled')
+    target = Path(path).resolve()
+    trajectory_cfg = eval_cfg.get('trajectory_save') or {}
+    other_paths = [eval_cfg.get('output_path')]
+    if isinstance(trajectory_cfg, dict) and _coerce_bool(trajectory_cfg.get('enabled', False), default=False):
+        other_paths.append(trajectory_cfg.get('output_path'))
+    trajectory_load = eval_cfg.get('trajectory_load') or {}
+    if isinstance(trajectory_load, dict):
+        other_paths.append(trajectory_load.get('path', trajectory_load.get('input_path')))
+    for case in (cases if cases is not None else configured):
+        if isinstance(case, dict):
+            ref = case.get('trajectory_ref_resolved')
+            if isinstance(ref, dict):
+                other_paths.append(ref.get('path'))
+            other_paths.append(case.get('trajectory_path'))
+    if any(value and (Path(value).resolve() == target or Path(str(value).strip()).resolve() == target)
+           for value in other_paths):
+        raise ValueError('Realtime replay output must be separate from result, trajectory and history input files')
+    return _RealtimeReplayWriter(path, append=append)
+
+
+def maybe_write_realtime_replay_record(
+    writer: JsonlWriter | None,
+    result: Dict[str, Any],
+    *,
+    replace_existing_by_resume_key: bool = False,
+) -> None:
+    if writer is None or 'realtime_replay' not in result:
+        return
+    from agent_ark.ark_env.realtime_replay import compact_realtime_record
+    try:
+        compact = compact_realtime_record(result)
+    except ValueError as exc:
+        if result.get('status') == 'ok':
+            raise
+        print(f'[run_api_agent] Incomplete realtime replay evidence: {exc}')
+        return
+    write_eval_result(writer, compact, replace_existing_by_resume_key=replace_existing_by_resume_key)
+
+
+def write_result_with_realtime_evidence(
+    writer: JsonlWriter,
+    replay_writer: JsonlWriter | None,
+    result: Dict[str, Any],
+    *,
+    replace_existing_by_resume_key: bool = False,
+    replace_replay_by_resume_key: bool = False,
+) -> None:
+    # Keep the small schedule available even if serializing the large result
+    # fails, and still write the ordinary result if the sidecar cannot be saved.
+    try:
+        maybe_write_realtime_replay_record(replay_writer, result,
+                                          replace_existing_by_resume_key=replace_replay_by_resume_key)
+    finally:
+        write_eval_result(writer, result, replace_existing_by_resume_key=replace_existing_by_resume_key)
+
+
+def preserve_realtime_result_on_save_failure(result: Dict[str, Any] | None, error: Exception) -> bool:
+    if not isinstance(result, dict) or 'realtime_replay' not in result:
+        return False
+    result.update(status='error', error_type=type(error).__name__, error=str(error),
+                  traceback=traceback.format_exc(limit=8))
+    return True
 
 
 def _trajectory_cfg(eval_cfg: Dict[str, Any], key: str) -> Dict[str, Any]:
@@ -2048,6 +2306,7 @@ def main(args):
     )
     cases = apply_trajectory_load_to_cases(build_eval_cases(env_cfg, eval_cfg), eval_cfg)
     skip_existing_results = _coerce_bool(eval_cfg.get('skip_existing_results', False), default=False)
+    realtime_replay_writer = build_realtime_replay_writer(eval_cfg, cases=cases, append=skip_existing_results)
     compacted_existing_results = 0
     if skip_existing_results:
         compacted_existing_results = compact_eval_results_file(
@@ -2085,6 +2344,11 @@ def main(args):
     print(f"Results will be written to {writer.path}")
     if trajectory_writer is not None:
         print(f"Trajectory records will be written to {trajectory_writer.path}")
+    if realtime_replay_writer is not None:
+        print(f"Realtime replay actions will be written to {realtime_replay_writer.path}")
+        for existing in existing_results_by_key.values():
+            maybe_write_realtime_replay_record(realtime_replay_writer, existing,
+                                               replace_existing_by_resume_key=True)
 
     results: List[Dict[str, Any]] = list(existing_results_by_key.values())
     stop_on_error = bool(eval_cfg.get('stop_on_error', False))
@@ -2138,6 +2402,7 @@ def main(args):
                 runtime_env_cfg['hook_manager'] = hook_manager
                 runtime_env_cfg['hooks'] = hooks_cfg
                 env = ArkEnv(runtime_env_cfg)
+                result = None
                 try:
                     terminal_transition_records = _terminal_transition_archive(eval_cfg, trajectory_writer)
                     result = evaluate_case(
@@ -2158,11 +2423,14 @@ def main(args):
                         terminal_transition_records=terminal_transition_records,
                     )
                 except Exception as e:
-                    result = build_error_result(model_runtime, case, e)
-                    write_eval_result(
+                    if not preserve_realtime_result_on_save_failure(result, e):
+                        result = build_error_result(model_runtime, case, e)
+                    write_result_with_realtime_evidence(
                         writer,
+                        realtime_replay_writer,
                         result,
                         replace_existing_by_resume_key=skip_existing_results,
+                        replace_replay_by_resume_key=skip_existing_results,
                     )
                     results.append(result)
                     hook_manager.emit('error', result, source='run_api_agent')
@@ -2179,10 +2447,12 @@ def main(args):
                         env.close()
 
                 if result.get('status') != 'ok':
-                    write_eval_result(
+                    write_result_with_realtime_evidence(
                         writer,
+                        realtime_replay_writer,
                         result,
                         replace_existing_by_resume_key=skip_existing_results,
+                        replace_replay_by_resume_key=skip_existing_results,
                     )
                     results.append(result)
                     hook_manager.emit('error', result, source='run_api_agent')
@@ -2196,10 +2466,12 @@ def main(args):
                         )
                     continue
 
-                write_eval_result(
+                write_result_with_realtime_evidence(
                     writer,
+                    realtime_replay_writer,
                     result,
                     replace_existing_by_resume_key=skip_existing_results,
+                    replace_replay_by_resume_key=skip_existing_results,
                 )
                 results.append(result)
                 hook_manager.emit(

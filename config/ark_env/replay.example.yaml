@@ -10,6 +10,12 @@ env_cfg:
 replay:
   # JSONL produced by run_api_agent or run_parallel_api_eval.
   records_path: tmp/marble_stop_seed1.jsonl
+  # Keep the default replay mode for synchronous tasks. Eligible single-agent
+  # realtime evaluations automatically include v1 timing in the result JSONL.
+  # For timing replay, select a recorded case from that JSONL or the optional
+  # compact copy, reuse the same task/runtime settings and enable the flag below.
+  # Older action-only records lack a dispatch schedule.
+  # realtime: true
 
   # Select one or more saved records. record_index is zero-based; record_lines are one-based.
   record_index: 0
@@ -25,7 +31,8 @@ replay:
   # Reuse the saved max_attempts so the replay consumes the same rollout budget.
   use_record_max_attempts: true
 
-  # Slow down replay enough for the browser viewer to be readable.
+  # Slow down synchronous replay enough for the browser viewer to be readable.
+  # Realtime replay uses recorded simulation boundaries instead of this delay.
   step_delay_s: 0.5
 
   # Optional: save replay verification results.

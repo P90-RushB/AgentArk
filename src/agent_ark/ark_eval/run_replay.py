@@ -205,6 +205,15 @@ def replay_case_from_record(record: Dict[str, Any], replay_cfg: Optional[Dict[st
         if isinstance(reset_history, dict):
             case['history_snapshot'] = _trajectory_io.decode_history_snapshot(reset_history)
 
+    if cfg.get('realtime') is True and record.get('start_attempt_index') is not None:
+        case['start_attempt_index'] = int(record['start_attempt_index'])
+        # ArkEnv distinguishes an explicitly empty mapping from a sampled
+        # {seat: []} even though neither contributes any history attempts.
+        reset = record.get('reset_info')
+        rollout = reset.get('rollout') if isinstance(reset, dict) else None
+        if isinstance(rollout, dict) and rollout.get('history_snapshot_seeded') is False:
+            case.setdefault('history_snapshot', {})
+
     return case
 
 
@@ -215,12 +224,14 @@ class ReplayAgent(BaseAgent):
         *,
         name: Optional[str] = None,
         step_delay_s: float = 0.0,
+        realtime: bool = False,
     ):
         super().__init__(name or str(record.get('model_name') or 'replay-agent'))
         self.record = deepcopy(record)
         self.steps = list(record.get('steps', []) or [])
         self.model_trace_images = validated_image_assets(self.record.get('model_trace_images'))
         self.step_delay_s = max(0.0, float(step_delay_s or 0.0))
+        self.realtime = realtime
         self.turn_index = 0
 
     def reset(self, *args: Any, **kwargs: Any) -> None:
@@ -239,16 +250,19 @@ class ReplayAgent(BaseAgent):
         self,
         obs: Dict[int, dict],
     ) -> tuple[Dict[int, Dict[str, Optional[str]]], Dict[int, Dict[str, Any]]]:
-        if any(isinstance(value, dict) and isinstance(value.get('realtime'), dict) for value in (obs or {}).values()):
+        has_clock = any(isinstance(value, dict) and isinstance(value.get('realtime'), dict) for value in (obs or {}).values())
+        if self.realtime and (not has_clock or len(obs) != 1):
+            raise RuntimeError('Realtime replay requires one acting seat and a realtime observation')
+        if has_clock and not self.realtime:
             raise RuntimeError(
                 'Realtime replay requires scheduling commands at their recorded simulation ticks; '
-                'the legacy action-list replay runner does not support realtime tasks yet.'
+                'set replay.realtime=true for a versioned realtime recording.'
             )
         step = self._current_step()
         responses: Dict[int, Dict[str, Optional[str]]] = {}
         trace_by_agent: Dict[int, Dict[str, Any]] = {}
         for agent_idx, obs_dict in (obs or {}).items():
-            if isinstance(obs_dict, dict) and obs_dict.get('skip_infer'):
+            if not self.realtime and isinstance(obs_dict, dict) and obs_dict.get('skip_infer'):
                 responses[int(agent_idx)] = {'action': None, 'assistant': None}
                 trace_by_agent[int(agent_idx)] = {
                     'skipped': True,
@@ -258,8 +272,16 @@ class ReplayAgent(BaseAgent):
                 continue
 
             response_payload = _saved_agent_payload(step, 'raw_response_by_agent', agent_idx)
-            action_text = extract_replay_action(step, agent_idx)
-            if action_text is None and step.get('partial_step_version') != 1:
+            if self.realtime:
+                # The exact invocation is authoritative, even for skipped inference,
+                # malformed calls, explicit empty source, or terminal no-send.
+                if str(agent_idx) not in step['actions']:
+                    raise RuntimeError(f'Realtime replay seat mismatch at turn {self.turn_index}')
+                responses[int(agent_idx)] = deepcopy(step['actions'][str(agent_idx)])
+                action_text = responses[int(agent_idx)]['action']
+            else:
+                action_text = extract_replay_action(step, agent_idx)
+            if not self.realtime and action_text is None and step.get('partial_step_version') != 1:
                 raise RuntimeError(
                     f"Replay record has no saved action for turn_index={self.turn_index} agent_id={agent_idx}"
                 )
@@ -267,7 +289,8 @@ class ReplayAgent(BaseAgent):
             if not isinstance(assistant_raw, str) or not assistant_raw:
                 assistant_raw = action_text
 
-            responses[int(agent_idx)] = {'action': action_text, 'assistant': assistant_raw}
+            if not self.realtime:
+                responses[int(agent_idx)] = {'action': action_text, 'assistant': assistant_raw}
             # The saved model-call audit is presentation data. Preserve it
             # without invoking any model, host tool or submission translator.
             trace_by_agent[int(agent_idx)] = {
@@ -281,7 +304,7 @@ class ReplayAgent(BaseAgent):
             }
 
         self.turn_index += 1
-        if self.step_delay_s > 0:
+        if not self.realtime and self.step_delay_s > 0:
             time.sleep(self.step_delay_s)
         return responses, trace_by_agent
 
@@ -310,6 +333,7 @@ def build_replay_model_runtime(record: Dict[str, Any], replay_cfg: Dict[str, Any
         record,
         name=str(record.get('model_name') or 'replay-agent'),
         step_delay_s=float(replay_cfg.get('step_delay_s', replay_cfg.get('action_delay_s', 0.0)) or 0.0),
+        realtime=replay_cfg.get('realtime') is True,
     )
     return {
         'name': agent.name,
@@ -377,6 +401,47 @@ def compare_partial_replay_result(source_record: Dict[str, Any], replay_result: 
             'source_turns': len(saved), 'checks': checks, 'match': all(checks.values())}
 
 
+def _compare_realtime(source, actual, report):
+    """Verify every delivery, including failed commands and final/partial cuts."""
+    checks = report['checks']
+    checks.update(realtime_reset_match=True, realtime_receipts_match=True,
+                  realtime_actions_match=True, realtime_outcomes_match=True)
+
+    def compare(category, turn, field, expected, observed):
+        if expected != observed:
+            checks[f'realtime_{category}_match'] = False
+            report.setdefault('first_mismatch', {'turn_index': turn, 'field': field})
+
+    def metadata(part):
+        # A fresh episode gets a fresh epoch. Wall clocks are process-local.
+        return {key: value for key, value in part['realtime'].items()
+                if key not in ('episode_epoch', 'received_monotonic', 'delivered_monotonic')}
+
+    def reset(info):
+        return metadata(info['sub_env']['reset'])
+
+    compare('reset', None, 'initial_reset', reset(source['reset_info']), reset(actual['reset_info']))
+    for field in ('attempt', 'rollout'):
+        compare('reset', None, field, source['reset_info'].get(field), actual['reset_info'].get(field))
+    compare('outcomes', None, 'step_count', len(source['steps']), len(actual['steps']))
+    for turn, (left, right) in enumerate(zip(source['steps'], actual['steps'])):
+        a, b = left['info'], right['info']
+        compare('actions', turn, 'actions', left['actions'], right.get('actions'))
+        expected, observed = metadata(a['sub_env']['step']), metadata(b['sub_env']['step'])
+        for field in sorted(expected.keys() | observed.keys()):
+            compare('receipts', turn, field, expected.get(field), observed.get(field))
+        if 'reset' in a['sub_env'] or 'reset' in b['sub_env']:
+            compare('reset', turn, 'attempt_reset', reset(a) if 'reset' in a['sub_env'] else None,
+                    reset(b) if 'reset' in b['sub_env'] else None)
+        for field in ('reward_total', 'reward_by_agent', 'done'):
+            compare('outcomes', turn, field, left.get(field), right.get(field))
+        for field in ('attempt', 'rollout', 'truncated'):
+            compare('outcomes', turn, field, a.get(field), b.get(field))
+        for field in ('attempt_done', 'attempt_truncated'):
+            compare('outcomes', turn, field, a['sub_env'].get(field), b['sub_env'].get(field))
+    report['match'] = all(checks.values())
+
+
 def replay_record(
     *,
     env: Any,
@@ -387,6 +452,20 @@ def replay_record(
 ) -> Dict[str, Any]:
     partial = _partial_replay_requested(record, replay_cfg)
     case = replay_case_from_record(record, replay_cfg)
+    realtime = replay_cfg.get('realtime', False)
+    if type(realtime) is not bool:
+        raise ValueError('replay.realtime must be a boolean')
+    if realtime:
+        if not _coerce_bool(replay_cfg.get('use_record_max_attempts', True), default=True):
+            raise ValueError('Realtime replay requires the recorded attempt budget')
+        if case.get('history_snapshot') or record.get('loaded_history_attempt_count'):
+            raise ValueError('Realtime replay v1 does not support a loaded history prefix')
+        enable = getattr(getattr(env, 'sub_env', None), 'enable_realtime_replay', None)
+        if not callable(enable):
+            raise ValueError('Realtime replay requires a compatible ArkEnv owner')
+        enable(record)
+    elif 'realtime_replay' in record:
+        raise ValueError('Realtime replay requires replay.realtime=true')
     model_runtime = build_replay_model_runtime(record, replay_cfg)
     result = evaluate_case(
         env=env,
@@ -405,8 +484,11 @@ def replay_record(
     result['provider'] = 'replay'
     result['source_model_name'] = record.get('model_name')
     result['replay'] = (compare_partial_replay_result(record, result) if partial else compare_replay_result(record, result))
+    if realtime:
+        _compare_realtime(record, result, result['replay'])
     if _coerce_bool(replay_cfg.get('require_match', False), default=False) and not result['replay']['match']:
-        raise RuntimeError(f"Replay result mismatch for case_id={case['case_id']}: {result['replay']['checks']}")
+        detail = f", first mismatch={result['replay']['first_mismatch']}" if 'first_mismatch' in result['replay'] else ''
+        raise RuntimeError(f"Replay result mismatch for case_id={case['case_id']}: {result['replay']['checks']}{detail}")
     return result
 
 
@@ -424,10 +506,14 @@ def run_replay(
     records_path = replay_cfg.get('records_path', replay_cfg.get('record_path', replay_cfg.get('input_path')))
     if not records_path:
         raise ValueError('Replay config requires replay.records_path')
-
     records = select_replay_records(_jsonl_records(str(records_path)), replay_cfg)
     if not records:
         raise ValueError(f'No replay records matched filters in {records_path}')
+    output_path = replay_cfg.get('output_path')
+    if output_path and (replay_cfg.get('realtime') or any('realtime_replay' in row for row in records)):
+        target = Path(output_path)
+        if target.resolve() == Path(records_path).resolve() or (target.exists() and target.samefile(records_path)):
+            raise ValueError('Realtime replay output_path must be different from records_path')
 
     ensure_runtime_pool_range(
         env_cfg,
@@ -440,7 +526,6 @@ def run_replay(
     if hook_manager is None:
         hook_manager, _ = build_eval_hook_manager(hooks_cfg)
     writer = None
-    output_path = replay_cfg.get('output_path', None)
     if output_path:
         writer = JsonlWriter(str(output_path), append=_coerce_bool(replay_cfg.get('append', False), default=False))
 

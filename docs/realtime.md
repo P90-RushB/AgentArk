@@ -162,6 +162,21 @@ Observation metadata includes simulation tick/time, observation sequence,
 logical action count, command processing status, and the last command's actual
 application tick/time. Python adds local monotonic receipt/delivery timestamps
 and the submitted command's observation reference. These fields are saved in
-trajectory records. The legacy action-list replay runner explicitly rejects
-realtime tasks: reproducible realtime replay requires scheduling actions at
-their recorded simulation ticks, which is not implemented in version 1.
+trajectory records.
+
+## Replay recorded action timing
+
+Evaluations automatically save the exact actions and dispatch schedule in
+the result JSONL for single-agent realtime runs with a v1 Player timing
+handshake at reset, fast policy off and no loaded history prefix. Omit
+`eval.record_realtime_replay` to record eligible cases automatically. Set
+it to `false` to disable recording or `true` to require support. Synchronous
+cases keep their existing defaults.
+
+For a separate compact, image-free copy, set `eval.realtime_replay_output_path`.
+Recording is independent of Env history image retention. Set
+`replay.realtime: true` to replay a recorded case from either JSONL against the
+same Player, task and effective configuration. Replay verifies dispatch timing,
+command receipts, rewards and attempt/reset transitions without a model call.
+Physics can still diverge. Older action-only records lack dispatch timing.
+[Realtime replay setup](evaluation-guide.md#realtime-action-replay)

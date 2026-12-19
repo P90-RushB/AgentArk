@@ -13,6 +13,8 @@ import queue
 import threading
 import time
 
+from .realtime_replay import clock, supports_snapshot, validate_snapshot
+
 
 PROTOCOL_VERSION = 1
 _HISTORY_SECONDS = 12.0
@@ -210,12 +212,17 @@ class RealtimeWorker:
     camera history. Rewards and bounded messages are accumulated until step.
     """
 
-    def __init__(self, reset, tick, close, *, synchronous_step=None, timeout=150.0):
+    def __init__(self, reset, tick, close, *, synchronous_step=None, timeout=150.0, replay_schedule=None):
         self._reset = reset
         self._tick = tick
         self._close = close
         self._synchronous_step = synchronous_step
         self._timeout = float(timeout)
+        self._replay_schedule = replay_schedule
+        self._replay_turn = 0
+        self._replay_heartbeats = 0
+        self._record_dispatch = False
+        self.supports_recording = False
         self._requests = queue.Queue()
         self._api_lock = threading.Lock()
         self._active = False
@@ -252,8 +259,10 @@ class RealtimeWorker:
     def reset(self, **kwargs):
         return self._call('reset', deepcopy(kwargs))
 
-    def step(self, actions, *, expected_epoch=None, observation_seq=None, info=None, include_window=False):
-        result, window = self._call('step', (deepcopy(actions), expected_epoch, observation_seq, deepcopy(info or {})))
+    def step(self, actions, *, expected_epoch=None, observation_seq=None, info=None, include_window=False,
+             auto_record=False):
+        result, window = self._call('step', (deepcopy(actions), expected_epoch, observation_seq, deepcopy(info or {}),
+                                             auto_record))
         return (result, window) if include_window else result
 
     def fast_policy_manifest(self):
@@ -558,6 +567,8 @@ class RealtimeWorker:
                 self._invalidate_observers()
             self._requests.put((kind, payload, future))
             try:
+                if kind == 'step' and self._replay_schedule is not None:
+                    return self._wait_for_replay_step(future)
                 return future.result(timeout=self._timeout)
             except FutureTimeoutError as exc:
                 # The operation remains owned by the same worker. Never start
@@ -568,6 +579,17 @@ class RealtimeWorker:
                 raise RuntimeError('realtime owner operation timed out; environment cannot be reused') from exc
         finally:
             self._api_lock.release()
+
+    def _wait_for_replay_step(self, future):
+        # The live worker covered inference time in the background. Replaying
+        # a long idle period in one step can exceed a single transport timeout.
+        while True:
+            progress = self._replay_heartbeats
+            try:
+                return future.result(timeout=self._timeout)
+            except FutureTimeoutError:
+                if future.done() or self._replay_heartbeats == progress:
+                    raise
 
     def _run(self):
         try:
@@ -587,8 +609,14 @@ class RealtimeWorker:
                         return
                     if kind == 'reset':
                         self._active = False
+                        self.supports_recording = False
                         obs, info = self._reset(**payload)
+                        self._record_dispatch = (
+                            info.pop('_realtime_worker_record_dispatch', False) or self._replay_schedule is not None
+                        )
                         if info.pop('_realtime_worker_sync', False):
+                            if self._record_dispatch:
+                                raise ValueError('Realtime recording and replay require a realtime task')
                             self._mode = 'sync'
                             self._epoch = None
                             self._latest = None
@@ -606,7 +634,18 @@ class RealtimeWorker:
                         capture_history = info.pop('_realtime_worker_frame_history', False)
                         fast_interval = info.pop('_realtime_worker_fast_interval', None)
                         fast_version = info.pop('_realtime_worker_fast_version', None)
+                        # Inspect the actual reset before consuming the private fast-policy extension.
+                        self.supports_recording = (
+                            len(obs) == 1 and not fast_version and fast_interval is None
+                            and supports_snapshot(meta, reset=True)
+                        )
                         extension = self._split_fast_extension(obs, info)
+                        if extension is not None:
+                            self.supports_recording = False
+                        if self._record_dispatch:
+                            if len(obs) != 1 or fast_version or extension is not None:
+                                raise ValueError('Realtime replay requires a single seat without fast policy')
+                            validate_snapshot(meta)
                         with self._snapshots_changed:
                             self._latest = (obs, {}, {'__all__': self._terminal}, info)
                             self._fast_interval = fast_interval
@@ -620,7 +659,9 @@ class RealtimeWorker:
                                 self._history.start_window(meta['observation_seq'], meta['simulation_time'])
                                 self._history.append(_camera_snapshot(obs, meta))
                             self._snapshots_changed.notify_all()
-                        self._active = not self._terminal
+                        # Replay owns a paused transport from the very first reset.
+                        # An empty schedule is a valid zero-step partial recording.
+                        self._active = not self._terminal and self._replay_schedule is None
                         future.set_result(deepcopy((obs, info)))
                     elif kind == 'step':
                         future.set_result(self._submit(*payload))
@@ -696,13 +737,47 @@ class RealtimeWorker:
         if self._terminal:
             self._active = False
 
-    def _submit(self, actions, expected_epoch, observation_seq, info):
+    def _advance_to_dispatch(self, observation_seq):
+        """Drive only the missing heartbeats, never an action from the recorded epoch."""
+        turn = self._replay_turn
+        if turn >= len(self._replay_schedule):
+            raise RuntimeError(f'Realtime replay exhausted its recorded actions at turn {turn}')
+        dispatch = self._replay_schedule[turn]
+        current = clock(snapshot_metadata(self._latest[0], self._latest[3]))
+        if current != dispatch.decision or observation_seq != current[1]:
+            raise RuntimeError(f'Realtime replay decision mismatch at turn {turn}: '
+                               f'expected {dispatch.decision}, got {current} based on {observation_seq}')
+        while current != dispatch.boundary:
+            if (self._terminal or current[0] > dispatch.boundary[0] or current[1] >= dispatch.boundary[1]
+                    or self._timed_out):
+                raise RuntimeError(f'Unreachable realtime dispatch at turn {turn}: '
+                                   f'expected {dispatch.boundary}, got {current}')
+            self._advance(None)
+            previous = current
+            current = clock(snapshot_metadata(self._latest[0], self._latest[3]))
+            if current[0] < previous[0] or current[1] <= previous[1]:
+                raise RuntimeError(f'Realtime replay clock failed to advance at turn {turn}')
+            self._replay_heartbeats += 1
+        if self._timed_out:
+            raise RuntimeError('Realtime replay owner timed out before dispatch')
+        if dispatch.sent != (not self._terminal):
+            raise RuntimeError(f'Realtime replay terminal state mismatch before dispatch at turn {turn}')
+
+    def _submit(self, actions, expected_epoch, observation_seq, info, auto_record):
         if self._mode == 'sync':
             return self._synchronous_step(actions, info=info), None
         if self._latest is None:
             raise RuntimeError('reset must precede realtime step')
         if expected_epoch is not None and expected_epoch != self._epoch:
             raise ValueError('stale realtime action: episode_epoch does not match its observation')
+        if self._replay_schedule is not None:
+            self._advance_to_dispatch(observation_seq)
+        dispatch = None
+        if self._record_dispatch or (auto_record and self.supports_recording):
+            before = snapshot_metadata(self._latest[0], self._latest[3])
+            if self._record_dispatch or (self._fast_snapshot is None and supports_snapshot(before)):
+                tick, seq = validate_snapshot(before)
+                dispatch = {'simulation_tick': tick, 'observation_seq': seq, 'sent': not self._terminal}
         command = None
         if not self._terminal:
             self._sequence += 1
@@ -753,6 +828,13 @@ class RealtimeWorker:
                 )
         with self._snapshots_changed:
             window = self._take_history_window(result[3]['realtime'])
+        if dispatch is not None and (self._record_dispatch or (
+                self._fast_snapshot is None and supports_snapshot(result[3]['realtime']))):
+            # Keep transport audit data out of the observations and message history.
+            validate_snapshot(result[3]['realtime'])
+            result[3]['realtime']['dispatch'] = dispatch
+            if self._replay_schedule is not None:
+                self._replay_turn += 1
         return result, window
 
     def _take_history_window(self, meta):

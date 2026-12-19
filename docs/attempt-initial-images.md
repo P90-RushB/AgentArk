@@ -116,8 +116,15 @@ data-URL fields elsewhere in a record.
 
 Trajectory `history_snapshot` follows the existing history retention settings.
 Trimming away the first transition also removes its additional images. For a
-self-contained prefix replay, enable attempt history and retain the entire
-attempt (`max_history_steps_per_attempt: 0`).
+self-contained image-bearing prefix replay, enable attempt history, keep
+`history.retain_images: true` (the default) and
+`eval.trajectory_save.include_images: true`, and retain the entire attempt
+(`max_history_steps_per_attempt: 0`). The optional `history.retain_images: false`
+keeps initial-image index and hash metadata in Env history while omitting the
+historical pixel payloads. Live attachment delivery remains unchanged during
+continuous incremental-message evaluation. See
+[image-free environment history](evaluation-guide.md#optional-image-free-environment-history)
+for its applicability and recovery limits.
 
 The evaluator emits its first `agent_request` hook event before the first action
 and history trimming. Serialized raw observations expose separate

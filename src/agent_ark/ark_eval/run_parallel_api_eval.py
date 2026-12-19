@@ -18,6 +18,7 @@ from agent_ark.ark_eval.run_api_agent import (
     JsonlWriter,
     _coerce_bool,
     _hook_keep_open_on_end,
+    _matching_eval_resume_key,
     _normalize_codex_context_mode,
     _normalize_codex_disabled_mcp_servers,
     _normalize_codex_reasoning_effort,
@@ -29,17 +30,21 @@ from agent_ark.ark_eval.run_api_agent import (
     build_eval_cases,
     build_eval_hook_manager,
     build_model_runtimes,
+    build_realtime_replay_writer,
     build_trajectory_writer,
     evaluate_case,
     load_eval_config,
+    maybe_write_realtime_replay_record,
     maybe_save_eval_trajectory,
+    preserve_realtime_result_on_save_failure,
     print_summary,
     validate_player_feedback_eval_contract,
+    write_result_with_realtime_evidence,
 )
 from .trajectory_io import TrajectoryJsonlWriter
 from .fast_policy import eval_task_resume_name
 from .evaluation_identity import (
-    build_evaluation_identity, identity_suffix, matching_resume_key, resolved_agent_name,
+    build_evaluation_identity, identity_suffix, resolved_agent_name,
 )
 
 
@@ -222,7 +227,8 @@ def load_existing_parallel_results(
                 continue
             if record.get('status') != 'ok':
                 continue
-            key = matching_resume_key(record, _parallel_result_resume_key(record), expected_models)
+            key = _matching_eval_resume_key(record, _parallel_result_resume_key(record), expected_models,
+                                            (job['case'] for job in jobs))
             if key is None:
                 continue
             existing[key] = record
@@ -273,7 +279,8 @@ def compact_parallel_results_file(output_path: str, jobs: List[Dict[str, Any]]) 
                 entries.append({'kind': 'raw', 'line': line.rstrip('\n'), 'key': None})
                 continue
 
-            key = (matching_resume_key(record, _parallel_result_resume_key(record), expected_models)
+            key = (_matching_eval_resume_key(record, _parallel_result_resume_key(record), expected_models,
+                                             (job['case'] for job in jobs))
                    if isinstance(record, dict) else None)
             entry_index = len(entries)
             entries.append({'kind': 'record', 'record': record, 'key': key})
@@ -361,6 +368,7 @@ def make_parallel_job_runner(
 
     def _run_job(job: Dict[str, Any], worker_index: int, slot_index: int) -> Dict[str, Any]:
         env = None
+        result = None
         model_runtime = _model_stub(job.get('model_cfg', {}) or {}, int(job.get('model_index', 0) or 0))
         try:
             model_runtime = build_model_runtimes(
@@ -397,7 +405,8 @@ def make_parallel_job_runner(
             )
             return _attach_job_metadata(result, job, worker_index=worker_index, slot_index=slot_index)
         except Exception as exc:
-            result = build_error_result(model_runtime, job['case'], exc)
+            if not preserve_realtime_result_on_save_failure(result, exc):
+                result = build_error_result(model_runtime, job['case'], exc)
             return _attach_job_metadata(result, job, worker_index=worker_index, slot_index=slot_index)
         finally:
             close_agent = getattr(model_runtime.get('agent'), 'close', None)
@@ -572,6 +581,7 @@ def run_parallel_evaluation(cfg: Dict[str, Any], *, config_path: str | None = No
     cases = apply_trajectory_load_to_cases(build_eval_cases(env_cfg, eval_cfg), eval_cfg)
     jobs = build_parallel_eval_jobs(cases, model_cfgs)
     skip_existing_results = _coerce_bool(eval_cfg.get('skip_existing_results', False), default=False)
+    realtime_replay_writer = build_realtime_replay_writer(eval_cfg, cases=cases, append=skip_existing_results)
     compacted_existing_results = 0
     if skip_existing_results:
         compacted_existing_results = compact_parallel_results_file(str(eval_cfg['output_path']), jobs)
@@ -627,13 +637,19 @@ def run_parallel_evaluation(cfg: Dict[str, Any], *, config_path: str | None = No
     print(f"Results will be written to {writer.path}")
     if trajectory_writer is not None:
         print(f"Trajectory records will be written to {trajectory_writer.path}")
+    if realtime_replay_writer is not None:
+        print(f"Realtime replay actions will be written to {realtime_replay_writer.path}")
+        for existing in existing_results:
+            maybe_write_realtime_replay_record(realtime_replay_writer, existing,
+                                               replace_existing_by_resume_key=True)
 
     results: List[Dict[str, Any]] = list(existing_results)
     stop_on_error = bool(eval_cfg.get('stop_on_error', False))
     keep_open_on_end = _hook_keep_open_on_end(hooks_cfg)
 
     def handle_result(result: Dict[str, Any]) -> None:
-        writer.write(result)
+        write_result_with_realtime_evidence(writer, realtime_replay_writer, result,
+                                            replace_replay_by_resume_key=skip_existing_results)
         results.append(result)
         status = result.get('status', 'unknown')
         prefix = (

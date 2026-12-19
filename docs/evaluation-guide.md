@@ -923,6 +923,70 @@ normal replay path.
 Replay is most useful with the browser viewer enabled because images are
 regenerated from the runtime instead of stored in the original eval record.
 
+### Realtime action replay
+
+Simulation advances during inference, so the action sequence alone cannot
+reproduce when commands arrived. Both `run_api_agent` and
+`run_parallel_api_eval` **automatically record action timing** for each
+eligible case. The effective mode must be `execution_mode: realtime` with a
+single agent, fast policy disabled, no loaded history prefix and a successful
+Player v1 timing handshake at reset. The recorder skips other cases by
+default. Synchronous tasks keep their usual results and replay behavior, even
+when they use animations or video.
+
+No new setting or file is required. Look for `realtime_replay.version: 1` and
+per-step dispatch data in the JSONL at `eval.output_path`. The record includes
+exact actions, timing, command receipts and rejections, rewards, and reset and
+terminal boundaries. If a later snapshot lacks required timing data, automatic
+recording logs `Automatic realtime record not replayable` and keeps the
+evaluation result without a `realtime_replay` header.
+
+| `eval.record_realtime_replay` | Behavior |
+| --- | --- |
+| Omitted (default) | Record eligible cases automatically. |
+| `false` | Disable timing recording. |
+| `true` | Require timing recording. Unsupported cases raise an error. |
+
+An individual `eval.cases[]` entry can override the global setting with the
+same boolean key. For a compact, image-free copy of recorded cases, optionally
+set a separate output path. This leaves automatic selection in effect.
+
+```yaml
+eval:
+  output_path: tmp/results.jsonl
+  realtime_replay_output_path: tmp/realtime_actions.jsonl
+```
+
+The separate file is written only for valid schedules. Omit the path if all
+cases disable recording. Keep any required visual evidence separately.
+Timing capture is independent of `history.retain_images` and trajectory images.
+
+With `eval.skip_existing_results: true`, automatic mode reuses matching older
+results even when they lack timing. Resuming can rebuild the compact file from
+recorded schedules, but missing timings require a new run. Use a fresh
+`eval.output_path` or set `eval.skip_existing_results: false`. Explicit
+`true` and `false` recording settings each have separate resume keys, so a
+strict recording request cannot reuse an ordinary result.
+
+To replay a recorded schedule, explicitly set `replay.realtime: true`. Select
+the recorded case from the full evaluation JSONL or its compact copy. Use the
+same task parameters, packaged Player, seed, physics step, attempt budget and
+transport interval.
+
+```yaml
+replay:
+  records_path: tmp/results.jsonl
+  realtime: true
+  record_index: 0
+  require_match: true
+```
+
+The worker advances heartbeats to the recorded physics tick and observation
+sequence, submits each payload through the standard action path, and verifies
+dispatches, receipts, rejections, rewards and attempt/reset timing. Physics
+runs again and may diverge. Older realtime records without dispatch evidence
+cannot reproduce the schedule.
+
 ## Trajectory Save And Load
 
 Evaluation can save attempt prefixes into a trajectory bank:
@@ -949,3 +1013,50 @@ eval:
 
 This restores attempt-boundary history context. It does not restore half-step
 physics state.
+
+### Optional image-free environment history
+
+Keep the default `history.retain_images: true` when developing a new task or
+running a shared evaluation profile. The choice depends on the evaluation
+harness and recovery requirements. Consider an explicit evaluation-level opt-in
+for long, image-heavy rollouts (especially multiple attempts) that satisfy all
+of these conditions:
+
+- One continuous stateful agent, such as SimpleAgent, maintains its own
+  context and receives each observation in append-only delta mode.
+- The selected run requires no injected or shared history, history buckets, or
+  resumption from an Env image-bearing trajectory prefix.
+- The run can export image-free Env history and meet any visual evidence
+  requirements through its separate model-facing image records.
+
+Leave image retention enabled for APIAgent, agents that request the full Env
+context or start a new session per turn, mixed-harness evaluations, and
+experiments that load or share history or need image-inclusive Env trajectories.
+For compatible stateful runs, set the following in a private evaluation config:
+
+```yaml
+env_cfg:
+  env_config_overrides:
+    env_wrapper_cfg:
+      context_manager:
+        messages:
+          enabled: true
+          only_return_messages: true
+          append_only: true
+          return_mode: delta
+        history:
+          retain_images: false
+          bucket_mode: none
+          share_across_agents: false
+```
+
+The opt-in keeps recorded action, text, reward, and history metadata. The agent
+still receives every selected live observation and attempt-transition image.
+Environment history exports from this profile are image-free. Choose
+`trajectory_save.include_images: false` when saving this history. Model request
+image assets and `trajectory_save.include_agent_trace` are separate audit paths.
+The switch does not reduce SimpleAgent's own context/archive memory or remove
+images from actual model requests and traces. It requires incremental,
+messages-only `ArkEnv` delivery and does not reconstruct the agent's working
+context after an interruption. Other task and agent configurations retain
+their existing behavior.

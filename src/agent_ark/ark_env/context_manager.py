@@ -70,6 +70,10 @@ def _format_observation_context_field(field_name: str, value: Any) -> str:
 class HistoryContext:
     """Keep limited attempt/step history for obs augmentation."""
 
+    _IMAGE_FIELDS = frozenset({
+        'history', 'messages', 'previous_attempt_terminal_obs', 'vis', 'video_raw', 'video_pil',
+    })
+
     @staticmethod
     def _strip_prompt_from_step_msg(step_msg: Any) -> Any:
         """Remove attempt-invariant prompt blocks from a step message.
@@ -117,10 +121,20 @@ class HistoryContext:
         self._current: Dict[int, List[dict]] = {}
         self._injected_samples: Dict[int, List[List[dict]]] = {}
         self._finalized_episodes: Dict[int, List[List[dict]]] = {}
+        self.retain_images = True
         self.configure(cfg or {})
 
     def configure(self, cfg: dict):
         cfg = cfg or {}
+        retain_images = cfg.get('retain_images', True)
+        if not isinstance(retain_images, bool):
+            raise ValueError('history.retain_images must be a boolean')
+        if not retain_images and (
+            cfg.get('share_across_agents') or str(cfg.get('bucket_mode') or 'none').strip().lower() != 'none'
+        ):
+            raise ValueError('history.retain_images=false requires bucket_mode=none and share_across_agents=false')
+        retention_changed = self.retain_images != retain_images
+        self.retain_images = retain_images
         self.max_history_attempts = max(0, _cfg_int(cfg, 'max_history_attempts', 'max_episodes', 0))
         self.max_history_steps_per_attempt = max(
             0, _cfg_int(cfg, 'max_history_steps_per_attempt', 'max_steps_per_episode', 0)
@@ -133,7 +147,8 @@ class HistoryContext:
         self.share_across_agents = bool(cfg.get('share_across_agents', False))
         self.enabled = self.max_history_attempts > 0
 
-        if not self.enabled:
+        if not self.enabled or retention_changed:
+            # Never mix snapshots from two retention policies when reusing an environment.
             self._episodes.clear()
             self._current.clear()
             self._injected_samples.clear()
@@ -151,10 +166,26 @@ class HistoryContext:
                     trimmed.append(ep)
                 self._episodes[aid] = trimmed
 
+    @classmethod
+    def _step_has_images(cls, step: dict) -> bool:
+        for obs in (step.get('obs'), step.get('next_obs')):
+            if isinstance(obs, dict) and (
+                cls._IMAGE_FIELDS.intersection(obs)
+                or any('image' in item for item in obs.get('attempt_initial_images') or [])
+            ):
+                return True
+        return False
+
     def start_episode(self, agent_ids, history_snapshot: Optional[Dict[int, List[List[dict]]]] = None):
         if not self.enabled:
             return
         snapshot = history_snapshot if isinstance(history_snapshot, dict) else {}
+        if not self.retain_images:
+            # Auto-reset may feed back our own compact, just-finalized attempts.
+            # Reject incompatible snapshots before adding them to the sample pool.
+            for attempts in snapshot.values():
+                if any(self._step_has_images(step) for episode in attempts for step in episode):
+                    raise ValueError('history.retain_images=false cannot inject image-bearing history')
         self._injected_samples = {
             int(aid): deepcopy(snapshot.get(aid, []))
             for aid in agent_ids
@@ -175,12 +206,16 @@ class HistoryContext:
         self._finalized_episodes.setdefault(agent_id, []).append(finalized)
         self._current[agent_id] = []
 
-    def record(self, agent_id: int, obs: dict, action, reward, done: bool, *, finalize: bool = True, assistant=None):
-        if not self.enabled:
-            return
-        self._episodes.setdefault(agent_id, deque())
-        self._current.setdefault(agent_id, [])
-
+    def _stored_observation(self, obs: dict) -> dict:
+        if not self.retain_images:
+            # Filter before copying. Live transitions still own the full frames
+            # used to build step, terminal and next-attempt messages.
+            obs = {key: value for key, value in obs.items() if key not in self._IMAGE_FIELDS}
+            if isinstance(obs.get('attempt_initial_images'), (list, tuple)):
+                obs['attempt_initial_images'] = [
+                    {k: v for k, v in entry.items() if k != 'image'}
+                    for entry in obs['attempt_initial_images'] if isinstance(entry, dict)
+                ]
         stored_obs = deepcopy(obs)
         stored_obs.pop('history', None)
         if isinstance(stored_obs, dict) and 'step_msg' in stored_obs:
@@ -189,9 +224,16 @@ class HistoryContext:
                 stored_obs.pop('step_msg', None)
             else:
                 stored_obs['step_msg'] = cleaned
+        return stored_obs
+
+    def record(self, agent_id: int, obs: dict, action, reward, done: bool, *, finalize: bool = True, assistant=None):
+        if not self.enabled:
+            return
+        self._episodes.setdefault(agent_id, deque())
+        self._current.setdefault(agent_id, [])
 
         step = {
-            'obs': stored_obs,
+            'obs': self._stored_observation(obs),
             'next_obs': None,
             'action': action,
             'assistant': assistant,
@@ -233,27 +275,9 @@ class HistoryContext:
         self._episodes.setdefault(agent_id, deque())
         self._current.setdefault(agent_id, [])
 
-        stored_obs = deepcopy(obs)
-        stored_obs.pop('history', None)
-        if isinstance(stored_obs, dict) and 'step_msg' in stored_obs:
-            cleaned = self._strip_prompt_from_step_msg(stored_obs.get('step_msg'))
-            if isinstance(cleaned, str) and not cleaned.strip():
-                stored_obs.pop('step_msg', None)
-            else:
-                stored_obs['step_msg'] = cleaned
-        stored_next_obs = deepcopy(next_obs) if isinstance(next_obs, dict) else None
-        if stored_next_obs is not None:
-            stored_next_obs.pop('history', None)
-            if isinstance(stored_next_obs, dict) and 'step_msg' in stored_next_obs:
-                cleaned = self._strip_prompt_from_step_msg(stored_next_obs.get('step_msg'))
-                if isinstance(cleaned, str) and not cleaned.strip():
-                    stored_next_obs.pop('step_msg', None)
-                else:
-                    stored_next_obs['step_msg'] = cleaned
-
         step = {
-            'obs': stored_obs,
-            'next_obs': stored_next_obs,
+            'obs': self._stored_observation(obs),
+            'next_obs': self._stored_observation(next_obs) if isinstance(next_obs, dict) else None,
             'action': action,
             'assistant': assistant,
             'reward': reward,
@@ -1515,6 +1539,9 @@ class ContextManager:
         cfg = wrapper_cfg.get('context_manager', {}) or {}
 
         history_cfg = (cfg.get('history', {}) if isinstance(cfg, dict) else {}) or {}
+        # This legacy path builds even delta messages from current_episode().
+        if history_cfg.get('retain_images', True) is False:
+            raise ValueError('history.retain_images=false requires ArkEnv rollout messages')
         self.history_ctx.configure(history_cfg)
 
         msg_cfg = (cfg.get('messages', {}) if isinstance(cfg, dict) else {}) or {}

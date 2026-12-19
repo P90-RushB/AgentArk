@@ -743,6 +743,59 @@ replay:
 启用浏览器 viewer 时回放最有价值，因为图像会由运行时重新生成，而不是从原评测记录
 读取。
 
+### 实时动作回放
+
+模型推理期间仿真仍在推进，仅凭动作序列无法复现命令到达的时刻。`run_api_agent` 和
+`run_parallel_api_eval` 默认逐个 case 判断是否**自动记录动作时序**。条件是实际生效的
+`execution_mode: realtime`、单 Agent、快策略关闭、未加载历史前缀，且 reset 时
+Player 的 v1 时钟握手成功。自动录制跳过其他 case。同步任务（含动画或视频观测）沿用
+原有的评测结果格式和回放方式。
+
+无需添加配置或另存文件。直接在 `eval.output_path` 指定的结果 JSONL 中检查
+`realtime_replay.version: 1` 和每步派发时序。记录包含完整动作、时钟、命令回执、
+拒绝、奖励及重置和终局边界。如果后续快照缺少必要的时序数据，自动录制会输出
+`Automatic realtime record not replayable` 日志，保留评测结果，并移除
+`realtime_replay` 标记。
+
+| `eval.record_realtime_replay` | 行为 |
+| --- | --- |
+| 省略（默认） | 自动录制符合条件的 case。 |
+| `false` | 关闭动作时序录制。 |
+| `true` | 强制要求录制，遇到不支持的 case 会报错。 |
+
+也可以在单个 `eval.cases[]` 条目中用同名布尔字段覆盖全局设置。需要单独的无图像
+精简副本时，可指定独立输出路径。仅设置路径仍会自动筛选符合录制条件的 case。
+
+```yaml
+eval:
+  output_path: tmp/results.jsonl
+  realtime_replay_output_path: tmp/realtime_actions.jsonl
+```
+
+只有有效的时序记录才会写入独立文件。若所有 case 都关闭录制，请省略此路径。
+时序录制独立于 `history.retain_images` 和轨迹图像保留配置。视觉验证仍应保留所需的图像证据。
+
+设置 `eval.skip_existing_results: true` 后，自动模式会复用匹配的旧结果，即使旧结果缺少时序。
+续跑时可从已有时序记录重建精简副本。若需补录，请使用新的 `eval.output_path` 或设置
+`eval.skip_existing_results: false` 重新评测。显式开启和关闭录制各自使用独立的续跑标识，
+因此 `eval.record_realtime_replay: true` 不会复用普通评测结果。
+
+回放已录制的动作时序时，显式设置 `replay.realtime: true`，从完整评测结果或精简副本中
+选取有时序记录的 case。复用同一任务包、任务参数、Player、种子、物理步长、attempt 预算
+和传输间隔。
+
+```yaml
+replay:
+  records_path: tmp/results.jsonl
+  realtime: true
+  record_index: 0
+  require_match: true
+```
+
+回放 worker 按记录的物理 tick 和观测序号推进心跳，沿用原动作提交流程，校验派发、回执、
+拒绝、奖励及 attempt/reset 时序。回放时会重新计算物理状态，结果仍可能存在差异。
+缺少派发时序的旧实时记录无法精确复现动作调度。
+
 ## 轨迹保存与加载
 
 评测可以把 attempt 前缀保存到 trajectory bank：
@@ -768,3 +821,40 @@ eval:
 ```
 
 这会恢复 attempt 边界上的 history 上下文，但不会恢复 step 中途的物理状态。
+
+### 可选的无图像 Env 历史
+
+开发新 task 或使用通用评测配置时，保持默认 `history.retain_images: true`。是否关闭取决于评测
+harness 与历史恢复需求。对于长流程、高图像用量的评测（尤其是多 attempt），同时满足下列条件时，
+可以考虑在本次评测中显式关闭：
+
+- 同一个有状态 Agent（例如 SimpleAgent）连续运行，自己维护上下文，按 append-only delta 模式
+  接收每步观察。
+- 本次评测无需外部注入历史、共享历史、历史 bucket，或从 Env 的带图像轨迹前缀恢复。
+- 本次评测允许导出无图像的 Env 历史，视觉证据需求可通过实际模型输入的独立图像记录满足。
+
+APIAgent、依赖 Env 全量上下文或每轮新建会话的 Agent、混合 harness 评测，以及需要加载、共享历史或
+导出带图像 Env 轨迹的实验，应保持开启。符合条件的有状态评测可在独立评测配置中使用以下设置：
+
+```yaml
+env_cfg:
+  env_config_overrides:
+    env_wrapper_cfg:
+      context_manager:
+        messages:
+          enabled: true
+          only_return_messages: true
+          append_only: true
+          return_mode: delta
+        history:
+          retain_images: false
+          bucket_mode: none
+          share_across_agents: false
+```
+
+关闭时，Env 历史仍保留动作、文字、奖励和记录元数据，模型收到的已选实时观察和 attempt 切换
+图像均沿用原规则。此配置下的 Env 历史导出不含图像，保存该历史时可使用
+`trajectory_save.include_images: false`。实际模型请求的图像记录及 `trajectory_save.include_agent_trace`
+属于独立的审计记录。此开关不会降低 SimpleAgent 自身上下文或 archive 的内存占用，也不会移除实际
+模型请求及 trace 中的图像。此选项要求 ArkEnv 的纯消息增量模式，异常中断后的 Agent 工作上下文
+不会因此恢复。其他任务与 Agent 的配置和默认行为保持不变。

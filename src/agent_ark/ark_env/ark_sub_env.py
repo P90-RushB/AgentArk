@@ -16,11 +16,16 @@ from mlagents_envs.side_channel.raw_bytes_channel import RawBytesChannel
 
 from agent_ark.ark_env.direct_env import EnvInfoManager, EnvWrapper, _OnDemandUnityEnvironment, _SharedXvfbManager
 from agent_ark.ark_env.realtime import RealtimeWorker, execution_mode, validate_realtime_config
+from agent_ark.ark_env.realtime_replay import validate_realtime_record
 from agent_ark.ark_env.transition_result import encode_realtime_window
 
 
 class ArkSubEnv(object):
     """Lightweight Unity env wrapper used by ArkEnv and local debug flows."""
+
+    _realtime_replay_schedule = None
+    _record_realtime = False
+    _auto_record_realtime = False
 
     _unity_start_lock = EnvWrapper._unity_start_lock
     _coerce_bool = staticmethod(EnvWrapper._coerce_bool)
@@ -312,6 +317,47 @@ class ArkSubEnv(object):
         obs = self.post_process_obs(obs)
         return obs, info
 
+    @property
+    def realtime_replay_enabled(self):
+        return self._realtime_replay_schedule is not None
+
+    @property
+    def realtime_recording_enabled(self):
+        return self._record_realtime or self._auto_record_realtime or self.realtime_replay_enabled
+
+    def enable_realtime_recording(self, enabled=True):
+        """Opt into dispatch evidence on the next live reset, including attempt resets."""
+        if type(enabled) is not bool:
+            raise ValueError('Realtime recording must be explicitly enabled or disabled')
+        if self.realtime_replay_enabled:
+            raise ValueError('Realtime replay and live recording are mutually exclusive')
+        self._record_realtime = enabled
+        self._auto_record_realtime = False
+
+    def try_enable_realtime_recording(self):
+        """Use the owner's completed reset handshake, without interrupting live heartbeats."""
+        worker = self._realtime_worker
+        config = self.env_info_mgr.env_config
+        if (self.realtime_replay_enabled or worker is None or not worker.supports_recording
+                or execution_mode(config) != 'realtime' or config['realtime'].get('fast_policy_version')
+                or len(self.ml_unity_id_map) != 1):
+            return False
+        self._auto_record_realtime = True
+        return True
+
+    def enable_realtime_replay(self, record):
+        """Install a validated clock schedule on a fresh environment before the first reset."""
+        if self.realtime_recording_enabled or self._realtime_worker is not None or self.env is not None:
+            raise RuntimeError('Realtime replay requires a fresh environment before reset')
+        self._realtime_replay_schedule = validate_realtime_record(record)
+
+    def _validate_realtime_recording(self):
+        config = self.env_info_mgr.env_config
+        settings = config.get('realtime')
+        if (execution_mode(config) != 'realtime' or not isinstance(settings, dict)
+                or settings.get('fast_policy_version')):
+            raise ValueError('Realtime recording and replay require a realtime task without fast policy')
+
     def reset(
         self,
         task_name=None,
@@ -324,6 +370,8 @@ class ArkSubEnv(object):
             return worker.reset(task_name=task_name, group_seed=group_seed, env_id=env_id)
         self.env_info_mgr.reset(task_name=task_name, group_seed=group_seed, env_id=env_id)
         EnvWrapper._validate_on_demand_video_config(self.env_info_mgr.env_config)
+        if self._record_realtime or self.realtime_replay_enabled:
+            self._validate_realtime_recording()
         if execution_mode(self.env_info_mgr.env_config) == 'realtime':
             validate_realtime_config(self.env_info_mgr.env_config)
             self._realtime_worker = RealtimeWorker(
@@ -331,6 +379,7 @@ class ArkSubEnv(object):
                 lambda: EnvWrapper.close_unity_env(self),
                 synchronous_step=self._step_sync,
                 timeout=max(150.0, self._get_unity_start_config()['timeout_wait_s'] + 30.0),
+                replay_schedule=self._realtime_replay_schedule,
             )
             return self._realtime_worker.reset(prepared=True)
         return self._reset_prepared()
@@ -340,6 +389,8 @@ class ArkSubEnv(object):
             self.env_info_mgr.reset(task_name=task_name, group_seed=group_seed, env_id=env_id)
         EnvWrapper._validate_on_demand_video_config(self.env_info_mgr.env_config)
         validate_realtime_config(self.env_info_mgr.env_config)
+        if self._record_realtime or self.realtime_replay_enabled:
+            self._validate_realtime_recording()
         obs, info = self._reset_prepared()
         if execution_mode(self.env_info_mgr.env_config) == 'realtime':
             self._attach_realtime_metadata(obs, info)
@@ -347,6 +398,8 @@ class ArkSubEnv(object):
             self._delivered_realtime_metadata = deepcopy({key: value for key, value in info['realtime'].items()
                                                          if key != 'fast_policy'})
             info['_realtime_worker_frame_history'] = EnvWrapper._on_demand_video_enabled(self.env_info_mgr.env_config)
+            if self._record_realtime:
+                info['_realtime_worker_record_dispatch'] = True
             realtime = self.env_info_mgr.env_config['realtime']
             if realtime.get('fast_policy_version') == 2 and len(self.ml_unity_id_map) != 1:
                 raise ValueError('Scoped fast policy requires one acting Unity seat')
@@ -412,6 +465,7 @@ class ArkSubEnv(object):
             observation_seq=step_info.get('observation_seq', meta.get('observation_seq')),
             info=step_info,
             include_window=True,
+            auto_record=self._auto_record_realtime,
         )
         return self._deliver_realtime_result(result, window)
 

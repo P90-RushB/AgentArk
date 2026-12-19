@@ -11,6 +11,17 @@ env_cfg:
     # SimpleAgent places it in assistant content and submits via submit_action.
     # prompt:
     #   explanation_mode: brief_rationale
+    # Keep retain_images: true by default, including for new tasks. Consider
+    # this opt-in for long/image-heavy continuous delta-mode SimpleAgent runs
+    # when Env image-bearing history, prefix loading, and sharing are unneeded.
+    # Live images and separate model request traces remain available; keep
+    # image retention enabled for full-history or mixed-harness evaluations.
+    # env_wrapper_cfg:
+    #   context_manager:
+    #     history:
+    #       retain_images: false
+    #       bucket_mode: none
+    #       share_across_agents: false
   # The evaluator sets append_only + return_mode: delta only for SimpleAgent.
 
 eval:
@@ -18,6 +29,13 @@ eval:
   # Record a failed case and continue the batch after recovery is exhausted.
   stop_on_error: false
   fixed_env_id: 0
+  # By default, eligible realtime cases record action timing in output_path.
+  # Requires a single agent, a v1 Player timing handshake, no fast policy and
+  # no loaded history prefix. Synchronous cases keep their existing behavior.
+  # Omit record_realtime_replay for automatic selection. Set it to false to
+  # disable timing capture or true to require support.
+  # Optional separate image-free copy of recorded cases.
+  # realtime_replay_output_path: tmp/realtime_actions.jsonl
   cases:
     - case_id: connection-seed-1
       task_name: ConnectionCounterplay2D
@@ -25,6 +43,7 @@ eval:
   trajectory_save:
     enabled: true
     condition: all
+    # Set false when intentionally exporting image-free Env history.
     include_images: true
     # Optional audit fields are separate from restored history. Default true.
     include_agent_trace: true

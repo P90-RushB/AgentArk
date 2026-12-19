@@ -52,6 +52,14 @@ class ArkRolloutContext:
 
         msg_cfg = (cfg.get('messages', {}) if isinstance(cfg, dict) else {}) or {}
         self.msg_ctx.configure(msg_cfg, history_cfg=history_cfg)
+        if not self.history_ctx.retain_images and not (
+            self.msg_ctx.enabled and self.msg_ctx.only_return_messages
+            and self.msg_ctx.append_only and self.msg_ctx.return_mode == 'delta'
+        ):
+            raise ValueError(
+                'history.retain_images=false requires messages.enabled=true, only_return_messages=true, '
+                'append_only=true and return_mode=delta'
+            )
 
     @staticmethod
     def _snapshot(obs: Optional[dict]):
@@ -70,6 +78,8 @@ class ArkRolloutContext:
         history_snapshot: Optional[Dict[int, list]] = None,
     ):
         self.configure(env_cfg)
+        if not self.history_ctx.retain_images and history_snapshot and any(history_snapshot.values()):
+            raise ValueError('history.retain_images=false does not support seeded history_snapshot')
         self._last_obs_by_uid = {}
         self._rollout_prompts_by_uid = {}
         self._pending_rollout_end_by_uid = {}
@@ -177,7 +187,7 @@ class ArkRolloutContext:
                 self.history_ctx.record_with_next_obs(
                     agent_id=unity_id,
                     obs=prev_obs,
-                    next_obs=self._snapshot(obs_dict),
+                    next_obs=self._snapshot(obs_dict) if self.history_ctx.retain_images else transition['next_obs'],
                     action=action_text,
                     assistant=assistant_text,
                     reward=reward.get(unity_id),
@@ -288,7 +298,11 @@ class ArkRolloutContext:
                 full_messages = state.get('messages') if isinstance(state, dict) else None
                 if not isinstance(full_messages, list):
                     full_messages = []
-                if not full_messages:
+                if not self.history_ctx.retain_images:
+                    # Only the uid marker is needed for subsequent deltas. Keep
+                    # no second copy of the encoded reset/terminal transcript.
+                    full_messages = []
+                elif not full_messages:
                     history_episodes = obs_dict.get('history', []) if isinstance(obs_dict, dict) else []
                     full_messages = self.msg_ctx.build_chat_messages(
                         current_obs=obs_dict,
@@ -406,7 +420,8 @@ class ArkRolloutContext:
                     )
 
                     state = {
-                        'messages': deepcopy(base_messages) if isinstance(base_messages, list) else [],
+                        'messages': deepcopy(base_messages)
+                        if self.history_ctx.retain_images and isinstance(base_messages, list) else [],
                     }
                     self._msg_state_by_uid[unity_id] = state
                     messages_out = base_messages
