@@ -234,6 +234,12 @@ the task bundle, and task DLLs. Extract a task archive into:
 Use the `task_name` value from the registry row when configuring evaluation or
 training.
 
+For mods that declare `qualified_canonical_seeds` in `cfg/task_config.yaml`,
+`ArkEnv.reset(task_name=...)` picks from that list when it needs a new seed.
+An explicit `group_seed` must match a value in the list. An unsupported value
+raises `ValueError` before the reset is sent to Unity. Use the Python wrapper
+revision specified by the artifact, together with the matching Player.
+
 ## Runtime Pool
 
 Parallel evaluation and RL training should use a sandboxed runtime pool. Each

@@ -28,6 +28,7 @@ import importlib
 import numpy as np
 from typing import Any, Dict, List, Optional
 from copy import deepcopy
+from operator import index
 from agent_ark.ark_env import SharedEpisodeStore, compute_history_bucket_key, get_history_cfg, get_history_retention_cfg
 from .attempt_limits import normalize_max_steps_per_attempt, require_rollout_step_budget
 from .realtime import (
@@ -327,6 +328,9 @@ def _resolve_runtime_cfg(cfg):
     return resolver(cfg)
 
 
+MAX_GROUP_SEED = 2**31 - 2
+
+
 class EnvInfoManager(object):
     '''负责更改（在env启动前），持有环境信息
     '''
@@ -336,6 +340,7 @@ class EnvInfoManager(object):
         self.mod_path = self.cfg['mod_path']
         self.task_store_path = self.resolve_task_store_path(self.mod_path)
         self.task_config = {}
+        self.qualified_canonical_seeds: tuple[int, ...] = ()
 
         # Track last selected task and group seed across resets.
         # Used to decide whether to keep or reroll group_seed when task repeats.
@@ -437,13 +442,64 @@ class EnvInfoManager(object):
             return raw.strip().lower() not in ('0', 'false', 'no', 'n', 'off')
         return bool(raw)
 
+    @staticmethod
+    def _qualified_seed_policy(task_config, group_seed, task_name):
+        """Validate the selected task's optional Python-only seed declaration."""
+        field = 'qualified_canonical_seeds'
+        if not isinstance(task_config, dict) or field not in task_config:
+            return (), group_seed
+
+        values = task_config[field]
+        if (
+            not isinstance(values, list)
+            or not values
+            or any(type(seed) is not int or not 1 <= seed <= MAX_GROUP_SEED for seed in values)
+            or len(values) != len(set(values))
+        ):
+            raise ValueError(
+                f'Task {task_name!r}: {field} must be a nonempty list of unique integers '
+                f'from 1 to {MAX_GROUP_SEED}'
+            )
+        qualified = tuple(values)
+        if group_seed is None:
+            return qualified, None
+
+        requested = None
+        if not isinstance(group_seed, (bool, np.bool_)):
+            try:
+                requested = int(group_seed) if isinstance(group_seed, str) else index(group_seed)
+            except (TypeError, ValueError):
+                pass
+        if requested not in qualified:
+            allowed = ', '.join(str(seed) for seed in qualified)
+            raise ValueError(
+                f'Task {task_name!r}: group_seed={group_seed!r} is not qualified. '
+                f'Valid group_seed values: {allowed}'
+            )
+        return qualified, requested
+
+    def _select_group_seed(self, task_name, group_seed, qualified_seeds, *, reroll=False):
+        if group_seed is not None:
+            return int(group_seed)
+        last_seed = self._last_group_seed
+        if (
+            not reroll and self._last_task_name == task_name and last_seed is not None
+            and (not qualified_seeds or last_seed in qualified_seeds)
+        ):
+            return last_seed
+        if qualified_seeds:
+            return random.choice(qualified_seeds)
+        return random.randint(1, MAX_GROUP_SEED)
+
     def _set_prefab_task(self, env_config, task_name=None, group_seed=None, env_id=None):
         selected_task_name = str(task_name or env_config.get('task_name') or 'prefab').strip() or 'prefab'
+        task_cfg_path, task_config = self._find_prefab_task_config(selected_task_name)
+        qualified_seeds, group_seed = self._qualified_seed_policy(task_config, group_seed, selected_task_name)
         self.task_list = []
         self.now_task_info = {'folder_name': selected_task_name, 'json_name': ''}
         self.env_config = self._read_clean_base_env_config(env_config)
 
-        self.task_cfg_path, self.task_config = self._find_prefab_task_config(selected_task_name)
+        self.task_cfg_path, self.task_config = task_cfg_path, task_config
         validate_realtime_config(self.task_config)
         self._validate_raw_code_runtime_config(
             self.task_config,
@@ -490,12 +546,10 @@ class EnvInfoManager(object):
             context=f"prefab task {selected_task_name}",
         )
 
-        if group_seed is not None:
-            self._last_group_seed = int(group_seed)
-        elif self._last_group_seed is None or self._last_task_name != selected_task_name:
-            self._last_group_seed = int(random.randint(1, 2**31 - 2))
+        self._last_group_seed = self._select_group_seed(selected_task_name, group_seed, qualified_seeds)
         self.env_config['group_seed'] = int(self._last_group_seed)
         self._last_task_name = selected_task_name
+        self.qualified_canonical_seeds = qualified_seeds
 
         # Keep a human-readable effective YAML beside the JSON that Unity reads.
         # The next reset starts from config.yaml.bak, never from this output.
@@ -650,12 +704,21 @@ class EnvInfoManager(object):
         - task_config in cfg/ now uses YAML (task_config.yaml) with JSON fallback.
         '''
         # Python 侧以 Mods/config.yaml 为主（缺失时退回 config.json），在此合并 task_config；Unity 运行时最终只消费 Mods 根目录的 config.json。
-        self.now_task_info = self._resolve_task_info(task_name=task_name)
+        now_task_info = self._resolve_task_info(task_name=task_name)
 
         # Selected task name is the mod folder name.
         # Unity ModManager uses folder-backed mod names, and this value is
         # written back to config.json for runtime loading.
-        selected_task_name = self.now_task_info['folder_name']
+        selected_task_name = now_task_info['folder_name']
+
+        # Validate an explicit seed against the selected task before changing
+        # the effective config or the current episode's selection.
+        task_cfg_path = os.path.join(self.task_store_path, selected_task_name, 'cfg')
+        task_config = self._read_yaml(task_cfg_path, 'task_config.yaml')
+        if task_config is None:
+            task_config = self._read_config(task_cfg_path, 'task_config.json') or {}
+        qualified_seeds, group_seed = self._qualified_seed_policy(task_config, group_seed, selected_task_name)
+        self.now_task_info = now_task_info
 
         # Read the active config for operator/mode fields, but always materialize
         # the selected task from the immutable root template.  The effective
@@ -665,10 +728,7 @@ class EnvInfoManager(object):
 
         # Read per-task cfg task_config (YAML preferred) so Python-side history config
         # can be picked up even when it only exists in task_config.
-        self.task_cfg_path = os.path.join(self.task_store_path, self.now_task_info['folder_name'], 'cfg')
-        self.task_config = self._read_yaml(self.task_cfg_path, 'task_config.yaml')
-        if self.task_config is None:
-            self.task_config = self._read_config(self.task_cfg_path, 'task_config.json') or {}
+        self.task_cfg_path, self.task_config = task_cfg_path, task_config
         validate_realtime_config(self.task_config)
         self._validate_raw_code_runtime_config(
             self.task_config,
@@ -717,22 +777,13 @@ class EnvInfoManager(object):
         if env_id is not None:
             self.env_config['env_id'] = int(env_id)
 
-        # Decide group_seed policy.
-        # Rule:
-        # - If task changes vs last reset => always reroll group_seed.
-        # - If task is same => keep or reroll depending on reroll_group_seed_on_same_task.
-        if group_seed is not None:
-            self._last_group_seed = int(group_seed)
-        else:
-            same_task_as_last = (self._last_task_name == selected_task_name)
-            reroll_on_same = bool(self.env_config.get('reroll_group_seed_on_same_task', False))
-
-            need_reroll = (not same_task_as_last) or reroll_on_same or (self._last_group_seed is None)
-            if need_reroll:
-                # Use 31-bit positive int to stay safe for Unity int and JSON.
-                self._last_group_seed = int(random.randint(1, 2**31 - 2))
+        self._last_group_seed = self._select_group_seed(
+            selected_task_name, group_seed, qualified_seeds,
+            reroll=bool(self.env_config.get('reroll_group_seed_on_same_task', False)),
+        )
         self.env_config['group_seed'] = int(self._last_group_seed)
         self._last_task_name = selected_task_name
+        self.qualified_canonical_seeds = qualified_seeds
 
         # Write matching human-readable YAML and Unity-consumed JSON.  Both are
         # effective outputs; config.yaml.bak remains the clean next-run input.

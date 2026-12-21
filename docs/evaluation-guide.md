@@ -908,6 +908,11 @@ eval:
 If `eval.cases` is non-empty, it has the highest priority and each case can
 specify exact `task_name`, `group_seed`, and `env_id`.
 
+For tasks that declare `qualified_canonical_seeds`, choose explicit evaluation
+seeds from that task's list. Use direct `ArkEnv.reset(task_name=...)` to let
+the wrapper draw a supported seed. An explicit unsupported seed is rejected
+before Unity receives the reset.
+
 ## Parallel API Evaluation
 
 Parallel evaluation fans out many independent seed/model jobs across multiple
