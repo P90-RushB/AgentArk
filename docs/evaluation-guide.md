@@ -162,6 +162,139 @@ env_cfg:
           return_mode: full
 ```
 
+### Native OpenAI Responses and cache diagnostics
+
+Native SimpleAgent defaults to Chat Completions. To use the Responses API,
+install `python -m pip install -e ".[responses]"` in the existing Python
+environment. This extra supplies the OpenAI SDK and its optional WebSocket
+dependency. Use this model entry for an incremental run.
+
+```yaml
+models:
+  - name: simple-responses
+    agent_type: simple
+    provider: openai
+    model: gpt-6.3-astra
+    api_key_env: OPENAI_API_KEY
+    temperature: null
+    reasoning_effort: max
+    max_retries: 0
+    simple_agent:
+      backend: native
+      api: responses_websocket
+      cache_diagnostics: true
+      tools:
+        enabled: true
+        workspace_parent: tmp/simple_responses
+```
+
+Use `simple_agent.api: responses` for full-context HTTP. Both modes require
+`provider: openai`, an explicit model and no `thinking` override. They default
+to `https://api.openai.com/v1` and use the supplied key or `OPENAI_API_KEY`.
+Custom `base_url` values must support the chosen protocol. Both modes send
+`store: false`, request encrypted reasoning for local replay, and map output
+budgets to `max_output_tokens`. Each transport has its own resume fingerprint.
+
+[WebSocket mode](https://developers.openai.com/api/docs/guides/websocket-mode/)
+uses one connection per agent and case. The runtime still budgets and audits
+the full local context. After a completed action response, it sends only the
+new items plus `previous_response_id` when the request parameters and the
+entire prior input followed by the ordered output match exactly. Prefix
+changes, including compaction, force a full send. A closed socket detected
+before sending starts a new connection. An explicit missing-ID or connection-limit
+rejection before generation allows one full restart. An ambiguous transport
+failure aborts the decision. Summaries always use independent full HTTP requests.
+For WebSocket actions, `max_retries` applies to opening a connection.
+The handshake uses `timeout_s` within the remaining decision deadline. An
+empty `request_transport.attempts` on a connection timeout means the client
+never reached the first send.
+
+`model_requests[].request_messages` holds the logical context.
+`request_transport.attempts` reports each WebSocket send, including its mode,
+reason, item count and uncompressed JSON bytes. Smaller sends can reduce
+upload time. [Previous input remains billable](https://developers.openai.com/api/docs/guides/conversation-state/).
+[Cache reuse](https://developers.openai.com/api/docs/guides/prompt-caching/) depends on the provider.
+
+Set `simple_agent.cache_diagnostics: true` to enable the same counters for
+native Chat or LiteLLM. The default is on for native Responses only.
+`model_requests[].cache` reports `cached_tokens` and `cache_write_tokens`.
+Zero means a reported zero. Missing counts are null. `matched_item_bytes`
+estimates the common prefix with the last logical request of the same purpose
+using complete JSON items and matching parameters. It excludes array separators.
+`agent_usage.cache` gives per-decision sums and reporting coverage for
+`action`, `summary` and `total`. Its `hit_rate` is a fraction weighted by
+input tokens on calls with usable input and read counts. Diagnostics leave
+prompts, cache policy, legacy usage fields and evaluation identity unchanged.
+
+#### Optional cache-friendly context policies
+
+For an evaluation that benefits from stable growing prefixes and long native
+replay histories, enable these independent options under the model's `simple_agent`:
+
+```yaml
+simple_agent:
+  summary_prompt_cache: disabled  # native Responses only
+  context:
+    decision_context_policy: append_v1
+    context_budget_policy: separate_native_v1
+```
+
+`decision_context_policy: append_v1` delivers timing-dependent decision context
+as an ordered snapshot after the new observation. The latest snapshot is
+authoritative, including when the application clears the context. It remains
+available during compaction and the original inputs are retained for audit.
+An unchanged history can then continue via WebSocket or match provider cache
+prefixes on a full request. The historical `pinned_v1` default places the current
+decision context before the working history. Appended snapshots count toward the
+normal working-context limits until their historical inputs become compactable.
+For applications with unusually large transient state, choose budgets accordingly
+or retain the pinned policy.
+
+`context_budget_policy: separate_native_v1` excludes the opaque native replay
+JSON from the working text character limit. Its complete UTF-8 size still counts
+toward the encoded-context byte limit and the existing conservative token estimate;
+archive and per-response protocol limits also remain in force. This reduces
+premature character-triggered compaction without changing the model's retained
+reasoning items, output reserve or the encoded-byte limit. The default is
+`legacy_v1`. Existing byte limits are independently configurable.
+
+`summary_prompt_cache: disabled` is available for native OpenAI Responses (HTTP
+or WebSocket) with the `.[responses]` extra and a model supporting explicit
+prompt-cache options.
+It sends `prompt_cache_options: {mode: explicit}` with no breakpoints for the
+independent HTTP summary requests, which disables caching for those requests.
+Action requests retain their normal cache settings. The default, `default`,
+preserves the provider's existing policy. See the [OpenAI caching guide](https://developers.openai.com/api/docs/guides/prompt-caching).
+
+Each enabled option is a distinct evaluation condition. Omitting them preserves
+existing prompt, request, compaction and resume behavior, including Chat, LiteLLM,
+Codex and previous Responses configurations. Compare cache reads, writes, token
+usage, full/delta sends, summary overhead, peak memory and task results when
+choosing settings for a long visual evaluation.
+
+#### Incremental transport across providers
+
+Incremental requests depend on the actual endpoint's continuation protocol.
+SimpleAgent retains the local working context in every mode. Existing Chat
+and LiteLLM adapters send full inputs and can reuse provider prompt caching.
+
+| API | Incremental support |
+| --- | --- |
+| OpenAI Responses WebSocket | Implemented by the native SimpleAgent backend. |
+| OpenRouter Responses/Chat | Full history. Its Responses endpoint is stateless and rejects `previous_response_id`. |
+| Claude Message threads | Provider beta continuation protocol; not implemented in SimpleAgent. |
+| Gemini Interactions | Provider `previous_interaction_id` continuation over stored state; not implemented in SimpleAgent. |
+
+[OpenRouter Responses](https://openrouter.ai/docs/api_reference/responses/overview),
+[Claude Message threads](https://platform.claude.com/docs/en/build-with-claude/message-threads),
+[Gemini Interactions](https://aistudio.google.com/docs/interactions-overview).
+
+A gateway such as LiteLLM can retain a client session and reconstruct full
+requests for a stateless upstream. This may save client-to-gateway uploads,
+while the upstream still receives the full conversation. Record endpoint,
+transport and provider-reported cache usage independently for evaluations.
+Do not automatically switch between adapters that render model inputs differently.
+
 ### Recommended SimpleAgent: Context Compaction and Host Tools
 
 `APIAgent`, `SimpleAgent`, and `CodexAgent` are separate agents. The optional
@@ -283,8 +416,9 @@ tool executes or final action returns, preserving the parsed completion within
 the existing archive bounds. Structural validation can reject a response earlier in the adapter,
 before a completion is available for runtime archival.
 
-All IDs, signatures and native state still count toward working-context
-characters, bytes and token estimates, and toward archive limits. They can
+All IDs, signatures and native state still count toward working-context bytes,
+token estimates and archive limits. The default `context_budget_policy: legacy_v1`
+also charges opaque native JSON against working-context characters. They can
 therefore trigger `tool_rounds_v1` compaction after admission. Encrypted-state
 token costs are estimated locally, not an exact count of server-restored tokens.
 No marker parsing, ID rewriting, model-name routing or provider-specific quota
@@ -387,10 +521,22 @@ Set `simple_agent.tools.enabled: true` and a writable `workspace_parent` to
 enable `list_files`, ranged UTF-8 `read_file`, actual-image `view_image`, and
 `write_note`. Each case/agent has private notes and immutable records of its own
 permitted observations and outputs. Auto-reset attempts retain case memory;
-new cases clear it, and close removes the private working directories. Host tools
+new cases clear it, and close removes the private working directories. These record/note tools
 do not receive project directories, hidden state, source, credentials, a shell,
 or a game client. Their bounded inner loop returns one final action in the task's
 existing format. Tool and summary calls do not allocate environment steps.
+
+For trusted local command execution, `simple_agent.tools.command` is a
+separate opt-in configuration and works independently of the record/note
+tools. It exposes supervised local command sessions and workspace-image reads
+on Windows and Linux. A host tool is called by SimpleAgent's runtime, including
+when its model provider is Codex. The evaluation YAML examples show the five
+local-executor settings and the optional `command.profile` mapping, including
+the workspace, existing Python interpreter, and network/package policy. A
+trusted Python caller may instead pass a `CommandProfile` constructor argument;
+custom execution backends remain Python-only.
+See [SimpleAgent host tools](simple-agent-tools.md#optional-local-command-workspace)
+for setup, resource limits and the execution boundary.
 
 For a synchronous task that benefits from occasional motion inspection, opt in
 through its task config:
@@ -570,8 +716,8 @@ models:
     model: gpt-5.5
     sandbox: read_only
     timeout_s: 600
-    # GPT-6 Astra choices: low, medium, high, xhigh, max.
-    # Omit to use the Codex SDK/model default.
+    # GPT-6 Astra choices include low, medium, high, xhigh, max and ultra.
+    # AgentArk defaults to medium. Supported efforts depend on the model and CLI.
     reasoning_effort: medium
     thread_mode: per_agent
     codex_context_mode: lean
@@ -598,7 +744,8 @@ to `codex_disabled_mcp_servers`. For a control run that retains standard Codex
 context, set `codex_context_mode: default`. Both modes remain local to this
 AgentArk SDK evaluation. Result JSONL records the effective context mode and MCP
 disable list. Current GPT-6-compatible installations should use
-`openai-codex>=0.147.0`. Set `AGENTARK_CODEX_BIN` to the current Codex App/CLI
+`openai-codex>=0.147.0`. For `ultra`, SDK 0.179.0 has been verified with a CLI
+that advertises `ultra` for the selected model. Set `AGENTARK_CODEX_BIN` to the current Codex App/CLI
 executable when the SDK-bundled CLI does not yet support the selected model.
 
 `thread_mode` defaults to `per_agent`. This is recommended because Codex SDK

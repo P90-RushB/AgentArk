@@ -40,6 +40,11 @@ models:
       # native: existing OpenAI-compatible HTTP / Codex transport (default).
       # litellm: optional LiteLLM Python SDK transport.
       backend: litellm
+      # cache_diagnostics: true  # optional provider cache usage and prefix statistics
+      # To use the native OpenAI Responses transport instead, select backend:
+      # native, remove this litellm mapping and set simple_agent.api to
+      # responses (full HTTP) or responses_websocket (incremental WebSocket).
+      # The latter requires the optional .[responses] dependency.
       litellm:
         # Explicit LiteLLM provider/model. Direct OpenAI uses openai/gpt-6-astra.
         # Kaggle also needs top-level model: openai/gpt-6-astra, its /models/openapi
@@ -56,6 +61,11 @@ models:
         # tool_rounds_v1: default, completed tool batches within a decision.
         # message_chunks_v1: prior message chunks; whole_turn_v1: legacy turns.
         compaction_policy: tool_rounds_v1
+        # Optional cache-friendly decision state; default pinned_v1 preserves the old prompt.
+        # decision_context_policy: append_v1
+        # Optional text/native-replay character budgeting; default legacy_v1.
+        # context_budget_policy: separate_native_v1
+        # Native replay still counts towards byte, token and archive limits.
         # separate_native_v1: separate action text/arguments from opaque replay.
         # legacy_v1: old combined accounting. Both count full replay in context.
         output_budget_policy: separate_native_v1
@@ -67,3 +77,21 @@ models:
       tools:
         enabled: true
         workspace_parent: tmp/simple_agent_litellm_workspaces
+        # Optional local shell tools for trusted evaluation code. Default off.
+        # command:
+        #   enabled: true
+        #   executor: local_experimental
+        #   timeout_seconds: 300
+        #   max_sessions: 4
+        #   max_output_bytes: 8192
+        #   profile:  # optional; omit for the historical defaults
+        #     allow_network: false
+        #     package_policy: installed  # installed | offline | online
+        #     # python_executable: "${AGENTARK_COMMAND_PYTHON}"
+        #     # workspace_parent: "${AGENTARK_COMMAND_ROOT}"  # private case dirs
+        #     # workspace: "${AGENTARK_COMMAND_WORKSPACE}"  # only one case/seat
+        #     # shell: "${AGENTARK_COMMAND_SHELL}"
+        #     # path_prefix: []
+        #     # env: {}  # nonsecret values only
+        # Online requires allow_network: true. Use workspace_parent for many
+        # cases. Custom backends are Python-only. See docs/simple-agent-tools.md.

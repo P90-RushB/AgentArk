@@ -28,6 +28,10 @@ readme = "README.md"
 requires-python = ">=3.10,<3.10.13"
 
 [project.optional-dependencies]
+responses = [
+    # Single-lane Responses WebSocket support, compatible with the LiteLLM extra.
+    "openai[realtime]>=2.54.0,<3",
+]
 litellm = [
     # The pinned SDK imports MCP for tool requests and tenacity for retries.
     # tenacity is a runtime import absent from LiteLLM's dependency metadata.

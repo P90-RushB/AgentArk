@@ -150,6 +150,112 @@ env_cfg:
           return_mode: full
 ```
 
+### 原生 OpenAI Responses 与缓存统计
+
+SimpleAgent 原生后端默认使用 Chat Completions。要启用 Responses，可在现有 Python
+环境运行 `python -m pip install -e ".[responses]"`，安装 OpenAI SDK 及其 WebSocket
+依赖。增量传输可使用以下模型配置。
+
+```yaml
+models:
+  - name: simple-responses
+    agent_type: simple
+    provider: openai
+    model: gpt-6.3-astra
+    api_key_env: OPENAI_API_KEY
+    temperature: null
+    reasoning_effort: max
+    max_retries: 0
+    simple_agent:
+      backend: native
+      api: responses_websocket
+      cache_diagnostics: true
+      tools:
+        enabled: true
+        workspace_parent: tmp/simple_responses
+```
+
+全量 HTTP 使用 `simple_agent.api: responses`。两种模式都需要显式指定
+`provider: openai` 与模型名，并省略 `thinking`。默认端点为 `https://api.openai.com/v1`，
+只使用显式传入的密钥或 `OPENAI_API_KEY`。自定义 `base_url` 需支持所选协议。
+两种模式均使用 `store: false`，请求加密推理供本地回传，输出预算映射到
+`max_output_tokens`。不同传输方式的续跑指纹独立。
+
+[WebSocket 模式](https://developers.openai.com/api/docs/guides/websocket-mode/)
+按 case 和 agent 隔离连接。运行时仍以完整本地上下文进行预算检查和审计。每次动作响应完成后，
+仅当请求参数不变，且历史输入与有序原生输出完整匹配当前请求前缀时，才发送
+`previous_response_id` 和新增条目。上下文压缩等操作改变前缀时改发全量。
+发送前发现连接已关闭会重连。生成前收到明确的历史 ID 失效或连接时限错误时，允许重连并全量重发一次。
+无法确认请求是否已执行时终止本次决策。摘要始终走独立全量 HTTP。WebSocket 动作的
+`max_retries` 仅用于建立连接。握手使用 `timeout_s`，仍受决策剩余时限约束。
+连接超时时若 `request_transport.attempts` 为空，表示尚未发出第一条模型请求。
+
+`model_requests[].request_messages` 保留逻辑上下文。`request_transport.attempts`
+记录每次 WebSocket 发送的模式、原因、条目数与未压缩 JSON 字节数。增量传输可降低上传开销，
+[历史输入仍会计费](https://developers.openai.com/api/docs/guides/conversation-state/)，
+[缓存命中](https://developers.openai.com/api/docs/guides/prompt-caching/)取决于服务端。
+
+原生 Chat 与 LiteLLM 可通过 `simple_agent.cache_diagnostics: true` 启用同一套统计。
+仅原生 Responses 默认开启。`model_requests[].cache` 保留供应商报告的
+`cached_tokens` 与 `cache_write_tokens`。明确报告零则记为 0，缺失记为 null。
+参数相同的情况下，`matched_item_bytes` 按完整 JSON 条目估算与上次同用途逻辑输入的公共前缀，
+不计数组分隔符。`agent_usage.cache` 按每次决策的 `action`、`summary`、`total`
+分别汇总已报告计数与覆盖范围。`hit_rate` 仅对输入和缓存读取计数都有效的请求按输入 token 数加权。
+统计开关不改变模型请求、缓存策略、原有 usage 字段或评测指纹。
+
+#### 可选的上下文缓存优化
+
+对于需要频繁交互、历史逐步增长的评测，可在模型的 `simple_agent` 配置中分别开启以下选项：
+
+```yaml
+simple_agent:
+  summary_prompt_cache: disabled  # 仅限原生 Responses API
+  context:
+    decision_context_policy: append_v1
+    context_budget_policy: separate_native_v1
+```
+
+`decision_context_policy: append_v1` 在新观察后按时间顺序提供动态决策状态，
+以最新状态为准。应用清空状态时也会提供相应的更新。压缩后仍保留当前状态，原始输入仍可审计。
+历史前缀保持一致时，WebSocket 可以继续增量发送，全量请求也有机会复用供应商缓存。
+默认 `pinned_v1` 维持原有行为，在工作历史前提供本轮动态决策状态。
+追加的状态快照在其历史输入可以被压缩之前仍占用工作上下文预算。对于特别大的临时状态，
+可按实际需求配置预算，或继续使用固定位置的策略。
+
+`context_budget_policy: separate_native_v1` 将不透明的原生协议回传 JSON 从工作文本字符限额中分离。
+完整的 UTF-8 数据仍计入工作上下文的编码字节数和既有保守 token 估算，归档限额和单响应协议限额均继续适用。
+这样能减少密文字符数触发的过早压缩，保留推理状态、输出预留和编码字节上限。
+默认 `legacy_v1` 保持既有预算计算。字节限额仍可单独配置。
+
+`summary_prompt_cache: disabled` 仅用于原生 OpenAI Responses 的 HTTP 或 WebSocket 模式，
+需要安装 `.[responses]` 扩展，且所选模型须支持显式缓存选项。独立 HTTP 摘要请求发送 `prompt_cache_options: {mode: explicit}`
+且不设置断点，从而关闭该请求的缓存读写。动作请求继续使用原有缓存策略。
+默认 `default` 保持供应商原有行为。参见 [OpenAI 缓存指南](https://developers.openai.com/api/docs/guides/prompt-caching)。
+
+三项均为独立的可选评测条件，启用后具备单独的评测指纹。省略时保持已有 Chat、LiteLLM、Codex 和
+Responses 配置的提示词、请求内容、压缩与续跑逻辑。长视觉任务应结合实际缓存读写量、摘要开销、
+全量／增量次数、峰值内存和任务结果选择这些设置。
+
+#### 多供应商的增量传输
+
+增量传输依赖具体 API 端点的会话续接能力。SimpleAgent 始终维护本地工作上下文，
+原有 Chat 和 LiteLLM 路径仍可完整发送上下文并利用供应商提供的 Prompt Cache。
+
+| API | 增量支持 |
+| --- | --- |
+| OpenAI Responses WebSocket | 支持；已在 SimpleAgent 原生后端实现。 |
+| OpenRouter Responses/Chat | 完整历史；OpenRouter 的 Responses 端点为无状态，不接受 `previous_response_id`。 |
+| Claude Message threads | 供应商测试版协议支持续接，尚未接入 SimpleAgent。 |
+| Gemini Interactions | 供应商协议支持 `previous_interaction_id`，尚未接入 SimpleAgent。该模式涉及服务端状态存储。 |
+
+[OpenRouter Responses](https://openrouter.ai/docs/api_reference/responses/overview) ·
+[Claude Message threads](https://platform.claude.com/docs/en/build-with-claude/message-threads) ·
+[Gemini Interactions](https://aistudio.google.com/docs/interactions-overview)。
+
+LiteLLM 等代理可以在客户端一侧维护增量会话，并向无状态上游重组全量请求。
+这只能减少客户端到代理的传输，无法替代目标模型供应商的续接能力。评测应分别记录
+所用端点、传输方式和供应商实际缓存 token；不应自动切换可能改变模型输入语义的桥接协议。
+
 ### 推荐 SimpleAgent：上下文压缩与宿主工具
 
 `APIAgent`、`SimpleAgent`、`CodexAgent` 是独立的 agent。`agent_type` 选择 agent；
@@ -240,7 +346,8 @@ trace 区分协议重启与模型生成的摘要。上述数值默认不变。
 token 上限。运行时在任何宿主工具执行或最终动作返回前拒绝协议超限，已解析的完成输出
 在既有归档容量允许时保留。结构校验也可能更早在适配器拒绝响应，此时尚无完成输出供运行时归档。
 
-全部 ID、签名和原生状态仍计入工作上下文的字符数、字节数和 token 估算，以及归档限额，
+全部 ID、签名和原生状态仍计入工作上下文的字节数和 token 估算，以及归档限额。
+默认 `context_budget_policy: legacy_v1` 也将不透明的原生 JSON 计入工作字符数。
 因此接纳后仍能触发 `tool_rounds_v1` 压缩。密文状态的本地估算不等于服务端恢复后的
 精确 token 数。没有解析 marker、改写 ID、按模型名路由或增加供应商特例。
 原生记录仍逐字节保留。
@@ -312,8 +419,17 @@ Codex 错误通知会留在审计中，适配器继续等待同一 turn 的终�
 实际图像 `view_image`、`write_note`。同时设置 `workspace_parent` 为已有运行可写目录。
 每条 case/agent 有独立私有目录；只读记录来自已经提供给模型的观察及它自己的完成输出，
 私有笔记可写。同 case 的自动 attempt reset 保留记忆，新的 case 清空；close 清理私有工作目录。
-工具不提供任意主机目录、任务源码、隐藏 seed/config、shell 或 Unity 控制接口。
+这些记录和笔记工具只访问已获准的记录及笔记，不提供任意主机目录、任务源码、隐藏 seed/config、shell 或 Unity 控制接口。
 工具循环完成后才提交一个原有格式的环境 action，工具/摘要调用不消耗环境步。
+
+可信的本机命令执行可通过独立选项 `simple_agent.tools.command` 显式开启，支持 Windows 与 Linux。
+命令工具由 SimpleAgent 的运行时执行，使用 Codex 作为模型 provider 时也遵循同一工具协议，
+并具有独立工作区、命令时限、会话数及输出预算。配置和实际执行边界见
+[通用宿主命令工具](simple-agent-tools.md#optional-local-command-workspace)。
+默认评测 YAML 示例中列出了本地执行器的五个配置字段及可选 `command.profile`，支持
+指定工作目录、已有 Python 解释器、联网与安装策略。受信任的 Python 调用方也可通过
+`SimpleAgent(..., command_profile=...)` 传入同一类配置；自定义执行后端只支持 Python 接口。
+固定工作目录用于单次 case/agent，批量评测可配置 `workspace_parent` 以创建各自独立的目录。
 存在宿主工具注册表时，SimpleAgent 还声明保留的 `submit_action` 控制函数，参数为
 `format`（`tool_call`、`params`、`code` 或 `raw`）和字符串 `content`。
 模型提交不带 XML 包装的动作正文，适配器将单独的一次提交转换为环境原有 action；
@@ -425,8 +541,8 @@ models:
     model: gpt-5.5
     sandbox: read_only
     timeout_s: 600
-    # GPT-6 Astra 可选：low、medium、high、xhigh、max。
-    # 省略时使用 Codex SDK/模型默认值。
+    # GPT-6 Astra 可选：low、medium、high、xhigh、max、ultra。
+    # AgentArk 默认 medium。实际支持的强度取决于所选模型与 CLI。
     reasoning_effort: medium
     thread_mode: per_agent
     codex_context_mode: lean
@@ -449,7 +565,8 @@ Codex 配置中的 MCP map 会按名称合并，无法用一个空 map 覆盖所
 个人配置里还有其他 MCP server，必须把其名称加到 `codex_disabled_mcp_servers`。需要做
 包含标准 Codex 上下文的对照实验时，可显式设置 `codex_context_mode: default`；这同样
 只影响该次 AgentArk SDK 评测。结果 JSONL 会记录实际的 context mode 和禁用的 MCP
-名称。当前支持 GPT-6 的安装应使用 `openai-codex>=0.147.0`。如果 SDK 自带 CLI
+名称。当前支持 GPT-6 的安装应使用 `openai-codex>=0.147.0`。使用 `ultra` 时，已验证
+`openai-codex` 0.179.0 与明确支持所选模型 ultra 强度的 CLI 配合使用。如果 SDK 自带 CLI
 尚不支持所选模型，请设置 `AGENTARK_CODEX_BIN` 指向当前 Codex App/CLI 可执行文件。
 
 `thread_mode` 默认为 `per_agent`，推荐使用该设置。除了 AgentArk 可见的

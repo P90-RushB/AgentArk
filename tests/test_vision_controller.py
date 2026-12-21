@@ -1,0 +1,385 @@
+"""Opt-in local Python vision policies, using the scoped realtime transport."""
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+import hashlib
+import json
+import os
+import threading
+import time
+from types import SimpleNamespace
+
+from PIL import Image
+import pytest
+
+from agent_ark.ark_env.fast_policy import FastPolicyInterrupted
+from agent_ark.ark_env.fast_policy_rules import FastPolicyError, FastPolicyRgbFrame
+from agent_ark.ark_env.realtime import RealtimeWorker
+from agent_ark.ark_env.vision_program import VisionWorkspace
+from test_fast_policy_bridge import FakePlayer, make_ark_env
+
+_CLOCK = dict(seq=3, skipped=1, time_s=.125)
+_PIXEL = FastPolicyRgbFrame(1, 1, b'\x01\x02\x03')
+_PING = '<tool_call>{"name":"Ping","arguments":{}}</tool_call>'
+_INFO = {'fast_policy_scope_revision': 1}
+_DYNAMIC = """def on_sample(rgb, sample, state):
+    assert set(sample) == {'seq', 'time_s', 'skipped'}
+    assert rgb.shape == (2, 2, 3) and int(rgb[0, 0, 0]) in (20, 200)
+    if not state:
+        state.update(sample)
+        return {'name': 'Ping', 'arguments': {}}
+    assert sample['seq'] > state['seq'] and sample['time_s'] > state['time_s']
+    assert sample['skipped'] == sample['seq'] - state['seq'] - 1
+    return {'name': 'Tap', 'arguments': {'x': 3}}
+"""
+
+
+def write(work, source):
+    (work.root / 'policy.py').write_text(source, encoding='utf-8')
+    return work.publish('policy.py')
+
+
+def evaluate(worker):
+    return worker.evaluate(_CLOCK, rgb=_PIXEL, timeout_s=.5)
+
+
+def test_snapshot_identity_metadata_environment_and_lifetime(tmp_path, monkeypatch):
+    monkeypatch.setenv('AGENTARK_ENV_PATH', 'host-player')
+    monkeypatch.setenv('OPENAI_API_KEY', 'dummy-value')
+    with VisionWorkspace(tmp_path) as work:
+        (tmp_path / 'weights.txt').write_text('3')
+        (tmp_path / 'policy.py').write_text("""import os, sys
+assert 'OPENAI_API_KEY' not in os.environ and 'AGENTARK_ENV_PATH' not in os.environ
+assert sys.flags.isolated and sys.flags.no_site
+assert os.path.abspath('.') == os.environ['HOME']
+from pathlib import Path
+import numpy as np
+def on_sample(rgb, sample, state):
+    print('diagnostic output is discarded')
+    assert rgb.shape == (1, 1, 3) and rgb.dtype == np.uint8
+    assert sample == dict(seq=3, skipped=1, time_s=.125)
+    assert rgb[0, 0, 2] == int(Path('weights.txt').read_text())
+    if not state:
+        state['seen'] = True
+        return 'wait'
+    return 'finish'
+""")
+        first = work.publish('policy.py', ['weights.txt'])
+        assert first is work.publish('policy.py', ['weights.txt'])
+        (tmp_path / 'weights.txt').write_text('4')
+        assert first.policy_id != work.publish('policy.py', ['weights.txt']).policy_id
+        (tmp_path / 'policy.py').write_text('raise RuntimeError()')
+        audit = first.audit()
+        assert audit['entrypoint'] == 'policy.py'
+        assert audit['files'][0]['sha256'] == hashlib.sha256(audit['source'].encode('utf-8')).hexdigest()
+        assert audit['files'][1] == dict(path='weights.txt', bytes=1, sha256=hashlib.sha256(b'3').hexdigest())
+        with work.worker(work.resolve(first.policy_id)) as worker:
+            assert evaluate(worker) == 'wait'
+            assert evaluate(worker) == 'finish'
+            process = worker._process
+        assert process.wait(timeout=1) is not None
+        with VisionWorkspace(tmp_path) as other:
+            with pytest.raises(ValueError):
+                other.resolve(first.policy_id)
+            with pytest.raises(ValueError):
+                with other.worker(first):
+                    pytest.fail('Other seats cannot use the publication')
+    assert (tmp_path / 'policy.py').is_file()
+    with pytest.raises(ValueError):
+        work.resolve(first.policy_id)
+
+
+def test_publication_confines_input_and_rejects_linked_assets(tmp_path):
+    root = tmp_path / 'work'
+    root.mkdir()
+    original = tmp_path / 'other.py'
+    original.write_text('def on_sample(*args): return "wait"')
+    os.link(original, root / 'link.py')
+    with VisionWorkspace(root) as work:
+        for path in ('../other.py', str(original), 'link.py', 'a/../b.py', './b.py',
+                     'sub//file.py', 'b.py:zone.py', 'sub\\file.py', 'nul.py', '', 'no_file.py'):
+            with pytest.raises(ValueError):
+                work.publish(path)
+        write(work, 'def on_sample(*args): return "finish"')
+        with pytest.raises(ValueError):
+            work.publish('policy.py', ['link.py'])
+        with pytest.raises(ValueError):
+            work.publish('policy.py', ['policy.py'])
+        with pytest.raises(ValueError):
+            write(work, 'x' * 262145)
+        with pytest.raises(ValueError):
+            VisionWorkspace(root, backend='unknown')
+
+
+@pytest.mark.parametrize('body,code', [
+    ('while True: pass', 'worker_timeout'),
+    ('raise RuntimeError("do not echo")', 'worker_error'),
+    ('return "x" * 10000', 'worker_error'),
+    ('return "bad response"', 'worker_error'),
+])
+def test_worker_bounded_diagnostics_termination(tmp_path, body, code):
+    with VisionWorkspace(tmp_path) as work:
+        program = write(work, 'def on_sample(*args):\n    ' + body)
+        with work.worker(program) as worker:
+            with pytest.raises(FastPolicyError) as error:
+                worker.evaluate(_CLOCK, rgb=_PIXEL, timeout_s=.20)
+            assert error.value.code == code
+            assert 'do not echo' not in str(error.value)
+        assert worker._process.wait(timeout=1) is not None
+
+
+def test_workspace_close_interrupts_module_initialization(tmp_path):
+    ready = threading.Event()
+    with VisionWorkspace(tmp_path) as work, ThreadPoolExecutor(max_workers=1) as pool:
+        program = write(work, 'import time\ntime.sleep(30)')
+        def run():
+            with work.worker(program, on_started=lambda _: ready.set()):
+                pytest.fail('An interrupted worker must not accept samples')
+        future = pool.submit(run)
+        assert ready.wait(timeout=2)
+        work.close()
+        with pytest.raises(FastPolicyError):
+            future.result(timeout=1)
+        assert not work._workers
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Verifies the native Windows Job Object')
+def test_closing_worker_stops_its_child_process(tmp_path):
+    import ctypes
+    from ctypes.wintypes import HANDLE
+    kernel = ctypes.WinDLL('kernel32')
+    kernel.OpenProcess.restype = HANDLE
+    with VisionWorkspace(tmp_path) as work:
+        program = write(work, """import sys,subprocess
+def on_sample(*args):
+    child = subprocess.Popen([sys.executable, '-I', '-S', '-c', 'import time; time.sleep(10)'])
+    return {'name': 'Example', 'arguments': {'pid': child.pid}}
+""")
+        with work.worker(program) as worker:
+            child_pid = evaluate(worker)['arguments']['pid']
+            child = HANDLE(kernel.OpenProcess(0x00100000, False, child_pid))
+            assert child and kernel.WaitForSingleObject(child, 0) == 258
+        try:
+            assert kernel.WaitForSingleObject(child, 1000) == 0
+        finally:
+            kernel.CloseHandle(child)
+
+
+class ScopedCamera(FakePlayer):
+    def __init__(self):
+        super().__init__()
+        self.camera_enabled = self.camera_allowed = True
+        self.subscription = None
+        self.subscriptions = []
+        self.revision = 1
+        self.contract_change = {}
+        self.rescope = self.end_on_complete = False
+
+    def reset(self, **kwargs):
+        self.subscription = None
+        obs, info = super().reset(**kwargs)
+        info.update(_realtime_worker_fast_version=2, _realtime_worker_vision_only=True)
+        return obs, info
+
+    def tick(self, command):
+        if command and 'fast_policy_subscription' in command:
+            request = command['fast_policy_subscription']
+            self.subscription = request if request['active'] else None
+            self.subscriptions.append(request)
+            command = command if 'command_seq' in command else None
+        prior = self.completed
+        obs, rewards, done, info = super().tick(command)
+        if self.completed != prior:
+            rewards[1] = float(self.completed[0]) / 10
+            if self.rescope:
+                self.revision += 1
+            if self.end_on_complete:
+                info['realtime'].update(terminal=True, terminal_reward=-1.)
+                obs[1]['realtime'] = deepcopy(info['realtime'])
+                done[1] = done['__all__'] = True
+        return obs, rewards, done, info
+
+    def _result(self, index, reward):
+        obs, rewards, done, info = super()._result(index, reward)
+        extension = info['realtime']['fast_policy']
+        sub = self.subscription or {}
+        extension.update(version=2, scope_id='camera', scope_revision=self.revision,
+                         ready=True, actions=['Ping', 'Tap'], fields={}, values={},
+                         sample_valid=bool(sub), camera_id=sub.get('camera_id'),
+                         subscription_id=sub.get('subscription_id'))
+        if sub:
+            extension.update(self.contract_change)
+        obs[1]['realtime'] = deepcopy(info['realtime'])
+        return obs, rewards, done, info
+
+
+@pytest.fixture
+def rig(tmp_path):
+    player = ScopedCamera()
+    owner = RealtimeWorker(player.reset, player.tick, player.close, timeout=3)
+    try:
+        env, transitions = make_ark_env(owner, max_attempts=2)
+        env.sub_env._tool_manifest_by_unity_id[1]['tools'].extend([
+            {'name': 'Tap', 'arguments': [dict(name='x', type='int', required=True, minimum=0, maximum=4)]},
+            {'name': 'Other', 'arguments': []},
+        ])
+        env.max_steps_per_attempt = 64
+        with VisionWorkspace(tmp_path) as work:
+            player.clock.set()
+            yield SimpleNamespace(env=env, transitions=transitions, work=work, player=player, owner=owner)
+    finally:
+        owner.close()
+
+
+def control(rig, program, *, max_actions=2, revision=1):
+    return rig.env.run_controller(program=program, camera_id=0, max_actions=max_actions,
+                                  max_sim_ms=18000, info=dict(fast_policy_scope_revision=revision))
+
+
+@pytest.mark.parametrize('delta', [True, False])
+def test_controller_commits_each_action_and_delivers_turn_rewards(rig, delta):
+    env, player = rig.env, rig.player
+    env.rollout_ctx.msg_ctx = SimpleNamespace(append_only=True, return_mode='delta' if delta else 'full')
+    def messages(obs, rollout_done):
+        obs[1]['messages'] = [len(rig.transitions)]
+        return obs
+    env.rollout_ctx.finalize_obs = messages
+    obs, reward, done, output = control(rig, write(rig.work, _DYNAMIC))
+    result = output['controller']
+    assert reward[1] == pytest.approx(.3) and not done['__all__']
+    assert obs[1]['messages'] == ([1, 2] if delta else [2])
+    assert result['status'] == 'completed' and result['sent'] == result['logical_actions_delta'] == 2
+    assert len(player.commands) == env._attempt_step == len(rig.transitions) == 2
+    assert sum(sub['active'] for sub in player.subscriptions) == 1
+    assert [item['reward'][1] for item in result['steps']] == [.1, .2]
+    assert [item['command_seq'] for item in result['steps']] == [1, 2]
+    assert result['steps'][0]['completion_sim_time'] < result['steps'][1]['trigger_sim_time']
+    assert player.commands[0]['actions'][1] == _PING
+    assert '"name":"Tap"' in player.commands[1]['actions'][1]
+    assert [step['code_act'][1]['action'] for step in rig.transitions] == [
+        command['actions'][1] for command in player.commands]
+    assert not rig.work._workers
+
+
+def test_publication_capture_and_invalid_id_do_not_invent_actions(rig):
+    env, work = rig.env, rig.work
+    program = write(work, _DYNAMIC)
+    _, _, _, result = env.publish_policy(workspace=work, entrypoint='policy.py', info=_INFO)
+    assert result['publish_policy'] == dict(status='published', policy_id=program.policy_id)
+    _, _, _, rejected = env.reject_vision_program(info=_INFO)
+    assert rejected['fast_policy']['status'] == 'unknown_policy'
+    _, _, _, bad = env.publish_policy(workspace=work, entrypoint='../x.py', info=_INFO)
+    assert bad['publish_policy']['status'] == 'invalid_program'
+    _, _, _, capture = env.capture_frames(workspace=work, camera_id=0, max_sim_ms=3000, max_frames=3, info=_INFO)
+    records = capture['capture_frames']['frames']
+    assert capture['capture_frames']['status'] == 'captured'
+    assert len(records) == 3 and records[0]['seq'] < records[1]['seq'] < records[2]['seq']
+    index = (work.root / records[0]['index']).read_text().splitlines()
+    assert [json.loads(line)['file'] for line in index] == [r['file'] for r in records]
+    with Image.open(work.root / records[-1]['file']) as frame:
+        assert frame.getpixel((0, 0)) == (200, 0, 0)
+    assert env._attempt_step == 0 and rig.player.commands == []
+
+
+def test_single_trigger_cannot_substitute_a_different_action(rig):
+    for source, status in [(_DYNAMIC, 'invalid_action'), ('def on_sample(*args): return "trigger"', 'completed')]:
+        _, _, _, out = rig.env.run_fast_policy({1: _PING}, program=write(rig.work, source),
+                                               wait_seconds=18, camera_ids=[0], info=_INFO)
+        assert out['fast_policy']['status'] == status
+    assert len(rig.player.commands) == 1
+
+
+@pytest.mark.parametrize('decision,status', [
+    ("{'name':'Tap','arguments':{'x':True}}", 'invalid_action'),
+    ("{'name':'Tap','arguments':{'x':7}}", 'invalid_action'),
+    ("{'name':'Tap','arguments':{}}", 'invalid_action'),
+    ("{'name':'Other','arguments':{}}", 'rejected_action'),
+    ("{'name':'Ping','arguments':{},'extra':3}", 'invalid_action'),
+    ("'trigger'", 'invalid_action'),
+    ("'finish'", 'finished_without_action'),
+])
+def test_every_decision_is_validated_before_dispatch(rig, decision, status):
+    program = write(rig.work, f'def on_sample(*args): return {decision}')
+    _, _, _, out = control(rig, program)
+    assert out['controller']['status'] == status and rig.player.commands == []
+    assert rig.transitions[0]['code_act'] == {}
+
+
+def test_controller_requires_valid_budgets_and_current_scope(rig):
+    program = write(rig.work, _DYNAMIC)
+    _, _, _, out = control(rig, program, revision=2)
+    assert out['controller']['status'] == 'rejected_scope'
+    assert not rig.player.commands and not rig.work._workers
+    for value in (0, 33, True, 1.5):
+        with pytest.raises(ValueError):
+            control(rig, program, max_actions=value)
+
+
+def test_invalid_unicode_in_an_ordinary_string_argument_never_reaches_transport(rig):
+    rig.env.sub_env._tool_manifest_by_unity_id[1]['tools'][0]['arguments'] = [
+        dict(name='caption', type='string', required=True)]
+    program = write(rig.work, """def on_sample(*args):
+    return {'name': 'Ping', 'arguments': {'caption': chr(0xd800)}}
+""")
+    _, _, _, info = control(rig, program)
+    assert info['controller']['status'] == 'invalid_action'
+    assert rig.player.commands == []
+
+
+def test_rescope_during_action_accounts_completion_but_rejects_next(rig):
+    rig.player.rescope = True
+    _, reward, _, out = control(rig, write(rig.work, _DYNAMIC))
+    assert out['controller']['status'] == 'rejected_scope'
+    assert len(rig.player.commands) == 1 and reward == {1: .1}
+    assert rig.env._attempt_step == 1
+
+
+@pytest.mark.parametrize('change,status', [
+    ({'actions': ['Tap']}, 'rejected_scope'),
+    ({'scope_id': 'new-device'}, 'rejected_scope'),
+    ({'values': {'unexpected': 2}}, 'rejected_subscription'),
+    ({'camera_id': 1}, 'rejected_subscription'),
+])
+def test_unannounced_contract_change_fails_closed(rig, change, status):
+    rig.player.contract_change = change
+    _, _, _, out = control(rig, write(rig.work, _DYNAMIC))
+    assert out['controller']['status'] == status and not rig.player.commands
+    assert out['fast_policy']['samples'] == 0
+
+
+def test_controller_stops_after_its_shared_simulation_deadline(rig):
+    program = write(rig.work, 'def on_sample(*args): return "wait"')
+    _, _, _, out = rig.env.run_controller(program=program, camera_id=0, max_sim_ms=800, max_actions=4, info=_INFO)
+    assert out['controller']['status'] == 'no_trigger'
+    assert not rig.player.commands and not rig.work._workers
+
+
+def test_terminal_action_stops_controller_before_auto_reset(rig):
+    rig.player.end_on_complete = True
+    obs, reward, done, out = control(rig, write(rig.work, _DYNAMIC))
+    assert len(rig.player.commands) == 1 and out['attempt']['auto_reset'] and not done['__all__']
+    assert reward == {1: .1} and obs[1]['realtime']['episode_epoch'] == 'session-2'
+    assert out['controller']['status'] == 'terminal' and not rig.work._workers
+
+
+def test_terminal_while_capturing_is_delivered_once(rig):
+    rig.player.terminal_at = rig.player.advance_count // 3 + 3
+    obs, reward, _, out = rig.env.capture_frames(workspace=rig.work, camera_id=0, max_sim_ms=2000,
+                                               max_frames=16, info=_INFO)
+    assert out['fast_policy']['status'] == 'terminal' and out['attempt']['auto_reset']
+    assert reward == {1: -1.} and obs[1]['realtime']['episode_epoch'] == 'session-2'
+    assert rig.env.reject_vision_program(info=_INFO)[1] == {}
+
+
+@pytest.mark.parametrize('source', ['def on_sample(*args): return "wait"', 'import time\ntime.sleep(30)'])
+def test_reset_interrupts_waiting_worker_and_revokes_subscription(rig, source):
+    program = write(rig.work, source)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(control, rig, program)
+        deadline = time.monotonic() + 2.
+        while not rig.work._workers and time.monotonic() < deadline:
+            time.sleep(.01)
+        assert rig.work._workers
+        rig.owner.reset()
+        with pytest.raises(FastPolicyInterrupted):
+            future.result(timeout=2.)
+    assert not rig.player.commands and not rig.work._workers

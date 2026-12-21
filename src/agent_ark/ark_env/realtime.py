@@ -138,6 +138,31 @@ def execution_mode(config):
     return raw
 
 
+def with_vision_transport_default(config):
+    """Apply the 5 Hz default in the layer selecting vision-only, before merging."""
+    params = config.get('task_params')
+    rt = config.get('realtime', {})
+    if (isinstance(params, dict) and params.get('fast_policy_input') == 'vision_only'
+            and isinstance(rt, dict) and 'transport_interval_seconds' not in rt):
+        return {**config, 'realtime': {**rt, 'transport_interval_seconds': 0.2}}
+    return config
+
+
+def resolve_transport_interval(config):
+    """Normalize the transport cadence for both runtime and evaluation resume keys."""
+    rt = with_vision_transport_default(config).get('realtime')
+    if not isinstance(rt, dict):
+        raise ValueError('realtime must be a mapping')
+    value = rt.get('transport_interval_seconds', 0.1)
+    try:
+        interval = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError('realtime.transport_interval_seconds must be numeric') from exc
+    if isinstance(value, bool) or not 0.02 <= interval <= 1.0:
+        raise ValueError('realtime.transport_interval_seconds must be between 0.02 and 1')
+    return interval
+
+
 def validate_realtime_config(config):
     """Validate the effective contract without changing old synchronous defaults."""
     if execution_mode(config) == 'sync':
@@ -150,15 +175,13 @@ def validate_realtime_config(config):
     rt = config.get('realtime')
     if not isinstance(rt, dict):
         raise ValueError('realtime execution requires a task-authored realtime mapping')
+    interval = resolve_transport_interval(config)
     try:
-        if isinstance(rt.get('transport_interval_seconds'), bool) or isinstance(rt.get('max_episode_sim_seconds'), bool):
+        if isinstance(rt.get('max_episode_sim_seconds'), bool):
             raise ValueError('boolean timing values are invalid')
-        interval = float(rt.get('transport_interval_seconds', 0.1))
         deadline = float(rt['max_episode_sim_seconds'])
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError('realtime.max_episode_sim_seconds must be explicitly positive') from exc
-    if not math.isfinite(interval) or not 0.02 <= interval <= 1.0:
-        raise ValueError('realtime.transport_interval_seconds must be between 0.02 and 1')
     if not math.isfinite(deadline) or deadline <= 0:
         raise ValueError('realtime.max_episode_sim_seconds must be explicitly positive')
     if type(config.get('num_parallel_envs', 1)) is not int or config.get('num_parallel_envs', 1) != 1:
@@ -177,6 +200,12 @@ def validate_realtime_config(config):
     version = rt.get('fast_policy_version', 0)
     if type(version) is not int or version not in (0, 1, 2):
         raise ValueError('realtime.fast_policy_version must be 0, 1 or 2')
+    params = config.get('task_params')
+    if isinstance(params, dict) and 'fast_policy_input' in params:
+        if params['fast_policy_input'] not in ('structured', 'vision_only'):
+            raise ValueError('task_params.fast_policy_input must be structured or vision_only')
+        if params['fast_policy_input'] == 'vision_only' and not version:
+            raise ValueError('vision_only requires realtime.fast_policy_version 1 or 2')
     if version:
         if config.get('action_mode') != 'func':
             raise ValueError('realtime.fast_policy_version requires action_mode: func')
@@ -246,6 +275,7 @@ class RealtimeWorker:
         self._fast_lease = None
         self._fast_interval = None
         self._fast_version = None
+        self._vision_only = False
         self._fast_delegations = 0
         self._fast_subscription_sequence = 0
         self._pending_fast_subscription = None
@@ -313,6 +343,14 @@ class RealtimeWorker:
             elif type(scope_id) is not str or not scope_id or revision == 0 or not actions:
                 return None
             manifest.update(scope_id=scope_id, scope_revision=revision, ready=ready, actions=list(actions))
+        if self._vision_only:
+            # Never infer this mode from a camera-only manifest. An older task or
+            # mismatched Player can still publish a structured or mixed scope.
+            active = version == 1 or manifest['scope_id'] is not None
+            if (fields or data.get('values') != {} or (active and not cameras)
+                    or len(cameras) != len(declared) or len(set(cameras)) != len(cameras)):
+                return None
+            manifest['input_mode'] = 'vision_only'
         return manifest
 
     @staticmethod
@@ -330,7 +368,7 @@ class RealtimeWorker:
         return extension if isinstance(extension, dict) else None
 
     def run_fast_policy(self, actions, *, source, fields, camera_ids, wait_seconds, tail_seconds, info,
-                        request_error=None, action_name=None):
+                        request_error=None, action_name=None, vision=None):
         from agent_ark.ark_env.fast_policy import (
             FastPolicyInterrupted, FastPolicyLease, MAX_DELEGATIONS, execute_policy, validate_policy_request,
         )
@@ -348,14 +386,20 @@ class RealtimeWorker:
                     raise ValueError('stale fast policy episode_epoch')
                 version = manifest['version']
                 rejection = None
-                if version == 2:
+                if vision is not None and (version != 2 or not self._vision_only):
+                    raise ValueError('Vision programs require a scoped vision_only episode')
+                if vision is not None and vision.notice is not None:
+                    # Publication and request errors consume pending feedback only.
+                    rejection = vision.notice['status']
+                elif version == 2:
                     revision = info.get('fast_policy_scope_revision')
                     if (manifest['scope_id'] is None or type(revision) is not int
                             or revision != manifest['scope_revision']):
                         rejection = 'rejected_scope'
                     elif not manifest['ready']:
                         rejection = 'rejected_not_ready'
-                    elif request_error is None and action_name not in manifest['actions']:
+                    elif (request_error is None and action_name not in manifest['actions']
+                          and (vision is None or vision.fixed_action)):
                         rejection = 'rejected_action'
                 requested = None
                 if rejection is None:
@@ -368,7 +412,10 @@ class RealtimeWorker:
                 meta = snapshot_metadata(self._latest[0], self._latest[3])
                 self._fast_delegations = min(MAX_DELEGATIONS + 1, self._fast_delegations + 1)
                 lease = FastPolicyLease(self._observation_generation, self._epoch, dict(meta), self._fast_snapshot,
-                                        self._fast_interval, MAX_DELEGATIONS - self._fast_delegations)
+                                        self._fast_interval, MAX_DELEGATIONS - self._fast_delegations,
+                                        vision_only=self._vision_only)
+                if vision is not None:
+                    lease.on_interrupt = vision.cancel
                 if version == 2:
                     lease.scope_revision = manifest['scope_revision']
                     if (rejection is None and request_error is None and lease.remaining >= 0
@@ -380,27 +427,36 @@ class RealtimeWorker:
         finally:
             self._api_lock.release()
         try:
-            if rejection is not None:
-                receipt = {'version': lease.version, 'episode_epoch': lease.epoch, 'status': rejection,
-                           'samples': 0, 'remaining_delegations': lease.remaining}
-            elif request_error is None:
-                receipt = execute_policy(self, lease, actions, source, *requested)
-            else:
-                receipt = {'version': lease.version, 'episode_epoch': lease.epoch, 'status': 'invalid_action',
-                           'detail': request_error, 'samples': 0, 'remaining_delegations': lease.remaining}
-            with self._snapshots_changed:
-                if self._fast_lease is not lease:
-                    raise FastPolicyInterrupted(lease)
-                meta = snapshot_metadata(self._latest[0], self._latest[3])
-                if self._terminal:
-                    receipt.update(status='terminal', action_status=receipt.get('action_status', receipt['status']))
-                receipt.update(ended_sim_time=meta['simulation_time'], observation_seq=meta['observation_seq'],
-                               logical_actions_delta=meta.get('logical_actions', 0) - lease.start_meta.get('logical_actions', 0),
-                               sent_to_unity=lease.sent)
-                result = self._consume(info)
-                result[3]['fast_policy'] = receipt
-                window = self._take_history_window(meta)
-                return result, window
+            while True:
+                if rejection is not None or request_error is not None:
+                    receipt = {'version': lease.version, 'episode_epoch': lease.epoch,
+                               'status': rejection or 'invalid_action', 'samples': 0,
+                               'remaining_delegations': lease.remaining}
+                    if rejection is None:
+                        receipt['detail'] = request_error
+                elif vision is not None:
+                    receipt = vision.execute(self, lease, actions, *requested)
+                else:
+                    receipt = execute_policy(self, lease, actions, source, *requested)
+                with self._snapshots_changed:
+                    if self._fast_lease is not lease:
+                        raise FastPolicyInterrupted(lease)
+                    meta = snapshot_metadata(self._latest[0], self._latest[3])
+                    if self._terminal:
+                        receipt.update(status='terminal', action_status=receipt.get('action_status', receipt['status']))
+                    receipt.update(ended_sim_time=meta['simulation_time'], observation_seq=meta['observation_seq'],
+                                   logical_actions_delta=meta.get('logical_actions', 0) - lease.start_meta.get('logical_actions', 0),
+                                   sent_to_unity=lease.sent)
+                    result = self._consume(info)
+                    result[3]['fast_policy'] = receipt
+                    window = self._take_history_window(meta)
+                    if vision is None or not vision.continue_after(receipt):
+                        return result, window
+                    # A completed command releases exactly one slot. Retain the
+                    # subscription and do accounting outside the snapshot lock.
+                    lease.command, lease.sent = None, False
+                    lease.start_meta = dict(meta)
+                vision.commit(result, window)
         finally:
             with self._snapshots_changed:
                 if self._fast_lease is lease:
@@ -525,10 +581,13 @@ class RealtimeWorker:
             self._observing_ready = False
             self._capture_history = False
             self._history = _SnapshotHistory()
+            lease = self._fast_lease
             self._fast_lease = None
             self._fast_snapshot = None
             self._pending_fast_subscription = None
             self._snapshots_changed.notify_all()
+        if lease is not None and lease.on_interrupt is not None:
+            lease.on_interrupt()
 
     def close(self):
         if self._closed:
@@ -634,6 +693,7 @@ class RealtimeWorker:
                         capture_history = info.pop('_realtime_worker_frame_history', False)
                         fast_interval = info.pop('_realtime_worker_fast_interval', None)
                         fast_version = info.pop('_realtime_worker_fast_version', None)
+                        vision_only = info.pop('_realtime_worker_vision_only', False)
                         # Inspect the actual reset before consuming the private fast-policy extension.
                         self.supports_recording = (
                             len(obs) == 1 and not fast_version and fast_interval is None
@@ -650,6 +710,7 @@ class RealtimeWorker:
                             self._latest = (obs, {}, {'__all__': self._terminal}, info)
                             self._fast_interval = fast_interval
                             self._fast_version = fast_version
+                            self._vision_only = vision_only
                             self._fast_snapshot = extension
                             self._fast_delegations = 0
                             self._fast_subscription_sequence = 0

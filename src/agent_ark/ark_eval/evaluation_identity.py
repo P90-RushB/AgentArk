@@ -66,6 +66,14 @@ def build_evaluation_identity(config: Mapping[str, Any]) -> dict[str, Any]:
     agent_type = resolved_agent_name(config)
     provider = str(config.get('provider', 'auto') or 'auto').strip().lower()
     options = config.get('simple_agent', {})
+    if agent_type != 'simple' and isinstance(options, Mapping):
+        tools = options.get('tools')
+        command = tools.get('command') if isinstance(tools, Mapping) else None
+        if isinstance(command, Mapping) and 'profile' in command:
+            raise ValueError('simple_agent.tools.command.profile requires agent_type: simple')
+    if (isinstance(options, Mapping) and agent_type != 'simple'
+            and any(key in options for key in ('api', 'cache_diagnostics', 'summary_prompt_cache'))):
+        raise ValueError('simple_agent API options require agent_type: simple')
     if isinstance(options, Mapping) and options.get('backend') == 'litellm':
         # Validate this new opt-in before parallel resume filtering can match
         # an unrelated legacy result. Historical native identities stay intact.
@@ -120,6 +128,12 @@ def build_evaluation_identity(config: Mapping[str, Any]) -> dict[str, Any]:
         # a trusted Python tool_setup callback may still create a registry.
         if fields['context'].get('round_budget_policy') == 'legacy_v1':
             fields['context'].pop('round_budget_policy')
+        # These optional policies change the live context/prefix and must
+        # identify a distinct evaluation only when actually enabled.
+        if fields['context'].get('decision_context_policy') == 'pinned_v1':
+            fields['context'].pop('decision_context_policy')
+        if fields['context'].get('context_budget_policy') == 'legacy_v1':
+            fields['context'].pop('context_budget_policy')
         tools = options.get('tools', {})
         tools = tools if isinstance(tools, Mapping) else {}
         limits = tools.get('limits', {})
@@ -129,8 +143,30 @@ def build_evaluation_identity(config: Mapping[str, Any]) -> dict[str, Any]:
             'enabled': tools.get('enabled', False),
             'limits': {key: limits.get(key, value) for key, value in defaults.items()},
         }
+        if 'command' in tools:
+            from agent_ark.agent.simple_agent.command import CommandConfig
+            command = CommandConfig.from_mapping(tools['command'])
+            if command.enabled:
+                # A configured profile contributes its normalized digest. The
+                # no-profile form keeps the original command identity intact.
+                fields['tools']['command'] = command.summary()
+                if provider == 'codex':
+                    from agent_ark.agent.simple_agent.codex_model import COMMAND_TRANSPORT_VERSION
+                    fields['codex_command_transport_version'] = COMMAND_TRANSPORT_VERSION
         fields['tool_choice'] = options.get('tool_choice', 'required')
         fields['output_token_parameter'] = options.get('output_token_parameter', 'max_completion_tokens')
+        if any(key in options for key in ('api', 'cache_diagnostics', 'summary_prompt_cache')):
+            from agent_ark.agent.simple_agent.responses_model import OPENAI_BASE_URL, api_options, summary_cache_option
+
+            api, _ = api_options(options, provider=provider, model=config.get('model'), thinking=config.get('thinking'))
+            summary_cache = summary_cache_option(options, api=api)
+            # Cache diagnostics are observer-only. Preserve every historical
+            # native Chat and LiteLLM fingerprint, even with tracing enabled.
+            if api != 'chat_completions':
+                fields['api'] = api
+                fields['endpoint'] = canonical_endpoint(str(config.get('base_url') or '').strip() or OPENAI_BASE_URL)
+            if summary_cache != 'default':
+                fields['summary_prompt_cache'] = summary_cache
         if options.get('backend', 'native') == 'litellm':
             from agent_ark.agent.simple_agent.litellm_model import validate_litellm_config
 

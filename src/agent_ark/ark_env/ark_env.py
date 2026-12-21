@@ -1089,10 +1089,16 @@ class ArkEnv(object):
         return manifest() if manifest is not None else None
 
     def run_fast_policy(
-        self, code_act: Dict[int, Any], *, source: str, fields=(), camera_ids=(),
+        self, code_act: Dict[int, Any], *, source: str | None = None, fields=(), camera_ids=(), program=None,
         wait_seconds: float = 5.0, tail_seconds: float = 0.0, info: Optional[dict] = None,
     ):
         """Delegate the timing of one ordinary Func action and commit one transition."""
+        if program is not None:
+            from .vision_controller import VisionDelegation
+            if source is not None or fields:
+                raise ValueError('Supply a published vision program or a rule source, never both')
+            return VisionDelegation(self, 'run_fast_policy', program=program).run(
+                camera_ids, wait_seconds, info, code_act=code_act, tail_seconds=tail_seconds)
         if self.fast_policy_manifest() is None:
             raise RuntimeError('fast policy is unavailable for the current task and Player')
         unity_actions, subenv_actions = self._build_subenv_action(code_act or {})
@@ -1104,6 +1110,45 @@ class ArkEnv(object):
         if not receipt['sent_to_unity']:
             unity_actions = {}
         return self._finish_step(unity_actions, *result)
+
+    def run_controller(self, *, program, camera_id, max_sim_ms, max_actions, info=None):
+        """Choose successive ordinary Func actions from a scoped RGB stream."""
+        from .vision_controller import VisionDelegation, check_budget
+        check_budget(max_actions, 32)
+        check_budget(max_sim_ms, 30000)
+        return VisionDelegation(self, 'run_controller', program=program, limit=max_actions).run(
+            [camera_id], max_sim_ms / 1000, info)
+
+    def capture_frames(self, *, workspace, camera_id, max_sim_ms, max_frames, info=None):
+        """Sample the active v2 vision subscription to a bounded workspace index."""
+        from .vision_controller import VisionDelegation, check_budget
+        check_budget(max_frames, 64)
+        check_budget(max_sim_ms, 30000)
+        return VisionDelegation(self, 'capture_frames', workspace=workspace, limit=max_frames).run(
+            [camera_id], max_sim_ms / 1000, info)
+
+    def publish_policy(self, *, workspace, entrypoint, assets=(), python_executable=None, info=None):
+        """Snapshot workspace files for this rollout and deliver the current observation."""
+        from .vision_controller import VisionDelegation
+        from .vision_program import VisionRuntimeError
+        session = VisionDelegation(self, 'publish_policy', workspace=workspace)
+        try:
+            program = workspace.publish(entrypoint, assets, python_executable=python_executable)
+            session.notice = dict(status='published', policy_id=program.policy_id)
+        except VisionRuntimeError as exc:
+            session.notice = dict(status='invalid_program', runtime_error=str(exc))
+        except ValueError:
+            session.notice = dict(status='invalid_program')
+        return session.run([], 0, info)
+
+    def reject_vision_program(self, *, status='unknown_policy', info=None):
+        """Return an ordinary observation and settle rewards without dispatching."""
+        from .vision_controller import VisionDelegation
+        if status not in ('unknown_policy', 'invalid_program', 'invalid_request'):
+            raise ValueError('Unknown vision rejection reason')
+        session = VisionDelegation(self, 'reject_vision_program')
+        session.notice = dict(status=status)
+        return session.run([], 0, info)
 
     def step_with_video(
         self,
@@ -1196,7 +1241,9 @@ class ArkEnv(object):
     def _finish_step(self, unity_actions, sub_next_obs, sub_reward, sub_done, sub_info, *, on_transition=None):
         self._transition_frames = {}
         take_frames = getattr(self.sub_env, '_take_transition_frames', None)
-        if callable(take_frames) or on_transition is not None:
+        policy = (sub_info or {}).get('fast_policy') or {}
+        observation_only = policy.get('vision_op') and not policy.get('logical_actions_delta')
+        if not observation_only and (callable(take_frames) or on_transition is not None):
             self._attempt_step += 1
         if callable(take_frames):
             self._transition_frames = {
@@ -1229,6 +1276,7 @@ class ArkEnv(object):
                 f'{key}={fast_receipt[key]}' for key in (
                     'status', 'action_status', 'command_seq', 'trigger_sim_time', 'applied_sim_time',
                     'completion_sim_time', 'ended_sim_time', 'remaining_delegations',
+                    'vision_op', 'policy_id', 'index', 'frames_saved', 'runtime_error',
                 ) if fast_receipt.get(key) is not None
             )
             for observation in next_obs_by_unity_id.values():

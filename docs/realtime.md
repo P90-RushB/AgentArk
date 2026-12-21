@@ -16,8 +16,8 @@ realtime:
 ```
 
 Choose the episode deadline for the task's mechanic; 60 seconds is an example.
-The transport interval may be omitted to use 0.1 simulation seconds, and must
-be between 0.02 and 1 second. The deadline must be a finite positive value
+The ordinary realtime transport interval may be omitted to use 0.1 simulation
+seconds, and must be between 0.02 and 1 second. The deadline must be a finite positive value
 in the effective configuration. Time spent waiting for the model counts
 toward the deadline. Effective YAML/JSON materializes the interval default;
 the immutable `config.yaml.bak` is unchanged.
@@ -31,6 +31,34 @@ Set `capture_interval: 0` and
 `env_wrapper_cfg.video_frame_selection: on_demand` to retain actual realtime
 camera samples and open them through the existing SimpleAgent record tools.
 [On-demand frame selection](transition-observations.md)
+
+## Vision-only fast policy cadence
+
+For a task that advertises vision-only fast policy, explicitly select
+`task_params.fast_policy_input: vision_only`, the supported
+`realtime.fast_policy_version` (1 or 2) and `eval.fast_policy: true`. This
+profile defaults to 0.2 simulated seconds (5 Hz). If an evaluation override
+selects vision-only input, an explicit interval in that override can select
+another cadence, such as `transport_interval_seconds: 0.1` for 10 Hz. An
+authored vision-only task may also set its own interval. Existing ordinary
+realtime and structured fast-policy configurations keep their cadence.
+
+The local fast-policy worker receives the latest authorized RGB snapshot and
+simulation timestamp/sequence. Its callback is serial; skipped sequence
+numbers indicate discarded intermediate observations. The worker's local IPC
+and callback have a 120 ms wall-clock deadline. A returned action also has a
+simulation-time freshness window, limited to two transport intervals, the
+Player's advertised physics-tick bound, and the remaining delegation budget.
+For a 5 ms physics step and the current 50-tick bound, the 5 Hz window is at
+most 250 simulated ms. These limits do not guarantee a frame-to-action latency.
+
+A published-program `run_controller` can select multiple ordinary Func
+actions, one in flight at a time. During an action, the environment advances
+and the visual callback pauses until the actual action completion. Choose
+short physical actions for frequent feedback and measure the complete action
+cycle. Developers working in the AgentArk Unity project can find the full
+application, task-scope and validation contract in its
+`docs/realtime-fast-policy.md` (Visual sampling, deadlines and action completion).
 
 ## Run a synchronous video task in realtime
 

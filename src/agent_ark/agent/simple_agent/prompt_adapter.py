@@ -32,7 +32,7 @@ def _native_prompt(name: str) -> str:
     return files(__package__).joinpath("info", name).read_text(encoding="utf-8")
 
 
-def adapt_native_environment_pin(message: Message) -> Message:
+def adapt_native_environment_pin(message: Message, *, application_tools: bool = False) -> Message:
     """Replace a known standalone wrapper pin, preserving every other message.
 
     The caller chooses the native-tools path. Role alone never authorizes a
@@ -44,4 +44,10 @@ def adapt_native_environment_pin(message: Message) -> Message:
         return message
     text = message.parts[0].text.replace("\r\n", "\n")
     name = _KNOWN_WRAPPER_PROMPTS.get(sha256(text.encode("utf-8")).hexdigest())
+    if application_tools and name and name.startswith("native_system_func_"):
+        prefix, _, _ = _native_prompt(name).partition("\nNative action submission:")
+        return Message.text(message.role, prefix + (
+            "\nFor ordinary task functions, follow the task's names and parameter constraints. "
+            "Use JSON numbers and booleans. Follow the current native submission protocol."
+        ))
     return Message.text(message.role, _native_prompt(name)) if name is not None else message

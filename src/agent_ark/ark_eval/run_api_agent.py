@@ -7,8 +7,10 @@ import os
 import random
 import time
 import traceback
+from contextlib import ExitStack
 from copy import deepcopy
 from pathlib import Path
+from tempfile import gettempdir
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
@@ -17,7 +19,7 @@ except Exception:
     yaml = None
 
 from agent_ark.agent.api_agent import APIAgent
-from agent_ark.agent.codex_agent import CodexAgent
+from agent_ark.agent.codex_agent import CodexAgent, normalize_codex_reasoning_effort
 from agent_ark.agent.agent_registry import (
     agent_constructor_options, configure_agent_environment, resolve_agent_type,
 )
@@ -27,8 +29,9 @@ from agent_ark.ark_env.direct_env import EnvInfoManager, EnvWrapper
 from agent_ark.ark_env.realtime import execution_mode
 from agent_ark.interaction import HookManager, HumanActionBroker, HumanInteractiveAgent, LocalViewerHook
 from agent_ark.interaction.serialization import observation_event_metadata, serialize_action_details, serialize_obs_map
-from .fast_policy import (build_fast_policy_submission, eval_fast_policy_options, eval_task_resume_name,
-                          fast_policy_scope_context, realtime_replay_request, step_fast_policy)
+from .fast_policy import (build_application_choices, case_with_transport, eval_fast_policy_options, eval_task_resume_name,
+                          fast_policy_scope_context, program_step_audit, realtime_replay_request,
+                          step_fast_policy, vision_workspace)
 from .model_trace import capture_image_reference, referenced_image_assets
 from .evaluation_identity import (
     build_evaluation_identity, identity_suffix, matching_resume_key, resolved_agent_name,
@@ -66,16 +69,7 @@ def _coerce_bool(value: Any, default: bool = False) -> bool:
 
 
 def _normalize_codex_reasoning_effort(value: Any) -> Optional[str]:
-    if value in (None, ''):
-        return None
-    normalized = str(value).strip().lower()
-    allowed = {'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'}
-    if normalized not in allowed:
-        raise ValueError(
-            'Codex reasoning_effort must be one of: '
-            'none, minimal, low, medium, high, xhigh, max'
-        )
-    return normalized
+    return normalize_codex_reasoning_effort(value)
 
 
 def _normalize_codex_thread_mode(value: Any) -> str:
@@ -182,6 +176,55 @@ def validate_player_feedback_eval_contract(
         )
     if not str(save_cfg.get('output_path', '') or '').strip():
         raise ValueError('Codex player_feedback requires eval.trajectory_save.output_path')
+
+
+def validate_command_workspaces(cases: List[Dict[str, Any]], model_cfgs: List[Dict[str, Any]]) -> set[int]:
+    """Check the full job matrix before resume filtering. Return configured profile indices."""
+    fixed = []
+    parents = []
+    profiled = set()
+    for index, model in enumerate(model_cfgs):
+        if not isinstance(model, dict) or resolved_agent_name(model) != 'simple':
+            continue
+        simple = model.get('simple_agent')
+        tools = simple.get('tools') if isinstance(simple, dict) else None
+        if not isinstance(tools, dict):
+            continue
+        if tools.get('enabled') and tools.get('workspace_parent'):
+            parents.append(tools['workspace_parent'])
+        command = tools.get('command')
+        if not isinstance(command, dict) or command.get('enabled') is not True:
+            continue
+        if 'profile' not in command:
+            parents.append(None)
+            continue
+        from agent_ark.agent.simple_agent.command import CommandConfig
+
+        profile = CommandConfig.from_mapping(command).profile
+        profiled.add(index)
+        if profile.package_policy == 'online' and any(
+                ((case.get('fast_policy_eval') or {}).get('vision_program') or {}).get('python_environment')
+                for case in cases):
+            raise ValueError('vision_program.python_environment requires offline packages. Remove the online policy.')
+        if profile.workspace is not None:
+            fixed.append(profile.workspace.resolve(strict=True))
+        else:
+            parents.append(profile.workspace_parent)
+
+    if not fixed:
+        return profiled
+    if len(cases) != 1:
+        raise ValueError('A fixed command profile.workspace requires a single case. Use workspace_parent for batches.')
+    if (cases[0].get('fast_policy_eval') or {}).get('vision_program'):
+        raise ValueError('vision_program requires a private case workspace. Use profile.workspace_parent instead.')
+    # A fresh child of a common parent is fine, but never create one inside
+    # another job's writable directory or nest two caller-owned directories.
+    private_parents = [Path(parent or gettempdir()).resolve() for parent in parents]
+    for index, root in enumerate(fixed):
+        if (any(root.is_relative_to(other) or other.is_relative_to(root) for other in fixed[:index])
+                or any(parent.is_relative_to(root) for parent in private_parents)):
+            raise ValueError('Command workspaces must be disjoint. Do not share or nest workspaces across jobs.')
+    return profiled
 
 
 def _expand_env_vars(value: str) -> str:
@@ -497,7 +540,7 @@ def _task_info_available_names(task_infos: List[Dict[str, Any]]) -> List[str]:
 
 
 def build_eval_cases(env_cfg: Dict[str, Any], eval_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
-    fast_policy_options = eval_fast_policy_options(eval_cfg)
+    fast_policy_options = eval_fast_policy_options(eval_cfg, env_cfg)
     replay_options = {}
     if 'record_realtime_replay' in eval_cfg:
         if not isinstance(eval_cfg['record_realtime_replay'], bool):
@@ -1068,6 +1111,8 @@ def summarize_attempt_rewards(step_records: List[Dict[str, Any]], reset_info: Di
         })
         entry['reward_total'] += float(step.get('reward_total', 0.0) or 0.0)
         entry['turns'] += 1
+        if 'logical_actions_delta' in step:
+            entry['logical_actions'] = entry.get('logical_actions', 0) + step['logical_actions_delta']
         entry['done'] = bool(attempt_info.get('done', False) or entry['done'])
         entry['success'] = bool(attempt_info.get('success', False) or entry['success'])
         entry['auto_reset'] = bool(attempt_info.get('auto_reset', False) or entry['auto_reset'])
@@ -1108,10 +1153,10 @@ def _exact_action_details(code_act: Dict[int, Any]) -> Dict[str, Any]:
             for uid, payload in code_act.items()}
 
 
-def _validate_codex_player_delta_contract(env: ArkEnv, model_runtime: Dict[str, Any]) -> None:
+def _validate_codex_player_delta_contract(env: ArkEnv, model_runtime: Dict[str, Any], *, program=False) -> None:
     """Check the effective contract before a persistent Codex player receives input."""
     if (resolved_agent_name(model_runtime) != 'codex'
-            or not _normalize_player_feedback_cfg(model_runtime.get('player_feedback'))['enabled']):
+            or not (program or _normalize_player_feedback_cfg(model_runtime.get('player_feedback'))['enabled'])):
         return
 
     # The packaged evaluation runner always uses ArkEnv. Other callers may
@@ -1130,13 +1175,33 @@ def _validate_codex_player_delta_contract(env: ArkEnv, model_runtime: Dict[str, 
     invalid = [f'{key}={getattr(messages, key, None)!r} (expected {value!r})'
                for key, value in required.items() if getattr(messages, key, None) != value]
     if invalid:
-        raise ValueError('CodexAgent player_feedback requires effective incremental messages: '
+        mode = 'vision_program' if program else 'player_feedback'
+        raise ValueError(f'CodexAgent {mode} requires effective incremental messages: '
                          + ', '.join(invalid))
 
 
 def _has_history_prefix(snapshot):
     # A zero-attempt prefix is normally represented as {seat: []}.
     return any(snapshot.values()) if isinstance(snapshot, dict) else bool(snapshot)
+
+
+def _application_registrar(agent, *, allow_legacy: bool):
+    register = getattr(agent, 'enable_application_choices', None)
+    if callable(register):
+        return register
+    if not allow_legacy:
+        return None
+    legacy = getattr(agent, 'enable_alternate_submission', None)
+    if not callable(legacy):
+        return None
+
+    def register_single(choices):
+        # Only pre-contract third-party adapters receive this transport type.
+        from agent_ark.agent.simple_agent.action_submission import AlternateSubmission
+        choice, = choices
+        legacy(AlternateSubmission.from_choice(choice))
+
+    return register_single
 
 
 def _run_case_rollout(
@@ -1184,7 +1249,9 @@ def _run_case_rollout(
         max_attempts=case_max_attempts,
         start_attempt_index=start_attempt_index,
     )
-    _validate_codex_player_delta_contract(env, model_runtime)
+    fast_policy_cfg = case_with_transport(case, model_runtime).get('fast_policy_eval')
+    program = fast_policy_cfg.get('vision_program') if isinstance(fast_policy_cfg, dict) else None
+    _validate_codex_player_delta_contract(env, model_runtime, program=bool(program))
     agent.reset()
     take_transition_frames = getattr(env, 'take_transition_frames', None)
     queue_transition_frames = getattr(agent, 'queue_transition_frames', None)
@@ -1213,8 +1280,11 @@ def _run_case_rollout(
     replay_header = {'version': 1, 'fast_policy_version': 0}
     if automatic:
         replay_header['automatic'] = True
-    fast_policy_cfg = case.get('fast_policy_eval')
-    enable_fast_policy = getattr(agent, 'enable_alternate_submission', None)
+    choices = ()
+    enable_fast_policy = (_application_registrar(agent, allow_legacy=not program)
+                          if isinstance(fast_policy_cfg, dict) else None)
+    if program and not callable(getattr(agent, 'application_workspace', None)):
+        raise ValueError('vision_program requires an agent supporting an application workspace')
     get_fast_policy_manifest = getattr(env, 'fast_policy_manifest', None)
     fast_policy_enabled = False
     manifest = None
@@ -1225,10 +1295,13 @@ def _run_case_rollout(
         manifest = get_fast_policy_manifest()
         expected_version = 1 if requested_fast_policy_version is None else requested_fast_policy_version
         if manifest is not None and manifest['version'] == expected_version:
-            enable_fast_policy(build_fast_policy_submission(manifest))
+            choices = build_application_choices(manifest, program)
+            enable_fast_policy(choices)
             fast_policy_enabled = True
         elif requested_fast_policy_version in (1, 2):
             raise RuntimeError('Requested fast policy profile did not receive a task/Player capability handshake')
+    if program and not fast_policy_enabled:
+        raise ValueError('vision_program requires a v2 vision_only realtime Func capability and compatible agent')
     scoped_fast_policy = fast_policy_enabled and manifest['version'] == 2
     if record_realtime and fast_policy_enabled:
         raise ValueError('Realtime replay recording v1 requires ordinary realtime actions, without fast policy')
@@ -1264,7 +1337,14 @@ def _run_case_rollout(
     turn_limit = tool_turn_budget or rollout_step_budget
     if _completed_steps_limit is not None:
         turn_limit = min(turn_limit, _completed_steps_limit)
+    resources = ExitStack()
     try:
+        cancel_commands = getattr(agent, 'cancel_commands', None)
+        if callable(cancel_commands):
+            resources.callback(cancel_commands)
+        workspace = resources.enter_context(vision_workspace(
+            agent, program, python_files=case.get('_vision_python_files'),
+        )) if program else None
         for turn_idx in range(turn_limit):
             failed_turn = {'turn_index': int(turn_idx), 'phase': 'prepare_request', 'env_action_status': 'not_submitted'}
             failure_trace = {}
@@ -1354,13 +1434,21 @@ def _run_case_rollout(
                 value.get('realtime') for value in obs.values()
                 if isinstance(value, dict) and isinstance(value.get('realtime'), dict)
             ), None)
+            if program and realtime_observation is None:
+                # Delta-only messages omit transport metadata. Bind the
+                # choice to the last observation actually delivered to this seat.
+                previous = step_records[-1]['info'] if step_records else info
+                delivered = (previous or {}).get('sub_env', {})
+                realtime_observation = (delivered.get('reset') or delivered.get('step') or {}).get('realtime')
             if realtime_observation is not None:
                 action_info['expected_epoch'] = realtime_observation['episode_epoch']
                 action_info['observation_seq'] = realtime_observation['observation_seq']
             if decision_manifest is not None:
                 action_info['fast_policy_scope_revision'] = decision_manifest['scope_revision']
-            transition, selection = step_fast_policy(env, code_act, action_info, enabled=fast_policy_enabled)
+            transition, selection = step_fast_policy(env, code_act, action_info, choices=choices, workspace=workspace)
             next_obs, reward, done, step_info = transition
+            if callable(cancel_commands) and (step_info.get('attempt') or {}).get('auto_reset'):
+                cancel_commands()
             failed_turn.update(phase='env_result', env_action_status='returned')
             rollout_info = step_info.get('rollout', {}) if isinstance(step_info, dict) else {}
 
@@ -1379,6 +1467,7 @@ def _run_case_rollout(
                 'raw_request_by_agent': raw_request_by_agent,
                 'raw_response_by_agent': raw_response_by_agent,
                 'step_messages': collect_step_messages(next_obs),
+                **(program_step_audit(workspace, step_info, realtime_observation) if program else {}),
                 **({'fast_policy_selection': _to_jsonable(selection)} if selection is not None else {}),
             })
 
@@ -1455,6 +1544,8 @@ def _run_case_rollout(
             partial['observation_capture_error_type'] = type(capture_error).__name__
         setattr(exc, '_agentark_partial_rollout', partial)
         raise
+    finally:
+        resources.close()
 
     if _completed_steps_limit is None and not rollout_success and not rollout_truncated:
         rollout_truncated = True
@@ -1693,6 +1784,7 @@ def evaluate_case(
 
 
 def build_error_result(model_runtime: Dict[str, Any], case: Dict[str, Any], error: Exception) -> Dict[str, Any]:
+    case = case_with_transport(case, model_runtime)
     partial = getattr(error, '_agentark_partial_rollout', None)
     partial = partial if isinstance(partial, dict) and partial.get('version') == 1 else None
     failure_trace = deepcopy(partial.get('agent_failure_trace', {})) if partial else {}
@@ -1774,7 +1866,7 @@ def _stable_resume_value(value: Any) -> str:
 def _eval_case_model_resume_key(case: Dict[str, Any], model_name: str | Dict[str, Any]) -> ResumeKey:
     runtime = model_name if isinstance(model_name, dict) else {'name': model_name}
     return (
-        eval_task_resume_name(str(case.get('task_name', '') or ''), case),
+        eval_task_resume_name(str(case.get('task_name', '') or ''), case_with_transport(case, runtime)),
         _stable_resume_value(case.get('group_seed', '')),
         _stable_resume_value(case.get('env_id', '')),
         str(runtime.get('name', '') or ''),
@@ -2297,6 +2389,8 @@ def main(args):
 
     model_cfgs = list(cfg.get('models', []) or [])
     validate_player_feedback_eval_contract(model_cfgs, eval_cfg, hooks_cfg)
+    cases = apply_trajectory_load_to_cases(build_eval_cases(env_cfg, eval_cfg), eval_cfg)
+    validate_command_workspaces(cases, model_cfgs)
     hook_manager, action_broker = build_eval_hook_manager(hooks_cfg)
     model_runtimes = build_model_runtimes(
         model_cfgs,
@@ -2304,7 +2398,6 @@ def main(args):
         hook_manager=hook_manager,
         action_broker=action_broker,
     )
-    cases = apply_trajectory_load_to_cases(build_eval_cases(env_cfg, eval_cfg), eval_cfg)
     skip_existing_results = _coerce_bool(eval_cfg.get('skip_existing_results', False), default=False)
     realtime_replay_writer = build_realtime_replay_writer(eval_cfg, cases=cases, append=skip_existing_results)
     compacted_existing_results = 0
@@ -2373,7 +2466,8 @@ def main(args):
                 f"\n[case {case['case_id']}] task={case['task_name']} "
                 f"group_seed={case['group_seed']} env_id={case.get('env_id', None)}"
             )
-            hook_manager.emit('case_start', case, source='run_api_agent')
+            hook_manager.emit('case_start', {k: v for k, v in case.items() if k != '_vision_python_files'},
+                              source='run_api_agent')
             for model_runtime in model_runtimes:
                 resume_key = _eval_case_model_resume_key(case, model_runtime)
                 if skip_existing_results and resume_key in existing_results_by_key:

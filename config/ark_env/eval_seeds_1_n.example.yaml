@@ -79,18 +79,48 @@ models:
     # Keep the simple_agent settings below only when agent_type is simple.
     agent_type: simple
     simple_agent:
+      # backend: native  # default; optional litellm uses its own nested config
+      # api: chat_completions  # native default; responses or responses_websocket
+      # Native Responses requires provider: openai, an explicit model, an
+      # OpenAI API key and a compatible base_url (or omit it). Omit thinking.
+      # Install .[responses] in the Python environment for WebSocket mode.
+      # cache_diagnostics: true  # opt-in for Chat/LiteLLM; on for native Responses
+      # summary_prompt_cache: disabled  # native Responses only, one-shot summaries
       tool_choice: required
       output_token_parameter: max_tokens
       context:
         # tool_rounds_v1: default, completed tool batches within a decision.
         # message_chunks_v1: prior message chunks; whole_turn_v1: legacy turns.
         compaction_policy: tool_rounds_v1
+        # Optional cache-friendly decision state; default pinned_v1 preserves the old prompt.
+        # decision_context_policy: append_v1
+        # Optional text/native-replay character budgeting; default legacy_v1.
+        # context_budget_policy: separate_native_v1
+        # Native replay still counts towards byte, token and archive limits.
         # Local estimate, including output reserve; tune to the selected model.
         max_context_tokens: 262144
         output_reserve_tokens: 30000
       tools:
         enabled: true
         workspace_parent: tmp/simple_agent_workspaces
+        # Optional local shell tools for trusted evaluation code. Default off.
+        # command:
+        #   enabled: true
+        #   executor: local_experimental
+        #   timeout_seconds: 300
+        #   max_sessions: 4
+        #   max_output_bytes: 8192
+        #   profile:  # optional; omit for the historical defaults
+        #     allow_network: false
+        #     package_policy: installed  # installed | offline | online
+        #     # python_executable: "${AGENTARK_COMMAND_PYTHON}"
+        #     # workspace_parent: "${AGENTARK_COMMAND_ROOT}"  # private case dirs
+        #     # workspace: "${AGENTARK_COMMAND_WORKSPACE}"  # only one case/seat
+        #     # shell: "${AGENTARK_COMMAND_SHELL}"
+        #     # path_prefix: []
+        #     # env: {}  # nonsecret values only
+        # Online requires allow_network: true. Use workspace_parent for many
+        # cases. Custom backends are Python-only. See docs/simple-agent-tools.md.
     provider: openrouter
     model: qwen/qwen3.7-plus
     base_url: https://openrouter.ai/api/v1

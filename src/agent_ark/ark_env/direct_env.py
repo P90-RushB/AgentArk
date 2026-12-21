@@ -30,7 +30,9 @@ from typing import Any, Dict, List, Optional
 from copy import deepcopy
 from agent_ark.ark_env import SharedEpisodeStore, compute_history_bucket_key, get_history_cfg, get_history_retention_cfg
 from .attempt_limits import normalize_max_steps_per_attempt, require_rollout_step_budget
-from .realtime import execution_mode, validate_realtime_config, materialize_realtime_config
+from .realtime import (
+    execution_mode, validate_realtime_config, materialize_realtime_config, with_vision_transport_default,
+)
 from agent_ark.ark_env.context_manager import ContextManager
 
 from mlagents_envs.side_channel.environment_parameters_channel import EnvironmentParametersChannel
@@ -1121,6 +1123,10 @@ class EnvInfoManager(object):
                 else:
                     dst[k] = deepcopy(v)
 
+        # An explicit vision-only profile has its own cadence even if the
+        # underlying task already specified a structured transport interval.
+        if overrides.get('execution_mode', env_cfg.get('execution_mode')) == 'realtime':
+            overrides = with_vision_transport_default(overrides)
         merge(result, overrides)
         return result
 

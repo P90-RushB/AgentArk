@@ -24,6 +24,18 @@ Chat Completions 可使用固定版本 SDK 支持的 Chat 供应商，但具体�
 AgentArk 直接调用原生 `aresponses`，不使用 Chat→Responses 桥接。后端本身不会从 URL
 或展示模型名推断供应商或 API 类型。
 
+LiteLLM 后端支持显式多供应商路由和兼容代理（包括 Kaggle 集成），共用 SimpleAgent 的
+上下文管理与工具运行时。当前原生后端也支持 `simple_agent.api: responses`（全量 HTTP）
+和 `responses_websocket`（OpenAI Responses 增量传输）。见[原生 Responses 配置](evaluation-guide.zh-CN.md#原生-openai-responses-与缓存统计)。
+
+LiteLLM 库本身能够将只支持 Chat Completions 的供应商桥接为 Responses 形式，但此过程
+可能近似转换或丢弃 Responses 专用字段。AgentArk 现有的 `litellm.api: responses` 明确使用
+`openai/` 直连路由，以保留输出 item 顺序、phase 和不透明推理状态。OpenRouter 目前也提供
+OpenAI 兼容的 `/responses`，要求每次传入完整会话历史，拒绝 `previous_response_id` 续传。
+选择 Responses 路由或增量模式前，应确认具体代理和模型的实际协议能力。
+[LiteLLM 直连与桥接文档](https://docs.litellm.ai/docs/response_api_native_passthrough) ·
+[OpenRouter Responses 文档](https://openrouter.ai/docs/api_reference/responses/overview)。
+
 在 `api: responses` 下，接受 `openai/responses/X` 作为 `openai/X` 的别名，并在调用和
 身份计算前规范化，仍走原生 `aresponses`。该拼法在 `api: chat_completions` 下明确报错；
 新配置建议使用普通 `openai/X` 并显式选择 API。
@@ -301,6 +313,11 @@ Chat 已支持的状态包括 `reasoning_items`、`thinking_blocks`、`reasoning
 `acompletion` 或 `aresponses` 方法，表示 AgentArk 交给 LiteLLM 的输入，不冒充最终供应商
 HTTP 报文的抓包。响应元数据和原生状态与公开 assistant 正文、任务提交动作分开。
 HumanView／回放可以展示保存的调用、摘要和事件，不能重建未保存的上游流量或解读不透明推理。
+
+在 `backend: litellm` 同级设置 `cache_diagnostics: true` 可统计供应商报告的缓存读写。
+缺失计数保留为 null。该选项不改变 LiteLLM 路由和请求参数。详见
+[缓存指标与原生 Responses 传输](evaluation-guide.zh-CN.md#原生-openai-responses-与缓存统计)。
+WebSocket 选项仅适用于原生 OpenAI 路径。
 
 ## 续跑、回放和已有评测
 

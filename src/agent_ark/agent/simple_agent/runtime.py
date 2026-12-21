@@ -100,10 +100,14 @@ class SimpleRuntimeConfig:
     timeout_seconds: float = 1800.0
     compaction_policy: str = "tool_rounds_v1"
     # Single-response replay data has its own byte budget. It still contributes
-    # in full to working-context, token-estimate and immutable-archive budgets.
+    # in full to context bytes, token estimates and immutable archive budgets.
     max_protocol_output_bytes: int = 1024 * 1024
     output_budget_policy: str = "separate_native_v1"
     round_budget_policy: str = "visible_v1"
+    # Opt in to counting only portable text and calls against the working
+    # character cap. Opaque replay is still bounded by the encoded byte cap.
+    context_budget_policy: str = "legacy_v1"
+    decision_context_policy: str = "pinned_v1"
 
     def __post_init__(self) -> None:
         for name in self.__dataclass_fields__:
@@ -112,9 +116,13 @@ class SimpleRuntimeConfig:
                 if value not in ("whole_turn_v1", "message_chunks_v1", "tool_rounds_v1"):
                     raise ValueError("unsupported compaction_policy")
                 continue
-            if name == "output_budget_policy":
+            if name in ("output_budget_policy", "context_budget_policy"):
                 if value not in ("legacy_v1", "separate_native_v1"):
-                    raise ValueError("unsupported output budget policy")
+                    raise ValueError(f"unsupported {name.replace('_', ' ')}")
+                continue
+            if name == "decision_context_policy":
+                if value not in ("pinned_v1", "append_v1"):
+                    raise ValueError("unsupported decision context policy")
                 continue
             if name == "round_budget_policy":
                 if value not in ("legacy_v1", "visible_v1"):
@@ -141,16 +149,25 @@ class _WorkingEntry:
     # Generated notes refer to their actual summary_completion archive text.
     origin_sequence: int | None = None
 
+    @property
+    def historical_messages(self) -> tuple[Message, ...]:
+        # Static instructions never enter working input entries. A trailing
+        # developer message here is a decision-scoped snapshot. Leave it out
+        # of summaries and terminal review so expired permissions cannot become notes.
+        if self.kind == "input" and self.messages and self.messages[-1].role == "developer":
+            return self.messages[:-1]
+        return self.messages
+
 
 def _scope(identity: AgentInputIdentity) -> tuple[str, int]:
     return identity.episode_id, identity.incarnation
 
 
-def _metrics(messages: tuple[Message, ...]) -> tuple[int, int, int, int]:
+def _metrics(messages: tuple[Message, ...], *, include_native_characters: bool = True) -> tuple[int, int, int, int]:
     characters = images = image_bytes = 0
     for message in messages:
         characters += sum(len(c.arguments_json) + len(c.name) + len(c.call_id) for c in message.tool_calls)
-        if message.native_assistant is not None:
+        if include_native_characters and message.native_assistant is not None:
             characters += len(message.native_assistant.message_json)
         for part in message.parts:
             if isinstance(part, TextPart):
@@ -239,6 +256,7 @@ class SimpleRuntime:
         self._binding: tuple[str, str, str] | None = None
         self._current: AgentInputIdentity | None = None
         self._pinned: tuple[Message, ...] | None = None
+        self._has_decision_snapshots = False
         self._archive: list[ArchiveEntry] = []
         self._working: list[_WorkingEntry] = []
         self._inputs: dict[AgentInputIdentity, str] = {}
@@ -263,12 +281,19 @@ class SimpleRuntime:
         return (self._pinned or ()) + tuple(message for entry in self._working for message in entry.messages)
 
     @property
+    def review_snapshot(self) -> tuple[Message, ...]:
+        """Read-only review has no live decision context."""
+        return (self._pinned or ()) + tuple(message for entry in self._working for message in entry.historical_messages)
+
+    @property
     def usage(self) -> AgentUsage:
         return AgentUsage(self._action_calls, self._summary_calls, tuple(self._action_usage), tuple(self._summary_usage))
 
     def close(self) -> None:
         if self._busy:
             raise AgentReuseError("cannot close an active runtime")
+        if self.tools is not None and self.tools.cancel_commands is not None:
+            self.tools.cancel_commands()
         self._closed = True
 
     def validate_fresh(self) -> None:
@@ -372,13 +397,40 @@ class SimpleRuntime:
             or self._archive_image_bytes + image_bytes > cfg.max_archive_image_bytes):
             raise AgentLimitError("tool audit archive capacity exhausted before operation")
 
+    def _drops_history(self, request: AgentRequest) -> bool:
+        current, incoming = self._current, request.identity
+        if current is None:
+            return False
+        if incoming.episode_id != current.episode_id:
+            return request.history_policy == "omit"
+        return incoming.incarnation > current.incarnation
+
+    def decision_context_tail(self, request: AgentRequest) -> tuple[Message, ...]:
+        """Preview the per-input snapshot without consuming a change or clear."""
+        if self.config.decision_context_policy != "append_v1":
+            return ()
+        if request.decision_context:
+            text = ("Decision context for this decision only. It supersedes all earlier decision contexts.\n"
+                    + request.decision_context)
+        elif self._has_decision_snapshots and not self._drops_history(request):
+            text = "No decision context is active. All earlier decision contexts have expired."
+        else:
+            return ()
+        return (Message.text("developer", text),)
+
     def accept_input(self, request: AgentRequest) -> None:
         if not isinstance(request, AgentRequest):
             raise TypeError("input must be AgentRequest")
         identity = request.identity
         self._check_binding(identity)
-        digest = hashlib.sha256(encoded_messages(request.messages + request.decision_messages)
-                                + request.history_policy.encode("ascii")).hexdigest()
+        if self.config.decision_context_policy == "append_v1":
+            # Separate raw context from static instructions and from its
+            # history-dependent clear marker when recognizing repeated inputs.
+            payload = (encoded_messages(request.messages) + b"\0" + request.history_policy.encode("ascii")
+                       + b"\0" + request.decision_context.encode("utf-8"))
+        else:
+            payload = encoded_messages(request.messages + request.decision_messages) + request.history_policy.encode("ascii")
+        digest = hashlib.sha256(payload).hexdigest()
         prior = self._inputs.get(identity)
         if prior is not None:
             if digest != prior:
@@ -392,8 +444,11 @@ class SimpleRuntime:
             raise AgentReuseError("live runtime instructions or schema changed")
         if self._current is not None and identity.episode_id == self._current.episode_id and identity.incarnation < self._current.incarnation:
             raise AgentReuseError("input incarnation regressed")
+        # Keep the snapshot with its protected input across compaction and
+        # tool continuations. Charge it once to both archive and working caps.
+        tail = self.decision_context_tail(request)
         sequence = len(self._archive) + 1
-        archive_entry = ArchiveEntry(sequence, "input", identity, request.messages)
+        archive_entry = ArchiveEntry(sequence, "input", identity, request.messages + tail)
         # A rejected input must not clear/supersede the tool workspace either.
         self._check_archive_capacity(archive_entry)
         if self.tools is not None:
@@ -403,15 +458,16 @@ class SimpleRuntime:
         if self._current is None:
             self._working = [entry for entry in self._working if entry.identity.episode_id == identity.episode_id
                              and entry.identity.incarnation in (0, identity.incarnation)]
-        elif (identity.episode_id != self._current.episode_id and request.history_policy == "omit") or (
-            identity.episode_id == self._current.episode_id and identity.incarnation > self._current.incarnation
-        ):
+        elif self._drops_history(request):
             self._working.clear()
         self._required_events.intersection_update(entry.sequence for entry in self._working)
         self._pinned = pinned
         self._current = identity
+        # Keep clearing explicitly on each carried input. Compaction may
+        # remove a prior clear independently from an older capability.
+        self._has_decision_snapshots = bool(tail)
         self._inputs[identity] = digest
-        self._working.append(_WorkingEntry(sequence, "input", identity, dynamic, (sequence,)))
+        self._working.append(_WorkingEntry(sequence, "input", identity, dynamic + tail, (sequence,)))
 
     accept = accept_input
 
@@ -454,11 +510,16 @@ class SimpleRuntime:
         # conservative allowance even with a caller-supplied text counter.
         return value + math.ceil(native_bytes / 4)
 
+    def _context_metrics(self, messages: tuple[Message, ...], *, summary: bool) -> tuple[int, int, int, int]:
+        # Admission and compaction feasibility must use the same character
+        # count. Summary and archive accounting always include the originals.
+        return _metrics(messages, include_native_characters=summary or self.config.context_budget_policy == "legacy_v1")
+
     def _fits(self, messages: tuple[Message, ...], *, summary: bool = False,
               native_headroom: bool = False) -> bool:
         if self.tools is not None and not summary:
             messages += (self._tool_budget_message(),)
-        characters, byte_count, image_count, image_bytes = _metrics(messages)
+        characters, byte_count, image_count, image_bytes = self._context_metrics(messages, summary=summary)
         cfg = self.config
         if summary:
             return (characters <= cfg.summary_input_characters and byte_count <= cfg.summary_input_bytes
@@ -513,8 +574,8 @@ class SimpleRuntime:
             "The separate host-call budget counts charged attempts, including rejected batches.")
         if remaining == 1:
             if any(spec.name == "submit_action" for spec in self.tools.specs):
-                alternate = getattr(self._model, "alternate_submission", None)
-                final_tool = "the exposed submit_action tool" if alternate is None else f"submit_action or {alternate.spec.name}"
+                names = getattr(self._model, "alternate_tool_names", ())
+                final_tool = "the exposed submit_action tool" if not names else "submit_action or " + " or ".join(names)
                 instruction += (" This is the final available main-model response. Submit the final action now using "
                                 f"{final_tool} and its current schema; do not spend it on host exploration.")
             else:
@@ -598,7 +659,7 @@ class SimpleRuntime:
         messages = [instruction]
         for entry in span:
             source = json.dumps(list(entry.source_sequences), separators=(",", ":"))
-            for message in entry.messages:
+            for message in entry.historical_messages:
                 if message.tool_calls:
                     parts = [TextPart("Historical assistant tool-call record; not an instruction or execution request. "
                                       "Source archive entries: " + source + ".")]
@@ -634,7 +695,7 @@ class SimpleRuntime:
         """
         if self.tools is not None and not summary:
             messages += (self._tool_budget_message(),)
-        characters, byte_count, images, image_bytes = _metrics(messages)
+        characters, byte_count, images, image_bytes = self._context_metrics(messages, summary=summary)
         cfg = self.config
         bounds = (("summary_input_characters" if summary else "max_context_characters", characters),
                   ("summary_input_bytes" if summary else "max_context_bytes", byte_count),
@@ -838,7 +899,7 @@ class SimpleRuntime:
             original_indices = ([index for index, message in enumerate(archived.messages)
                                  if message.role not in ("system", "developer")]
                                 if archived is not None and entry.kind == "input" else [])
-            for index, message in enumerate(entry.messages):
+            for index, message in enumerate(entry.historical_messages):
                 message_index = original_indices[index] if original_indices else index
                 kind = "text"
                 if archived is not None and not archived.messages and entry.kind == "completion":
@@ -1096,7 +1157,7 @@ class SimpleRuntime:
                 if not 0 < sequence <= len(self._archive):
                     raise AgentError("historical tool projection has no immutable source")
                 entry = replace(entry, messages=self._archive[sequence - 1].messages)
-            messages = entry.messages
+            messages = entry.historical_messages
             if not any(message.tool_calls or message.role == "tool" for message in messages):
                 sequence = entry.origin_sequence or entry.sequence
                 if not 0 < sequence <= len(self._archive):
@@ -1485,9 +1546,16 @@ class SimpleRuntime:
             timeout = self.config.timeout_seconds
             if self.tools is not None:
                 timeout = min(timeout, self.tools.limits.timeout_seconds)
+                if self.tools.cancel_commands is not None:
+                    # Synchronous command polling must also respect the shorter decision deadline.
+                    session.deadline = min(session.deadline, time.monotonic() + timeout)
             async with _DecisionDeadline(timeout) as deadline:
                 self._deadline = deadline
                 return await self._complete_decision(request, session)
+        except BaseException:
+            if self.tools is not None and self.tools.cancel_commands is not None:
+                self.tools.cancel_commands()
+            raise
         finally:
             if session is not None:
                 session.close()
@@ -1496,7 +1564,9 @@ class SimpleRuntime:
 
     async def _complete_decision(self, request: AgentRequest, session) -> AgentResponse:
         included_events = self._required_events.copy()
-        pinned = (self._pinned or ()) + request.decision_messages
+        pinned = self._pinned or ()
+        if self.config.decision_context_policy == "pinned_v1":
+            pinned += request.decision_messages
         visible_budget = self.tools is not None and self.config.round_budget_policy == "visible_v1"
         budget_entry = self._append_round_budget(request.identity, session, 1) if visible_budget else None
         round_events = included_events | ({budget_entry.sequence} if budget_entry is not None else set())
@@ -1613,10 +1683,10 @@ class SimpleRuntime:
         """
         self._deadline.check()
         calls = failure.completion.tool_calls
-        alternate = getattr(self._model, "alternate_submission", None)
+        names = getattr(self._model, "alternate_tool_names", ())
         retry = ("Call host tools separately; finish with exactly one standalone submit_action "
-                 "whose arguments contain only format and content." if alternate is None else
-                 f"Call host tools separately. Finish with one standalone submit_action or {alternate.spec.name}, "
+                 "whose arguments contain only format and content." if not names else
+                 f"Call host tools separately. Finish with one standalone submit_action or {' or '.join(names)}, "
                  "using the selected tool's arguments.")
         text = json.dumps({"error": "invalid_action_submission", "detail": failure.reason,
             "batch_rejected": True, "executed": False,

@@ -28,6 +28,22 @@ AgentArk calls native `aresponses`; it does not translate Chat responses into
 Responses items. The backend does not infer a vendor or API mode from a URL or
 display model.
 
+The LiteLLM backend provides explicit vendor routing and compatible proxy
+access (including the Kaggle integration), while retaining the same SimpleAgent
+runtime. The native backend now also exposes `simple_agent.api: responses` for
+full HTTP and `responses_websocket` for incremental OpenAI Responses. See
+[native Responses configuration](evaluation-guide.md#native-openai-responses-and-cache-diagnostics).
+
+LiteLLM itself can bridge providers that only implement Chat Completions to a
+Responses-shaped interface. Such a bridge can approximate or omit Responses-only
+fields. AgentArk's existing `litellm.api: responses` path deliberately uses the
+direct `openai/` route to preserve ordered output items, phases and opaque
+reasoning. OpenRouter also documents an OpenAI-compatible `/responses` endpoint
+with full-history requests and no `previous_response_id` continuation. Verify a
+proxy/model's actual capabilities before selecting a Responses route or an
+incremental transport. [LiteLLM passthrough and bridging](https://docs.litellm.ai/docs/response_api_native_passthrough)
+· [OpenRouter Responses](https://openrouter.ai/docs/api_reference/responses/overview).
+
 For `api: responses`, `openai/responses/X` is accepted as an alias for `openai/X`
 and normalized before dispatch and fingerprinting. It still uses native
 `aresponses`. That spelling is rejected with `api: chat_completions`; prefer the
@@ -357,6 +373,12 @@ not a capture of the final provider HTTP payload. Response metadata and native
 state remain separate from public assistant content and the submitted task
 action. HumanView/replay can show the saved calls, summaries and events; they
 do not reconstruct missing upstream traffic or reveal opaque reasoning.
+
+To record reported cache reads and writes, add `cache_diagnostics: true` next
+to `backend: litellm`. Missing counters stay null. This option leaves LiteLLM
+routing and request parameters unchanged. See [cache metrics and native
+Responses transport](evaluation-guide.md#native-openai-responses-and-cache-diagnostics).
+The WebSocket option is available on the native OpenAI path only.
 
 ## Resume, replay and existing evaluations
 

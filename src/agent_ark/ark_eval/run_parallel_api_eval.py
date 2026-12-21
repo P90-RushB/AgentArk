@@ -38,11 +38,12 @@ from agent_ark.ark_eval.run_api_agent import (
     maybe_save_eval_trajectory,
     preserve_realtime_result_on_save_failure,
     print_summary,
+    validate_command_workspaces,
     validate_player_feedback_eval_contract,
     write_result_with_realtime_evidence,
 )
 from .trajectory_io import TrajectoryJsonlWriter
-from .fast_policy import eval_task_resume_name
+from .fast_policy import case_with_transport, eval_task_resume_name
 from .evaluation_identity import (
     build_evaluation_identity, identity_suffix, resolved_agent_name,
 )
@@ -146,11 +147,15 @@ def build_parallel_eval_jobs(cases: List[Dict[str, Any]], model_cfgs: List[Dict[
     if not model_cfgs:
         raise ValueError('Parallel eval requires at least one model under models')
 
+    profiled = validate_command_workspaces(cases, model_cfgs)
+    # Profile inputs can change on disk while other jobs run. Retain the
+    # planned identity for resume keys and even for failed worker startup.
+    planned = {i: _model_stub(model_cfgs[i], i) for i in profiled}
     jobs: List[Dict[str, Any]] = []
     for case_index, case in enumerate(cases):
         case_id = str(case.get('case_id', f'case-{case_index:04d}'))
         for model_index, model_cfg in enumerate(model_cfgs):
-            model_stub = _model_stub(model_cfg, model_index)
+            model_stub = planned.get(model_index) or _model_stub(model_cfg, model_index)
             job_index = len(jobs)
             jobs.append({
                 'job_index': job_index,
@@ -162,8 +167,13 @@ def build_parallel_eval_jobs(cases: List[Dict[str, Any]], model_cfgs: List[Dict[
                 'model_name': model_stub['name'],
                 'agent_type': model_stub['agent_type'],
                 'evaluation_identity': model_stub['evaluation_identity'],
+                **({'_planned_model': model_stub} if model_index in planned else {}),
             })
     return jobs
+
+
+def _job_model_stub(job: Dict[str, Any]) -> Dict[str, Any]:
+    return job.get('_planned_model') or _model_stub(job.get('model_cfg') or {}, int(job.get('model_index') or 0))
 
 
 def _stable_resume_value(value: Any) -> str:
@@ -178,7 +188,7 @@ def _stable_resume_value(value: Any) -> str:
 def _parallel_job_resume_key(job: Dict[str, Any]) -> ResumeKey:
     case = job.get('case', {}) if isinstance(job.get('case', {}), dict) else {}
     return (
-        eval_task_resume_name(str(case.get('task_name', '') or ''), case),
+        eval_task_resume_name(str(case.get('task_name', '') or ''), case_with_transport(case, job)),
         _stable_resume_value(case.get('group_seed', '')),
         _stable_resume_value(case.get('env_id', '')),
         str(job.get('model_name', '') or ''),
@@ -209,7 +219,7 @@ def load_existing_parallel_results(
         return {}
 
     expected_models = {
-        _parallel_job_resume_key(job): _model_stub(job.get('model_cfg', {}), int(job.get('model_index', 0)))
+        _parallel_job_resume_key(job): _job_model_stub(job)
         for job in jobs
     }
     existing: Dict[ResumeKey, Dict[str, Any]] = {}
@@ -261,7 +271,7 @@ def compact_parallel_results_file(output_path: str, jobs: List[Dict[str, Any]]) 
         return 0
 
     expected_models = {
-        _parallel_job_resume_key(job): _model_stub(job.get('model_cfg', {}), int(job.get('model_index', 0)))
+        _parallel_job_resume_key(job): _job_model_stub(job)
         for job in jobs
     }
     expected_keys = set(expected_models)
@@ -326,7 +336,7 @@ def _attach_job_metadata(
     slot_index: int,
 ) -> Dict[str, Any]:
     out = dict(result or {})
-    model_stub = _model_stub(job.get('model_cfg', {}) or {}, int(job.get('model_index', 0) or 0))
+    model_stub = _job_model_stub(job)
     out.update({
         'agent_type': model_stub['agent_type'],
         'evaluation_identity': model_stub['evaluation_identity'],
@@ -348,7 +358,7 @@ def _fallback_error_result(
     worker_index: int,
     slot_index: int,
 ) -> Dict[str, Any]:
-    model_runtime = _model_stub(job.get('model_cfg', {}) or {}, int(job.get('model_index', 0) or 0))
+    model_runtime = _job_model_stub(job)
     result = build_error_result(model_runtime, job['case'], error if isinstance(error, Exception) else RuntimeError(str(error)))
     result['traceback'] = traceback.format_exc(limit=8)
     return _attach_job_metadata(result, job, worker_index=worker_index, slot_index=slot_index)
@@ -369,7 +379,7 @@ def make_parallel_job_runner(
     def _run_job(job: Dict[str, Any], worker_index: int, slot_index: int) -> Dict[str, Any]:
         env = None
         result = None
-        model_runtime = _model_stub(job.get('model_cfg', {}) or {}, int(job.get('model_index', 0) or 0))
+        model_runtime = _job_model_stub(job)
         try:
             model_runtime = build_model_runtimes(
                 [job['model_cfg']],
@@ -377,6 +387,8 @@ def make_parallel_job_runner(
                 hook_manager=hook_manager,
                 action_broker=None,
             )[0]
+            if '_planned_model' in job and model_runtime['evaluation_identity'] != job['evaluation_identity']:
+                raise ValueError('Command profile changed since evaluation planning')
 
             runtime_env_cfg = configure_agent_environment(deepcopy(base_env_cfg), model_runtime)
             runtime_env_cfg['worker_index'] = int(worker_index)

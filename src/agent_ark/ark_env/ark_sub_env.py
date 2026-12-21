@@ -388,11 +388,11 @@ class ArkSubEnv(object):
         if not prepared:
             self.env_info_mgr.reset(task_name=task_name, group_seed=group_seed, env_id=env_id)
         EnvWrapper._validate_on_demand_video_config(self.env_info_mgr.env_config)
-        validate_realtime_config(self.env_info_mgr.env_config)
+        timing = validate_realtime_config(self.env_info_mgr.env_config)
         if self._record_realtime or self.realtime_replay_enabled:
             self._validate_realtime_recording()
         obs, info = self._reset_prepared()
-        if execution_mode(self.env_info_mgr.env_config) == 'realtime':
+        if timing is not None:
             self._attach_realtime_metadata(obs, info)
             RealtimeWorker._require_protocol(info.get('realtime', {}))
             self._delivered_realtime_metadata = deepcopy({key: value for key, value in info['realtime'].items()
@@ -404,8 +404,13 @@ class ArkSubEnv(object):
             if realtime.get('fast_policy_version') == 2 and len(self.ml_unity_id_map) != 1:
                 raise ValueError('Scoped fast policy requires one acting Unity seat')
             if realtime.get('fast_policy_version') in (1, 2):
-                info['_realtime_worker_fast_interval'] = realtime.get('transport_interval_seconds', 0.1)
+                info['_realtime_worker_fast_interval'] = timing['transport_interval_seconds']
                 info['_realtime_worker_fast_version'] = realtime['fast_policy_version']
+                task_params = self.env_info_mgr.env_config.get('task_params')
+                if isinstance(task_params, dict) and task_params.get('fast_policy_input') == 'vision_only':
+                    if len(self.ml_unity_id_map) != 1:
+                        raise ValueError('Vision-only fast policy requires one acting Unity seat')
+                    info['_realtime_worker_vision_only'] = True
         else:
             info['_realtime_worker_sync'] = True
             self._delivered_realtime_metadata = None
@@ -472,28 +477,36 @@ class ArkSubEnv(object):
     def fast_policy_manifest(self):
         return self._realtime_worker.fast_policy_manifest() if self._realtime_worker is not None else None
 
-    def run_fast_policy(self, code_act, *, source, fields, camera_ids, wait_seconds, tail_seconds, info=None):
+    def run_fast_policy(self, code_act, *, source, fields, camera_ids, wait_seconds, tail_seconds, info=None,
+                        vision=None):
         from agent_ark.ark_env.fast_policy import validate_policy_action
 
         worker = self._realtime_worker
         if worker is None:
             raise RuntimeError('fast policy requires an active opted-in realtime Func episode')
-        candidates = [(ml_id, value) for ml_id, value in code_act.items() if value]
-        if len(candidates) != 1:
-            raise ValueError('fast policy accepts exactly one ordinary Func action')
-        ml_id, action = candidates[0]
         request_error = None
         action_name = None
-        try:
-            action_name = validate_policy_action(action, self._tool_manifest_by_unity_id.get(self.ml_unity_id_map[ml_id]))
-        except ValueError:
-            request_error = 'Use exactly one advertised Func action with valid argument types and ranges.'
+        if vision is not None:
+            if len(self.ml_unity_id_map) != 1:
+                raise ValueError('Vision programs require one acting Unity seat')
+            ml_id, uid = next(iter(self.ml_unity_id_map.items()))
+            vision.bind(ml_id, uid, self._tool_manifest_by_unity_id.get(uid), self._deliver_realtime_result)
+        if vision is None or vision.fixed_action:
+            candidates = [(ml_id, value) for ml_id, value in code_act.items() if value]
+            if len(candidates) != 1:
+                raise ValueError('fast policy accepts exactly one ordinary Func action')
+            ml_id, action = candidates[0]
+            try:
+                action_name = validate_policy_action(action, self._tool_manifest_by_unity_id.get(self.ml_unity_id_map[ml_id]))
+            except ValueError:
+                request_error = 'Use exactly one advertised Func action with valid argument types and ranges.'
         self._transition_frames = {}
         step_info = dict(info or {})
         step_info.setdefault('expected_epoch', (self._delivered_realtime_metadata or {}).get('episode_epoch'))
         result, window = worker.run_fast_policy(
             code_act, source=source, fields=fields, camera_ids=camera_ids, wait_seconds=wait_seconds,
             tail_seconds=tail_seconds, info=step_info, request_error=request_error, action_name=action_name,
+            **({'vision': vision} if vision is not None else {}),
         )
         return self._deliver_realtime_result(result, window)
 

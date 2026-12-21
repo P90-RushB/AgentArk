@@ -1,10 +1,11 @@
 """Host-side contract for one bounded, opt-in realtime Func delegation."""
 
 from dataclasses import dataclass
+from typing import Callable
 import math
 import time
 
-from agent_ark.ark_env.fast_policy_rules import FastPolicyError, FastPolicyRgbFrame, FastPolicyWorker
+from agent_ark.ark_env.fast_policy_rules import FastPolicyError, FastPolicyRgbFrame, FastPolicyWorker, VISION_METADATA
 from agent_ark.utils.parse_utils import render_tool_call_to_csharp, _tool_call_payload
 
 
@@ -29,6 +30,9 @@ class FastPolicyLease:
     send_deadline: float = 0.0
     scope_revision: int | None = None
     subscription_id: int | None = None
+    vision_only: bool = False
+    program_camera: int | None = None
+    on_interrupt: Callable[[], None] | None = None
 
     @property
     def version(self):
@@ -62,6 +66,8 @@ def validate_policy_request(manifest, fields, camera_ids, wait_seconds, tail_sec
     if (not isinstance(camera_ids, (list, tuple)) or len(camera_ids) > 1
             or any(type(camera) is not int or camera not in manifest['cameras'] for camera in camera_ids)):
         raise ValueError('fast policy accepts at most one advertised camera')
+    if manifest.get('input_mode') == 'vision_only' and (fields or len(camera_ids) != 1):
+        raise ValueError('vision_only requires exactly one camera and no fields')
     return (
         tuple(fields), camera_ids[0] if camera_ids else None,
         _duration(wait_seconds, 0, MAX_WAIT_SECONDS, inclusive=False),
@@ -119,6 +125,19 @@ def scope_rejection(lease, extension, *, require_subscription=True):
     scope = extension or {}
     if scope.get('scope_id') is None or scope.get('scope_revision') != lease.scope_revision:
         return 'rejected_scope'
+    if lease.program_camera is not None:
+        # Recheck the actual contract at sample, schedule and send time. A
+        # changed scope without its required revision bump is also invalid.
+        if (type(scope.get('scope_revision')) is not int or scope.get('version') != 2
+                or scope['scope_id'] != lease.start_extension['scope_id']
+                or scope.get('actions') != lease.start_extension['actions']):
+            return 'rejected_scope'
+        if (scope.get('fields') != {} or scope.get('values') != {}
+                or scope.get('camera_ids') != lease.start_extension['camera_ids']
+                or (require_subscription and (
+                    type(scope.get('camera_id')) is not int or scope['camera_id'] != lease.program_camera
+                    or type(scope.get('subscription_id')) is not int))):
+            return 'rejected_subscription'
     if not scope.get('ready'):
         return 'rejected_not_ready'
     if require_subscription and scope.get('subscription_id') != lease.subscription_id:
@@ -149,7 +168,8 @@ def _command_state(lease, meta, extension, receipt):
     return None
 
 
-def execute_policy(owner, lease, actions, source, fields, camera, wait_seconds, tail_seconds, *, worker_type=FastPolicyWorker):
+def execute_policy(owner, lease, actions, source, fields, camera, wait_seconds, tail_seconds, *,
+                   worker_type=FastPolicyWorker, wall_deadline=None):
     """Run the rule outside the Unity owner, then use that owner's single command slot."""
     start = lease.start_meta
     sequence = start['observation_seq']
@@ -165,9 +185,15 @@ def execute_policy(owner, lease, actions, source, fields, camera, wait_seconds, 
         return dict(receipt, status='rejected_busy')
 
     cutoff = start['simulation_time'] + wait_seconds
-    wall_deadline = time.monotonic() + (wait_seconds + tail_seconds + 10.0) * 3.0
+    if wall_deadline is None:
+        wall_deadline = time.monotonic() + (wait_seconds + tail_seconds + 10.0) * 3.0
+    options = {'sensor_names': fields, 'allow_rgb': camera is not None}
+    if lease.vision_only:
+        options.update(sensor_names=VISION_METADATA, vision_only=True)
+        receipt.update(input_mode='vision_only', camera_id=camera, skipped=0, missing_frames=0)
+        last_frame = sequence
     try:
-        with worker_type(source, sensor_names=fields, allow_rgb=camera is not None) as rule:
+        with worker_type(source, **options) as rule:
             while True:
                 if time.monotonic() >= wall_deadline:
                     return dict(receipt, status='wall_timeout')
@@ -190,10 +216,27 @@ def execute_policy(owner, lease, actions, source, fields, camera, wait_seconds, 
                         return dict(receipt, status='rejected_subscription')
                 if extension.get('sample_valid') is False:
                     continue
+                if lease.vision_only:
+                    declared = extension.get('camera_ids')
+                    if (extension.get('fields') != {} or extension.get('values') != {}
+                            or not isinstance(declared, list) or any(type(i) is not int for i in declared)
+                            or declared != lease.start_extension.get('camera_ids') or camera not in declared
+                            or (lease.version == 2 and type(extension.get('camera_id')) is not int)):
+                        return dict(receipt, status='rejected_subscription')
+                    rgb = pack_rgb(observations, camera)
+                    if rgb is None:
+                        receipt['missing_frames'] += 1
+                        continue
+                    skipped = sequence - last_frame - 1
+                    receipt['skipped'] += skipped
+                    last_frame = sequence
+                    sample = {'seq': sequence, 'time_s': meta['simulation_time'], 'skipped': skipped}
+                else:
+                    values = extension.get('values', {})
+                    sample = {name: values.get(name) for name in fields}
+                    rgb = pack_rgb(observations, camera)
                 receipt['samples'] += 1
-                values = extension.get('values', {})
-                decision = rule.evaluate({name: values.get(name) for name in fields}, rgb=pack_rgb(observations, camera),
-                                         timeout_s=RULE_SAMPLE_SECONDS)
+                decision = rule.evaluate(sample, rgb=rgb, timeout_s=RULE_SAMPLE_SECONDS)
                 if decision == 'finish':
                     return dict(receipt, status='finished_without_action')
                 if decision == 'trigger':
@@ -207,6 +250,10 @@ def execute_policy(owner, lease, actions, source, fields, camera, wait_seconds, 
     freshness = min(maximum, max(1, math.ceil(lease.interval * 2 / fixed_delta)))
     deadline_tick = min(meta['simulation_tick'] + freshness,
                         meta['simulation_tick'] + math.ceil((cutoff - meta['simulation_time']) / fixed_delta))
+    if lease.program_camera is not None:
+        # Never round a sub-tick program budget up past its dispatch window.
+        deadline_tick = min(deadline_tick, meta['simulation_tick'] +
+                            math.floor((cutoff - meta['simulation_time']) / fixed_delta + 1e-7))
     receipt.update(trigger_seq=sequence, trigger_tick=meta['simulation_tick'], trigger_sim_time=meta['simulation_time'])
     status = owner.schedule_fast_action(lease, actions, sequence, deadline_tick,
                                         min(wall_deadline, time.monotonic() + max(0.25, lease.interval * 2)))

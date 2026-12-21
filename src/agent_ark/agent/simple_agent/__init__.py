@@ -19,7 +19,7 @@ __all__ = [
     "AgentInputIdentity", "AgentLimitError", "AgentRequest", "AgentResponse", "AgentReuseError",
     "AgentSupersededError", "AgentUsage", "ImagePart", "Message", "ModelCompletion",
     "ModelRequest", "ModelUsage", "NativeAssistantState", "LiteLLMAssistantState", "TextPart", "chat_messages", "encode_png", "image_from_pixels",
-    "SimpleRuntime", "SimpleRuntimeConfig", "SimpleAgent",
+    "SimpleRuntime", "SimpleRuntimeConfig", "SimpleAgent", "CommandConfig", "CommandProfile", "CommandWorkspace",
 ]
 
 
@@ -28,4 +28,7 @@ def __getattr__(name: str):
     if name == "SimpleAgent":
         from .agent import SimpleAgent
         return SimpleAgent
+    if name in ("CommandConfig", "CommandProfile", "CommandWorkspace"):
+        from . import command
+        return getattr(command, name)
     raise AttributeError(name)

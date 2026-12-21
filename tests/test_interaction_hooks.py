@@ -765,14 +765,16 @@ class InteractionHookTest(unittest.TestCase):
                     usage=None,
                 )
 
-        fake_thread = FakeThread()
-        agent = CodexAgent(name='codex-test', timeout_s=None, reasoning_effort='LOW')
-        agent._get_thread = lambda _agent_idx: fake_thread
-        agent._text_input_cls = None
+        for effort in ('LOW', 'MAX', 'ULTRA'):
+            with self.subTest(effort=effort):
+                fake_thread = FakeThread()
+                agent = CodexAgent(name='codex-test', timeout_s=None, reasoning_effort=effort)
+                agent._get_thread = lambda _agent_idx: fake_thread
+                agent._text_input_cls = None
 
-        agent.forward_with_trace({0: {'messages': [{'role': 'user', 'content': 'hi'}]}})
+                agent.forward_with_trace({0: {'messages': [{'role': 'user', 'content': 'hi'}]}})
 
-        self.assertEqual(fake_thread.kwargs, {'effort': 'low'})
+                self.assertEqual(fake_thread.kwargs, {'effort': effort.lower()})
 
     def test_codex_agent_rejects_unknown_reasoning_effort(self):
         with self.assertRaises(ValueError):

@@ -174,6 +174,17 @@ def _stable_record_hash(parts: Iterable[Any]) -> str:
     return hashlib.sha1(material.encode('utf-8')).hexdigest()[:12]
 
 
+def _program_receipts(info: dict, *, trim_reset: bool) -> dict:
+    receipts = {key: deepcopy(info[key]) for key in ('controller', 'capture_frames', 'publish_policy')
+                if key in info}
+    if trim_reset:
+        for item in receipts.get('controller', {}).get('steps', []):
+            attempt = item.get('attempt', {})
+            for key in ('next_index', 'next_group_seed', 'next_attempt_group_seed'):
+                attempt.pop(key, None)
+    return receipts
+
+
 def _prefix_agent_trace_steps(steps: list, attempt_count: int) -> list:
     selected = []
     for source in steps:
@@ -190,13 +201,15 @@ def _prefix_agent_trace_steps(steps: list, attempt_count: int) -> list:
             # its terminal observation remains in history_snapshot.
             fields = ('turn_index', 'action_preview', 'assistant_preview',
                       'reward_total', 'reward_by_agent', 'done', 'request_messages',
-                      'raw_request_by_agent', 'raw_response_by_agent', 'fast_policy_selection')
+                      'raw_request_by_agent', 'raw_response_by_agent', 'fast_policy_selection',
+                      'logical_actions_delta', 'published_program')
             step = {key: step[key] for key in fields if key in step}
             step['info'] = {'attempt': {key: deepcopy(attempt[key]) for key in (
                 'index', 'group_seed', 'attempt_group_seed', 'max_attempts',
                 'max_steps_per_attempt', 'done', 'success') if key in attempt}}
             if 'fast_policy' in info:
                 step['info']['fast_policy'] = deepcopy(info['fast_policy'])
+            step['info'].update(_program_receipts(info, trim_reset=True))
         selected.append(step)
     return selected
 
@@ -286,6 +299,8 @@ def build_eval_trajectory_record(
             delegations.append(deepcopy({
                 'turn_index': step['turn_index'], 'attempt': attempt, 'selection': selection,
                 'receipt': info.get('fast_policy'),
+                **_program_receipts(info, trim_reset=prefix_attempts is not None and attempt == prefix_attempt_count),
+                **({'published_program': step['published_program']} if 'published_program' in step else {}),
             }))
         record['fast_policy_delegations'] = delegations
     # Audit only: never merge this into history_snapshot or a resumed prompt.

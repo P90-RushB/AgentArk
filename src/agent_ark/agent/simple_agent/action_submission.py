@@ -32,11 +32,21 @@ _ENVELOPE = re.compile(r"<\s*/?\s*(?:tool_call|params|code)\b[^>]*>", re.IGNOREC
 
 @dataclass(frozen=True)
 class AlternateSubmission:
-    """A trusted, case-scoped final selection with a normal action payload."""
+    """A trusted, case-scoped selection, optionally with a preselected Func."""
 
     spec: ToolSpec
     instructions: str
-    normalize: Callable[[dict], tuple[dict, dict]]
+    normalize: Callable[[dict], tuple[dict | None, dict]]
+    objective: str = ""
+
+    @classmethod
+    def from_choice(cls, choice) -> AlternateSubmission:
+        """Convert an application's declaration at the native transport boundary."""
+        if isinstance(choice, cls):
+            return choice
+        spec = choice.spec
+        return cls(ToolSpec(spec.name, spec.description, spec.parameters_json),
+                   choice.instructions, choice.normalize, getattr(choice, "objective", ""))
 
     def native_instructions(self) -> str:
         return (
@@ -88,26 +98,60 @@ def _strict_json(text: str):
         raise _error("malformed JSON") from None
 
 
-def _unreachable_submission(args, session):
-    raise _error("submission cannot execute as a host tool")
+def native_choice_instructions(choices: tuple[AlternateSubmission, ...]) -> str:
+    if not choices:
+        return NATIVE_INSTRUCTIONS
+    if len(choices) == 1:
+        return choices[0].native_instructions()
+    names = ", ".join([SUBMISSION_NAME, *(choice.spec.name for choice in choices)])
+    return (
+        "SimpleAgent native action transport protocol. Use declared host tools in separate calls. "
+        f"Finish each decision with exactly one standalone native call chosen from {names}. "
+        "Give a brief public rationale in assistant content. For an ordinary task function, call "
+        "submit_action with format tool_call and content a JSON string containing exactly name and "
+        "arguments. For application choices, call the declared tool directly with its own arguments. "
+        "The next observation reports the outcome. Use only the current decision's capability.\n\n"
+        + "\n\n".join(f"{choice.spec.name}\n{choice.instructions}" for choice in choices)
+    )
 
 
-def register_submission(registry, alternate: AlternateSubmission | None = None) -> None:
+def _alternates(value):
+    if value is None:
+        return ()
+    return value if isinstance(value, tuple) else (value,)
+
+
+def register_submission(registry, alternate=None) -> None:
     """Reserve the declaration before caller-owned host tool registration."""
-    registry.register(SUBMISSION_SPEC, _unreachable_submission)
-    if alternate is not None:
-        registry.register(alternate.spec, _unreachable_submission)
+    registry.register_final(SUBMISSION_SPEC)
+    for choice in _alternates(alternate):
+        registry.register_final(AlternateSubmission.from_choice(choice).spec)
+
+
+def _translated(completion, call, kind, translated, selection):
+    assistant = Message("assistant", (TextPart(completion.text),) if completion.text else (), (call,),
+                        native_assistant=completion.native_assistant)
+    ack = Message("tool", (TextPart(
+        "Synthetic adapter acknowledgement: Adapter selected action; not executed yet; next observation gives outcome."
+        if translated is not None else
+        "Adapter selected an application decision. The next observation reports the outcome."),),
+        tool_call_id=call.call_id)
+    event = {"kind": "action_translation", "call_id": call.call_id,
+             "format": kind, "translated_action": translated, "source": "simple_agent_adapter"}
+    if selection is not None:
+        event["selection"] = {"name": call.name, "arguments": selection}
+    return ModelCompletion(translated or "", completion.usage, context_messages=(assistant, ack)), event
 
 
 def translate_submission(completion: ModelCompletion, *, max_bytes: int, max_characters: int,
-                         alternate: AlternateSubmission | None = None):
+                         alternate=None):
     """Return (completion, event) while preserving the provider's native pair.
 
     A final submission consumes one finite control slot per decision. It never
     enters ToolRegistry.execute, and ordinary host calls remain runtime-owned.
     """
-    names = {SUBMISSION_NAME} if alternate is None else {SUBMISSION_NAME, alternate.spec.name}
-    calls = [call for call in completion.tool_calls if call.name in names]
+    choices = {choice.spec.name: choice for choice in _alternates(alternate)}
+    calls = [call for call in completion.tool_calls if call.name == SUBMISSION_NAME or call.name in choices]
     if not calls:
         return completion, None
     if len(calls) != 1 or len(completion.tool_calls) != 1 or completion.context_messages:
@@ -117,13 +161,22 @@ def translate_submission(completion: ModelCompletion, *, max_bytes: int, max_cha
         raise _error("native arguments exceed their byte bound")
     arguments = _strict_json(call.arguments_json)
     selection = None
-    if alternate is not None and call.name == alternate.spec.name:
+    if call.name in choices:
         if not isinstance(arguments, dict):
             raise _error(f"{call.name} arguments must be an object")
         try:
-            action, selection = alternate.normalize(arguments)
+            action, selection = choices[call.name].normalize(arguments)
         except ValueError as error:
             raise _error(f"{call.name}: {error}") from None
+        if action is None:
+            try:
+                encoded = json.dumps(selection, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+                size = len(encoded.encode("utf-8"))
+            except (TypeError, ValueError, RecursionError):
+                raise _error("selection must contain valid finite Unicode JSON") from None
+            if type(selection) is not dict or size > max_bytes or len(encoded) > max_characters:
+                raise _error("expected a bounded application selection")
+            return _translated(completion, call, "application", None, selection)
         kind, content = "tool_call", json.dumps(action, ensure_ascii=False, allow_nan=False)
     else:
         if not isinstance(arguments, dict) or set(arguments) != {"format", "content"}:
@@ -160,12 +213,4 @@ def translate_submission(completion: ModelCompletion, *, max_bytes: int, max_cha
         translated = "<params>" + content + "</params>" if kind == "params" else content
     if len(translated.encode("utf-8")) > max_bytes or len(translated) > max_characters:
         raise _error("translated action exceeds its bound")
-    assistant = Message("assistant", (TextPart(completion.text),) if completion.text else (), (call,),
-                        native_assistant=completion.native_assistant)
-    ack = Message("tool", (TextPart(
-        "Synthetic adapter acknowledgement: Adapter selected action; not executed yet; next observation gives outcome."),), tool_call_id=call.call_id)
-    event = {"kind": "action_translation", "call_id": call.call_id,
-             "format": kind, "translated_action": translated, "source": "simple_agent_adapter"}
-    if selection is not None:
-        event["selection"] = {"name": call.name, "arguments": selection}
-    return ModelCompletion(translated, completion.usage, context_messages=(assistant, ack)), event
+    return _translated(completion, call, kind, translated, selection)

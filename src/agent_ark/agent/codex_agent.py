@@ -9,18 +9,39 @@ evaluation case; use thread_mode="per_turn" for stateless, fresh-thread calls.
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import io
 import json
 import os
 import queue
 import re
+import sys
 import threading
+import time
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, is_dataclass
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .api_agent import APIAgent
 from .base_agent import BaseAgent
+from ..interaction.application import ApplicationChoice, decode_application_choice
+
+
+def normalize_codex_reasoning_effort(value: Any) -> Optional[str]:
+    if value in (None, ""):
+        return None
+    normalized = str(value).strip().lower()
+    allowed = {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
+    if normalized not in allowed:
+        raise ValueError(
+            "Codex reasoning_effort must be one of: "
+            "none, minimal, low, medium, high, xhigh, max, ultra"
+        )
+    return normalized
 
 
 @dataclass
@@ -48,11 +69,36 @@ class CodexRenderedPrompt:
 class CodexRunOutput:
     text: str
     usage: Any = None
+    commands: tuple[dict, ...] = ()
+    status: str = "completed"
 
 
 class CodexAgent(BaseAgent):
     """Run AgentArk actions through the local Codex Python SDK."""
 
+    PYTHON_WORKSPACE_TRANSPORT_VERSION = 3
+    _PLAYER_FLAGS = ("agents.enabled", "features.multi_agent", "features.multi_agent_v2")
+    _APPLICATION_CORRECTION = (
+        "Your previous application selection was rejected before submission. No environment action "
+        "was dispatched. Use this one correction to resubmit the same intended choice, using its "
+        "declared name and arguments. Do not repeat any work, execute commands or use tools. "
+        'Reply only with <agentark>{"name":"CHOICE_NAME","arguments":{...}}</agentark> '
+        "using valid JSON, with no other text or control characters."
+    )
+
+    # Frozen parsed bodies of the English, brief-rationale and Chinese Func
+    # wrappers. Never rewrite task-specific instructions or user observations.
+    _FUNC_WRAPPERS = {
+        "8dfb42953800b03c380dc1c66b9aa78f222c186cd7784714ed986751e2770c9d": "\nOutput Format:",
+        "fa1ba3f05659c76c998c00639255df58701dbd9cfc708f6bb1903ff0ff8491fe": "\nOutput Format:",
+        "f3ba12b65eae2cc31131e4865039da4ed2ed2b98b83219ae6f327f54ab689159": "\n输出格式：",
+    }
+    _WORKSPACE_TRANSPORT = (
+        "Use the workspace shell to write and test Python programs. Finish each decision with one short "
+        'JSON submission block. Use <tool_call>{"name":"FUNC_NAME","arguments":{...}}</tool_call> '
+        'for an ordinary Unity Func or <agentark>{"name":"CHOICE_NAME","arguments":{...}}</agentark> '
+        "for an application choice. Omit reasoning, scripts and commentary."
+    )
     _LEAN_DISABLED_FEATURES = (
         "apps",
         "browser_use",
@@ -185,12 +231,113 @@ Use an empty task_defects list when no concrete task problem was observed.
         self._threads: Dict[int, Any] = {}
         self._turn_index = 0
         self._isolated_cwd_cm: Optional[TemporaryDirectory[str]] = None
+        self._application_root: Path | None = None
+        self._application_pythons: tuple[str, ...] = ()
+        self._verified_player_flags: dict | None = None
+        self._choices: tuple[ApplicationChoice, ...] = ()
+        self.last_trace_by_agent: dict = {}
 
     def reset(self, obs: Any = None) -> None:
         self._threads.clear()
+        self._choices = ()
+        self.last_trace_by_agent = {}
+
+    def enable_application_choices(self, choices: Sequence[ApplicationChoice]) -> None:
+        """Register final selections for this case. Execution belongs to the caller."""
+        if self._threads or self._choices:
+            raise RuntimeError("Register application choices before the first decision")
+        if not choices or len({choice.spec.name for choice in choices}) != len(choices):
+            raise ValueError("Expected distinct application choices")
+        self._choices = tuple(choices)
+
+    @contextmanager
+    def application_workspace(self, root: Path, *, base_executables: Sequence[str] = ()):
+        """Use one evaluator-provided, disposable directory for an explicit shell case."""
+        if (self.config.context_mode != "default" or self.config.thread_mode != "per_agent"
+                or self.config.sandbox.strip().lower().replace("-", "_") != "workspace_write"
+                or self.config.black_box_playtest or self.config.cwd or self.config.isolated_cwd):
+            raise ValueError("Application workspace requires sandbox=workspace_write, codex_context_mode=default, "
+                             "thread_mode=per_agent, no explicit cwd and no player_feedback")
+        if self._application_root is not None or self._threads or not self._choices:
+            raise RuntimeError("Open an application workspace after registration and before the first decision")
+        if self._codex_cm is not None:
+            self.close()
+        self._application_root = root.resolve(strict=True)
+        self._application_pythons = tuple(base_executables)
+        try:
+            yield
+        finally:
+            try:
+                self.close()
+            finally:
+                self._application_root = None
+                self._application_pythons = ()
+                self._choices = ()
+
+    @classmethod
+    def _workspace_pin(cls, message: dict) -> dict:
+        if message.get("role") not in ("system", "developer"):
+            return message
+        content = message.get("content")
+        if isinstance(content, list):
+            if len(content) != 1 or not isinstance(content[0], dict) or content[0].get("type") != "text":
+                return message
+            content = content[0].get("text")
+        if not isinstance(content, str):
+            return message
+        text = content.replace("\r\n", "\n")
+        heading = cls._FUNC_WRAPPERS.get(hashlib.sha256(text.encode("utf-8")).hexdigest())
+        if heading is None:
+            return message
+        return {**message, "content": text.partition(heading)[0] + "\n" + cls._WORKSPACE_TRANSPORT + "\n"
+                "Follow the task's advertised Func names and argument types. Use JSON numbers and booleans."}
+
+    def _action_messages(self, obs_dict: dict, agent_idx: int) -> List[dict]:
+        messages = APIAgent._obs_to_messages(self, obs_dict)
+        if not self._choices:
+            return messages
+        if self._application_root is not None:
+            messages = [self._workspace_pin(message) for message in messages]
+        lines = []
+        if agent_idx not in self._threads:
+            # Show optional public evaluation goals before the transcript on this thread's first turn.
+            goals = [{"role": "user", "content": choice.objective} for choice in self._choices if choice.objective]
+            if goals:
+                messages = [*goals, *messages]
+            lines.append(
+                "AgentArk offers additional final decisions. Either give the ordinary task <tool_call> as "
+                "before, or answer with exactly one standalone "
+                '<agentark>{"name":"CHOICE_NAME","arguments":{...}}</agentark> block. '
+                "Use actual JSON and one choice declared below. Never mix these formats. A choice ends this "
+                "decision. The next observation reports the outcome."
+            )
+            if self._application_root is not None:
+                permissions = (
+                    "Use only the approved Python variables below to create workspace venvs. Install "
+                    "packages only from the local wheelhouse into your own venv. Never inspect other "
+                    "environment variables, directories outside the workspace, project source, game "
+                    "files, processes, credentials, hidden state or network resources. "
+                    if self._application_pythons else
+                    "Use only installed dependencies. Never inspect other directories, project source, "
+                    "game files, processes, credentials, environment variables, hidden state or network resources. "
+                )
+                lines.append(
+                    "This is a black-box experiment. You may use the local shell, python and view_image "
+                    "only inside the current workspace to inspect authorized observations, write and test "
+                    f"your own programs or train models. {permissions}These restrictions also apply to your code."
+                )
+            for choice in self._choices:
+                lines.extend([choice.spec.name + " — " + choice.spec.description,
+                              choice.spec.parameters_json, choice.instructions])
+        if obs_dict.get("decision_context"):
+            lines.append(obs_dict["decision_context"])
+        if self._application_root is not None and agent_idx in self._threads:
+            lines.append(self._WORKSPACE_TRANSPORT)
+        return [*messages, {"role": "user", "content": "\n".join(lines)}] if lines else messages
 
     def close(self) -> None:
         self._threads.clear()
+        self._verified_player_flags = None
         if self._codex_cm is not None:
             exit_fn = getattr(self._codex_cm, "__exit__", None)
             if callable(exit_fn):
@@ -211,15 +358,104 @@ Use an empty task_defects list when no concrete task problem was observed.
             if isinstance(obs_dict, dict) and obs_dict.get("skip_infer"):
                 requests[agent_idx] = None
                 continue
-            requests[agent_idx] = deepcopy(APIAgent._obs_to_messages(self, obs_dict))
+            requests[agent_idx] = deepcopy(self._action_messages(obs_dict, int(agent_idx)))
         return requests
+
+    def _application_choice(self, response: str, trace: dict, *, allow_suffix: bool = True):
+        block = response.strip(" \t\r\n") if self._application_pythons else response.strip()
+        match = re.fullmatch(r"<agentark>(.*?)</agentark>", block, re.S)
+        if match:
+            return decode_application_choice(match.group(1), self._choices)
+        # Some completed SDK turns append a short diagnostic. Never search for
+        # a choice inside prose or discard another possible action.
+        opening = "<agentark>"
+        text = response.lstrip(" \t\r\n")
+        error = "Expected one standalone <agentark> choice"
+        if (not allow_suffix or self._application_root is None or not self._application_pythons
+                or not text.startswith(opening)):
+            raise ValueError(error)
+        body, closing, suffix = text[len(opening):].partition("</agentark>")
+        if (not closing or not suffix or len(suffix) > 256
+                or any(c in "<>{}[]`" or (c not in "\t\r\n" and not c.isprintable()) for c in suffix)
+                or len(suffix.encode("utf-8")) > 256):
+            raise ValueError(error)
+        action, selection = decode_application_choice(body, self._choices)
+        # Also check decoded strings so Unicode escapes cannot hide a second envelope.
+        envelope = r"<\s*/?\s*(?:agentark|tool_call|params|code)\b"
+        if re.search(envelope, body, re.I) or re.search(envelope, json.dumps(selection, ensure_ascii=False), re.I):
+            raise ValueError(error)
+        trace.setdefault("agent_events", []).append({
+            "kind": "codex_application_suffix_ignored", "suffix_bytes": len(suffix.encode("utf-8")),
+            "transport_version": self.PYTHON_WORKSPACE_TRANSPORT_VERSION,
+        })
+        return action, selection
+
+    @staticmethod
+    def _single_choice_marker(text: str) -> bool:
+        # Never decode an action from repaired or partial text.
+        # Check escaped markers as well so mixed/nested actions fail closed.
+        visible = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m[1], 16)), text).replace(r"\/", "/")
+        tags = re.findall(r"<\s*(/?)\s*(agentark|tool_call|params|code)\b", visible.lower())
+        return tags in ([("", "agentark")], [("", "agentark"), ("/", "agentark")])
+
+    @staticmethod
+    def _remaining_time(deadline: float) -> float:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Codex SDK decision deadline exceeded")
+        return remaining
+
+    def _workspace_selection(self, output: CodexRunOutput, trace: dict, *, agent_idx: int, deadline: float | None):
+        """Allow one format-only resubmission on the same live thread, before any dispatch."""
+        request = trace["model_requests"][0]
+        request.update(attempt=1, submission_status="rejected")
+        if not self._single_choice_marker(output.text):
+            raise ValueError("Expected one standalone <agentark> choice")
+        try:
+            action, selection = self._application_choice(output.text, trace)
+        except ValueError:
+            thread = self._threads.get(agent_idx)
+            if thread is None:
+                raise
+            if deadline is not None:
+                self._remaining_time(deadline)
+            correction = CodexRenderedPrompt(self._APPLICATION_CORRECTION, [])
+            request = self._workspace_request(correction)
+            request.update(attempt=2, submission_status="not_submitted")
+            trace["model_requests"].append(request)
+            trace.setdefault("agent_events", []).append({
+                "kind": "codex_application_correction", "transport_version": self.PYTHON_WORKSPACE_TRANSPORT_VERSION,
+            })
+            try:
+                output = self._run_codex_with_timeout(
+                    correction, agent_idx=agent_idx, deadline=deadline, existing_thread=thread,
+                )
+            except Exception as exc:
+                request.update(status="failed", error_type=type(exc).__name__)
+                raise
+            self._record_workspace_output(trace, request, output)
+            request["submission_status"] = "rejected"
+            if any(event.get("type") not in ("userMessage", "agentMessage", "reasoning", "contextCompaction")
+                   for event in output.commands):
+                raise ValueError("Expected a text-only application correction without tools")
+            if not self._single_choice_marker(output.text):
+                raise ValueError("Expected one standalone <agentark> choice after correction")
+            action, selection = self._application_choice(output.text, trace, allow_suffix=False)
+        if deadline is not None:
+            self._remaining_time(deadline)
+        request["submission_status"] = "accepted"
+        # The accepted reply belongs in the environment history. Each rejected
+        # completion remains verbatim next to its own SDK input and usage.
+        trace["assistant_raw"] = output.text
+        return action, selection, output.text
 
     def forward_with_trace(
         self,
         obs: Dict[int, dict],
-    ) -> tuple[Dict[int, Dict[str, Optional[str]]], Dict[int, Dict[str, Any]]]:
-        responses: Dict[int, Dict[str, Optional[str]]] = {}
+    ) -> tuple[Dict[int, Dict[str, Any]], Dict[int, Dict[str, Any]]]:
+        responses: Dict[int, Dict[str, Any]] = {}
         trace_by_agent: Dict[int, Dict[str, Any]] = {}
+        self.last_trace_by_agent = trace_by_agent
 
         for agent_idx, obs_dict in (obs or {}).items():
             if isinstance(obs_dict, dict) and obs_dict.get("skip_infer"):
@@ -231,26 +467,38 @@ Use an empty task_defects list when no concrete task problem was observed.
                 }
                 continue
 
-            messages = APIAgent._obs_to_messages(self, obs_dict)
+            timeout = self.config.timeout_s
+            deadline = (time.monotonic() + float(timeout) if self._application_pythons
+                        and timeout is not None and float(timeout) > 0 else None)
+            messages = self._action_messages(obs_dict, int(agent_idx))
             rendered = self._messages_to_codex_prompt(messages, agent_idx=int(agent_idx))
-            run_output = self._run_codex_with_timeout(rendered, agent_idx=int(agent_idx))
+            run_output = self._run_codex_with_timeout(rendered, agent_idx=int(agent_idx),
+                                                      **({"deadline": deadline} if deadline is not None else {}))
             response_text = run_output.text
-            action_text = APIAgent._extract_action(response_text)
-            responses[agent_idx] = {
-                "action": action_text,
-                "assistant": response_text,
-            }
-            trace_by_agent[agent_idx] = {
-                "assistant_raw": response_text,
-                "action_extracted": action_text,
-            }
-            usage = self._usage_to_dict(run_output.usage)
-            if usage is not None:
-                trace_by_agent[agent_idx]["usage"] = usage
+            trace = trace_by_agent[agent_idx] = {"assistant_raw": response_text}
+            if self._application_root is not None:
+                request = self._workspace_request(rendered)
+                trace["model_requests"] = [request]
+                self._record_workspace_output(trace, request, run_output)
+            payload = responses[agent_idx] = {"assistant": response_text}
+            if self._choices and re.search(r"<\s*/?\s*agentark\b", response_text, re.I):
+                if self._application_pythons:
+                    action_text, payload["action_selection"], payload["assistant"] = self._workspace_selection(
+                        run_output, trace, agent_idx=int(agent_idx), deadline=deadline,
+                    )
+                else:
+                    action_text, payload["action_selection"] = self._application_choice(response_text, trace)
+            else:
+                action_text = APIAgent._extract_action(response_text)
+            payload["action"] = trace["action_extracted"] = action_text
+            if self._application_root is None:
+                usage = self._usage_to_dict(run_output.usage)
+                if usage is not None:
+                    trace["usage"] = usage
 
         return responses, trace_by_agent
 
-    def forward_with_details(self, obs: Dict[int, dict]) -> Dict[int, Dict[str, Optional[str]]]:
+    def forward_with_details(self, obs: Dict[int, dict]) -> Dict[int, Dict[str, Any]]:
         responses, _ = self.forward_with_trace(obs)
         return responses
 
@@ -316,21 +564,55 @@ Use an empty task_defects list when no concrete task problem was observed.
         self._codex_cm = self._create_codex_context(Codex)
         enter_fn = getattr(self._codex_cm, "__enter__", None)
         self._codex = enter_fn() if callable(enter_fn) else self._codex_cm
+        if self._application_pythons:
+            try:
+                self._verified_player_flags = self._verify_player_flags(self._codex)
+            except Exception:
+                self.close()
+                # SDK errors and config/read can contain unrelated user settings.
+                raise RuntimeError("Cannot verify Codex single-player settings before thread creation") from None
         return self._codex
+
+    def _verify_player_flags(self, codex: Any) -> dict:
+        """Read back only the required launch overrides from this SDK's app-server."""
+        from pydantic import BaseModel
+
+        class Settings(BaseModel):
+            config: dict
+
+        result = codex._client.request(
+            "config/read", {"includeLayers": False, "cwd": str(self._application_root)}, response_model=Settings,
+        )
+        flags = {}
+        for key in self._PLAYER_FLAGS:
+            section, field = key.split(".")
+            if result.config[section][field] is not False:
+                raise ValueError(key)
+            flags[key] = False
+        return flags
 
     def _create_codex_context(self, codex_cls: Any) -> Any:
         # Prefer an explicit model configuration, then allow the evaluation
         # environment to select a newer App/CLI runtime than the SDK bundle.
         codex_bin = self.config.codex_bin or os.environ.get("AGENTARK_CODEX_BIN")
-        if not codex_bin:
+        if not codex_bin and self._application_root is None:
             return codex_cls()
 
         try:
             from openai_codex import CodexConfig  # type: ignore
         except ImportError:
+            if self._application_pythons:
+                raise RuntimeError("Python workspaces require Codex SDK app-server overrides") from None
             return codex_cls()
 
-        config = CodexConfig(codex_bin=codex_bin)
+        if self._application_pythons:
+            return codex_cls(config=CodexConfig(
+                codex_bin=codex_bin, cwd=str(self._application_root),
+                config_overrides=tuple(f"{key}=false" for key in self._PLAYER_FLAGS),
+            ))
+        config = CodexConfig(codex_bin=codex_bin, **(
+            {"cwd": str(self._application_root)} if self._application_root is not None else {}
+        ))
         for kwargs in ({"config": config}, {"codex_config": config}):
             try:
                 return codex_cls(**kwargs)
@@ -338,16 +620,26 @@ Use an empty task_defects list when no concrete task problem was observed.
                 pass
         return codex_cls(config)
 
-    def _run_codex_with_timeout(self, rendered: CodexRenderedPrompt, *, agent_idx: int) -> CodexRunOutput:
-        timeout_s = self.config.timeout_s
-        if timeout_s is None or float(timeout_s) <= 0:
+    def _run_codex_with_timeout(
+        self, rendered: CodexRenderedPrompt, *, agent_idx: int, deadline: float | None = None,
+        existing_thread: Any = None,
+    ) -> CodexRunOutput:
+        def run() -> CodexRunOutput:
+            if existing_thread is not None:
+                if self._threads.get(agent_idx) is not existing_thread:
+                    raise RuntimeError("The application decision thread is no longer active")
+                return self._run_on_thread(existing_thread, rendered)
             return self._run_codex(rendered, agent_idx=agent_idx)
+
+        timeout_s = self._remaining_time(deadline) if deadline is not None else self.config.timeout_s
+        if timeout_s is None or float(timeout_s) <= 0:
+            return run()
 
         result_queue: "queue.Queue[tuple[str, Any]]" = queue.Queue(maxsize=1)
 
         def _target() -> None:
             try:
-                result_queue.put(("ok", self._run_codex(rendered, agent_idx=agent_idx)))
+                result_queue.put(("ok", run()))
             except BaseException as exc:
                 result_queue.put(("error", exc))
 
@@ -368,19 +660,113 @@ Use an empty task_defects list when no concrete task problem was observed.
         return CodexRunOutput(text=str(payload or ""))
 
     def _run_codex(self, rendered: CodexRenderedPrompt, *, agent_idx: int) -> CodexRunOutput:
-        thread = self._get_thread(agent_idx)
+        return self._run_on_thread(self._get_thread(agent_idx), rendered)
+
+    def _run_on_thread(self, thread: Any, rendered: CodexRenderedPrompt) -> CodexRunOutput:
         kwargs: Dict[str, Any] = {}
         if self.config.reasoning_effort is not None:
             kwargs["effort"] = self.config.reasoning_effort
         result = thread.run(self._to_sdk_input(rendered), **kwargs)
+        status = getattr(result, "status", "completed")
+        if self._application_pythons:
+            # TurnResult.final_response is optional. Never use repr(result),
+            # which can include commands and other non-final SDK items.
+            text = (result.get("final_response") if isinstance(result, dict)
+                    else getattr(result, "final_response", None))
+            text = text if isinstance(text, str) else ""
+        else:
+            text = self._result_final_response(result)
         return CodexRunOutput(
-            text=self._result_final_response(result),
+            text=text,
             usage=getattr(result, "usage", None),
+            commands=self._command_events(result) if self._application_root is not None else (),
+            status=getattr(status, "value", status),
         )
+
+    def _record_workspace_output(self, trace: dict, request: dict, output: CodexRunOutput) -> None:
+        request.update(status=output.status, completion=output.text)
+        usage = self._usage_to_dict(output.usage)
+        if usage is not None:
+            # SDK totals are cumulative on a persistent thread. Keep both snapshots,
+            # but only the latest cumulative total in the legacy decision field.
+            trace["usage"] = usage
+            if self._application_pythons:
+                request["usage"] = usage
+        if output.commands:
+            trace.setdefault("agent_events", []).extend(output.commands)
+        if self._application_pythons and output.status != "completed":
+            raise RuntimeError("Codex SDK application turn did not complete")
+        if self._application_pythons and not output.text.strip():
+            raise ValueError("Codex SDK application turn requires a nonempty final response")
+
+    def _workspace_request(self, rendered: CodexRenderedPrompt) -> dict:
+        """Audit only this SDK turn's ordered public inputs. The runner interns image bytes by digest."""
+        parts = [{"type": "text", "text": rendered.prompt}]
+        images = []
+        for url in rendered.image_urls:
+            from PIL import Image
+
+            header, encoded = url.split(",", 1)
+            raw = base64.b64decode(encoded, validate=True)
+            with Image.open(io.BytesIO(raw)) as image:
+                images.append({
+                    "message_index": 0, "part_index": len(parts), "role": "user",
+                    "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw),
+                    "mime_type": header[5:].split(";", 1)[0], "width": image.width, "height": image.height,
+                })
+            parts.append({"type": "image_url", "image_url": {"url": url}})
+        transport = {"transport": "codex_sdk", "boundary": "sdk_turn_input",
+                     "image_count": len(images), "effort": self.config.reasoning_effort,
+                     "sdk_added_context": "not_exposed_by_sdk"}
+        if self._verified_player_flags is not None:
+            transport.update(verified_player_flags=dict(self._verified_player_flags), model=self.config.model,
+                             codex_transport_version=self.PYTHON_WORKSPACE_TRANSPORT_VERSION)
+        return {
+            "purpose": "action", "status": "pending",
+            "request_messages": [{"role": "user", "content": parts}], "request_images": images,
+            "request_transport": transport,
+        }
+
+    def _command_events(self, result: Any) -> tuple[dict, ...]:
+        """Keep bounded command evidence. Do not copy the SDK's environment or thread config."""
+        def relative(path):
+            path = Path(str(getattr(path, "root", path)))
+            try:
+                return (self._application_root / path).resolve().relative_to(self._application_root).as_posix()
+            except (ValueError, OSError, RuntimeError):
+                return "[outside workspace]"
+
+        commands = []
+        for wrapper in getattr(result, "items", ()):
+            item = getattr(wrapper, "root", wrapper)
+            kind = getattr(item, "type", None)
+            if kind != "commandExecution":
+                event = {"kind": "codex_item", "type": kind}
+                if kind == "imageView":
+                    event["path"] = relative(item.path)
+                elif kind == "fileChange":
+                    event["files"] = [relative(change.path) for change in item.changes[:64]]
+                    event["status"] = getattr(item.status, "value", item.status)
+                commands.append(event)
+                continue
+            command = item.command
+            output = item.aggregated_output or ""
+            commands.append({
+                "kind": "codex_command", "command": command[:8192], "output": output[:4096],
+                "command_truncated": len(command) > 8192, "output_truncated": len(output) > 4096,
+                "status": getattr(item.status, "value", item.status), "exit_code": item.exit_code,
+                "duration_ms": item.duration_ms,
+            })
+        return tuple(commands)
 
     def _to_sdk_input(self, rendered: CodexRenderedPrompt) -> Any:
         text_input_cls = self._text_input_cls
         image_input_cls = self._image_input_cls
+        if self._application_root is not None and rendered.image_urls:
+            if text_input_cls is None or image_input_cls is None:
+                raise RuntimeError("This Codex SDK cannot deliver application workspace images")
+            if any(not url.startswith("data:image/") or ";base64," not in url for url in rendered.image_urls):
+                raise ValueError("Workspace runs require inline observation images")
 
         if text_input_cls is None:
             return rendered.prompt
@@ -405,9 +791,11 @@ Use an empty task_defects list when no concrete task problem was observed.
             "cwd": self._resolve_cwd(),
         }
         sandbox = self._sandbox_value(self.config.sandbox)
+        if self._application_root is not None and sandbox is None:
+            raise RuntimeError("This Codex SDK lacks workspace_write support")
         if sandbox is not None:
             kwargs["sandbox"] = sandbox
-        if self.config.context_mode == "lean":
+        if self.config.context_mode == "lean" or self._application_root is not None:
             approval_mode_cls = self._approval_mode_cls
             approval_mode = (
                 getattr(approval_mode_cls, "deny_all", None)
@@ -423,7 +811,8 @@ Use an empty task_defects list when no concrete task problem was observed.
                 "base_instructions": "",
                 "developer_instructions": "",
                 "ephemeral": True,
-                "config": self._lean_thread_config(),
+                "config": (self._workspace_thread_config() if self._application_root is not None
+                           else self._lean_thread_config()),
             })
         thread = codex.thread_start(**kwargs)
         if self.config.thread_mode == "per_agent":
@@ -431,11 +820,51 @@ Use an empty task_defects list when no concrete task problem was observed.
         return thread
 
     def _resolve_cwd(self) -> str:
+        if self._application_root is not None:
+            return str(self._application_root)
         if not self.config.isolated_cwd:
             return self.config.cwd or os.getcwd()
         if self._isolated_cwd_cm is None:
             self._isolated_cwd_cm = TemporaryDirectory(prefix="agentark-codex-isolated-")
         return self._isolated_cwd_cm.name
+
+    def _workspace_thread_config(self) -> Dict[str, Any]:
+        """Local experiments only. A shell workspace is not OS-level read isolation."""
+        config = self._lean_thread_config()
+        config["features"].update(shell_tool=True, unified_exec=True)
+        if self._application_pythons:
+            for key in self._PLAYER_FLAGS:
+                section, field = key.split(".")
+                config.setdefault(section, {})[field] = False
+        config["tools"]["view_image"] = True
+        for server in self._DEFAULT_LEAN_DISABLED_MCP_SERVERS:
+            config["mcp_servers"][server] = {"enabled": False}
+        prefix = Path(self._application_pythons[0] if self._application_pythons else sys.executable).parent
+        directory = str(self._application_root)
+        environment = {key: directory for key in ("HOME", "USERPROFILE", "TEMP", "TMP", "TMPDIR")}
+        if self._application_pythons:
+            environment.update({f"AGENTARK_PYTHON_{i}": path for i, path in enumerate(self._application_pythons, 1)})
+            environment.update(
+                PIP_CONFIG_FILE=os.devnull, PIP_NO_INDEX="1", PIP_REQUIRE_VIRTUALENV="1",
+                PIP_FIND_LINKS=(self._application_root / "wheelhouse").as_uri(),
+                PIP_DISABLE_PIP_VERSION_CHECK="1",
+            )
+        paths = [prefix]
+        if os.name == "nt":
+            system = Path(os.environ["SystemRoot"])
+            paths.extend([prefix / "Library" / "bin", prefix / "Scripts", system / "System32", system])
+            environment.update(SystemRoot=str(system), ComSpec=str(system / "System32" / "cmd.exe"))
+            if self._application_pythons:
+                # PowerShell otherwise launches python.exe asynchronously via file association.
+                environment["PATHEXT"] = ".COM;.EXE;.BAT;.CMD"
+        else:
+            paths.extend(["/usr/bin", "/bin"])
+        environment.update(PATH=os.pathsep.join(map(str, paths)), PYTHONNOUSERSITE="1")
+        config["shell_environment_policy"] = {"inherit": "none", "set": environment}
+        config["sandbox_workspace_write"] = {
+            "network_access": False, "exclude_slash_tmp": True, "exclude_tmpdir_env_var": True,
+        }
+        return config
 
     def _lean_thread_config(self) -> Dict[str, Any]:
         """Return SDK thread-local overrides for a minimal evaluation context."""
@@ -786,13 +1215,4 @@ Use an empty task_defects list when no concrete task problem was observed.
 
     @staticmethod
     def _normalize_reasoning_effort(value: Any) -> Optional[str]:
-        if value in (None, ""):
-            return None
-        normalized = str(value).strip().lower()
-        allowed = {"none", "minimal", "low", "medium", "high", "xhigh"}
-        if normalized not in allowed:
-            raise ValueError(
-                "CodexAgent reasoning_effort must be one of: "
-                "none, minimal, low, medium, high, xhigh"
-            )
-        return normalized
+        return normalize_codex_reasoning_effort(value)

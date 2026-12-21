@@ -67,6 +67,93 @@ def _format_observation_context_field(field_name: str, value: Any) -> str:
     return f'{label}:\n{text}'
 
 
+_CONTEXT_TAG_PATTERN = '|'.join(re.escape(tag) for tag in OBSERVATION_CONTEXT_TAGS)
+_CONTEXT_BLOCK = re.compile(
+    rf'<(?P<tag>{_CONTEXT_TAG_PATTERN})\b[^>]*>(?P<body>.*?)</(?P=tag)>',
+    re.IGNORECASE | re.DOTALL,
+)
+_NESTED_CONTEXT = re.compile(rf'</?(?:{_CONTEXT_TAG_PATTERN})\b', re.IGNORECASE)
+_TRANSPORT_CONTEXT = re.compile(
+    r'<(?P<tag>realtime_context|action_feedback|fast_policy_receipt)\b[^>]*>.*?</(?P=tag)>',
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _split_transport_context_suffix(text: str) -> tuple[str, str]:
+    """Separate complete protocol blocks appended to a realtime step context."""
+    start = len(text)
+    for match in reversed(list(_TRANSPORT_CONTEXT.finditer(text))):
+        if text[match.end():start].strip():
+            break
+        start = match.start()
+    return text[:start].strip(), text[start:].strip()
+
+
+def _find_mirrored_context(text: str, bodies: List[str]) -> Optional[tuple[int, int]]:
+    """Match only complete bodies, optionally joined in their original order."""
+    if not text:
+        return None
+    for start, body in enumerate(bodies):
+        if text == body:
+            return start, start + 1
+        for separator in ('\n\n', '\n'):
+            if not text.startswith(body + separator):
+                continue
+            remaining = text[len(body):]
+            for index in range(start + 1, len(bodies)):
+                prefix = separator + bodies[index]
+                if not remaining.startswith(prefix):
+                    break
+                remaining = remaining[len(prefix):]
+                if not remaining:
+                    return start, index + 1
+    return None
+
+
+def _deduplicate_realtime_contexts(fields: Dict[str, str], raw_text: str) -> tuple[Dict[str, str], str]:
+    """Keep distinct task events alongside transport feedback; remove only proven mirrors."""
+    display_fields = dict(fields)
+    matches_by_tag = {tag: [] for tag in OBSERVATION_CONTEXT_TAGS}
+    for match in _CONTEXT_BLOCK.finditer(raw_text):
+        if _NESTED_CONTEXT.search(match.group('body')):
+            continue  # An ambiguous nested block is never evidence of a mirror.
+        tag = match.group('tag').lower()
+        if tag not in matches_by_tag:
+            continue
+        body = unwrap_observation_context_blocks(match.group(0), with_labels=False).strip()
+        if body:
+            matches_by_tag[tag].append((match.span(), body))
+
+    remove_spans = []
+    for tag, text in fields.items():
+        matches = matches_by_tag[tag]
+        bodies = [body for _, body in matches]
+        mirror = _find_mirrored_context(text, bodies)
+        suffix = ''
+        if mirror is None and tag == 'step_context':
+            task_context, suffix = _split_transport_context_suffix(text)
+            if suffix:
+                mirror = _find_mirrored_context(task_context, bodies)
+        if mirror is None:
+            continue
+        first, last = mirror
+        spans = [span for span, _ in matches[first:last]]
+        if (tag == 'reset_context' and not raw_text[:spans[0][0]].strip()
+                and all(not raw_text[left[1]:right[0]].strip()
+                        for left, right in zip(spans, spans[1:]))):
+            # The reset builder deliberately mirrors its context into step_msg.
+            # Keep its usual leading position only for a contiguous mirror.
+            remove_spans.extend(spans)
+        else:
+            # Raw step events retain their chronological order, including
+            # multiple identical events. Drop the structured mirror instead.
+            display_fields[tag] = suffix
+
+    for start, end in sorted(remove_spans, reverse=True):
+        raw_text = raw_text[:start] + raw_text[end:]
+    return display_fields, raw_text
+
+
 class HistoryContext:
     """Keep limited attempt/step history for obs augmentation."""
 
@@ -801,7 +888,7 @@ class MessageContext:
         return out
 
     @staticmethod
-    def _strip_prompt_from_step_msg(step_msg: Any) -> str:
+    def _strip_prompt_from_step_msg(step_msg: Any, *, unwrap_context: bool = True) -> str:
         """Remove attempt-invariant prompt blocks from a step message."""
         step_msg = _join_step_msg_parts(step_msg)
         if not step_msg:
@@ -809,7 +896,7 @@ class MessageContext:
         low = step_msg.lower()
         static_tags = ('system_prompt', 'task_prompt', 'tool_manifest', 'code_wrapper')
         if not any(f'<{tag}' in low for tag in static_tags):
-            if unwrap_observation_context_blocks is not None:
+            if unwrap_context and unwrap_observation_context_blocks is not None:
                 return unwrap_observation_context_blocks(step_msg).strip()
             return step_msg.strip()
 
@@ -823,7 +910,7 @@ class MessageContext:
         cleaned = step_msg
         for tag in static_tags:
             cleaned = re.sub(fr'<{tag}\b[^>]*>.*?</{tag}>', '', cleaned, flags=re.IGNORECASE | re.DOTALL)
-        if unwrap_observation_context_blocks is not None:
+        if unwrap_context and unwrap_observation_context_blocks is not None:
             cleaned = unwrap_observation_context_blocks(cleaned)
         cleaned = cleaned.strip()
         # Legacy: if only system_prompt exists, keep prefix before it.
@@ -877,22 +964,31 @@ class MessageContext:
         if not isinstance(obs, dict):
             return ''
 
-        field_parts: List[str] = []
-        for field_name in OBSERVATION_CONTEXT_TAGS:
-            formatted = _format_observation_context_field(field_name, obs.get(field_name, None))
-            if formatted:
-                field_parts.append(formatted)
+        fields = {
+            field_name: _join_step_msg_parts(obs.get(field_name)).strip()
+            for field_name in OBSERVATION_CONTEXT_TAGS
+        }
 
         raw_step_msg = _join_step_msg_parts(obs.get('step_msg', ''))
         task_prompt = obs.get('task_prompt', None)
         if isinstance(task_prompt, str) and task_prompt and raw_step_msg.startswith(task_prompt):
             raw_step_msg = raw_step_msg[len(task_prompt):].lstrip()
 
-        if field_parts and strip_observation_context_blocks is not None:
+        realtime = obs.get('realtime')
+        if (any(fields.values()) and isinstance(realtime, dict)
+                and realtime.get('protocol_version') is not None and realtime.get('episode_epoch')
+                and unwrap_observation_context_blocks is not None
+                and _CONTEXT_BLOCK.search(raw_step_msg)):
+            # Realtime transports add timing and receipt fields independently
+            # of the task's accumulated Unity step_msg events.
+            visible_raw = self._strip_prompt_from_step_msg(raw_step_msg, unwrap_context=False)
+            fields, raw_step_msg = _deduplicate_realtime_contexts(fields, visible_raw)
+        elif any(fields.values()) and strip_observation_context_blocks is not None:
             raw_step_msg = strip_observation_context_blocks(raw_step_msg)
 
         msg = self._strip_prompt_from_step_msg(raw_step_msg)
-        parts = list(field_parts)
+        parts = [formatted for name, value in fields.items()
+                 if (formatted := _format_observation_context_field(name, value))]
         if msg and msg not in parts:
             parts.append(msg)
         return '\n\n'.join(parts).strip()

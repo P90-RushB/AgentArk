@@ -12,18 +12,21 @@ import os
 import re
 import threading
 import uuid
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from typing import Any, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Mapping, Optional
 from urllib.parse import urlparse
 
 from ..api_agent import APIAgent
 from ..base_agent import BaseAgent
+from .cache import CacheTrace, cache_counts, cache_totals
 from .encoding import api_chat_messages, chat_messages, tool_declarations
 from .models import ModelResponseError, SubmissionResponseError, SummaryResponseError
+from .responses_model import OPENAI_BASE_URL, ResponsesModel, api_options, summary_cache_option
 from .runtime import SimpleRuntime, SimpleRuntimeConfig
 from .tools import FileWorkspace, RecordSnapshot, ToolLimits, ToolRegistry
 from .transition_tools import TIMELINE_FILE, realtime_timeline_file
@@ -31,8 +34,13 @@ from .types import (
     AgentInputIdentity, AgentLimitError, AgentRequest, AgentReuseError, ImagePart, Message, ModelCompletion,
     ModelRequest, ModelUsage, NativeAssistantState, TextPart, ToolCall,
 )
-from .action_submission import AlternateSubmission, NATIVE_INSTRUCTIONS, SUBMISSION_NAME, register_submission, translate_submission
+from .action_submission import (
+    AlternateSubmission, SUBMISSION_NAME, native_choice_instructions, register_submission, translate_submission,
+)
 from .prompt_adapter import adapt_native_environment_pin
+
+if TYPE_CHECKING:
+    from .command import CommandProfile
 
 
 _INSTRUCTIONS = (
@@ -253,6 +261,8 @@ class _OpenAIModel:
             messages=messages, **self.request_parameters(request))
         usage = _field(response, "usage")
         self.last_response_metadata = {"usage": APIAgent._usage_to_jsonable(usage)}
+        if getattr(self.owner, "cache_diagnostics", False):
+            self.last_response_metadata["cache_counts"] = cache_counts(usage)
         choices = _field(response, "choices")
         if not isinstance(choices, (list, tuple)) or len(choices) != 1:
             raise ModelResponseError("chat client must return exactly one completion")
@@ -309,12 +319,14 @@ class _OpenAIModel:
 
 class _TracedModel:
     def __init__(self, backend: Any, *, native_submission: bool = False, config=None, tool_choice: str = "required",
-                 alternate_submission: AlternateSubmission | None = None) -> None:
+                 choices: tuple[AlternateSubmission, ...] = (), cache_diagnostics: bool = False) -> None:
         self.backend = backend
+        self.cache = CacheTrace() if cache_diagnostics else None
         self.native_submission = native_submission
         self.config = config
         self.tool_choice = tool_choice
-        self.alternate_submission = alternate_submission
+        self.choices = choices
+        self.alternate_tool_names = tuple(choice.spec.name for choice in choices)
         self.calls: list[dict] = []
         self.usages: list[tuple[str, ModelUsage]] = []
         self.events: list[dict] = []
@@ -387,7 +399,7 @@ class _TracedModel:
                     translated, event = translate_submission(completion,
                         max_bytes=self.config.max_action_output_bytes,
                         max_characters=self.config.max_action_output_characters,
-                        alternate=self.alternate_submission)
+                        alternate=self.choices)
                 except ModelResponseError as error:
                     # A structurally valid provider reply with a bad action
                     # selection is correctable within this decision. Preserve
@@ -402,6 +414,11 @@ class _TracedModel:
             self._failure_metadata(record, request, backend_called=backend_called)
             raise
         except SubmissionResponseError as exc:
+            if "tool_calls" not in record:
+                # A transport can reject a batch before translation. Audit its original calls.
+                record.update(completion=exc.completion.text,
+                              tool_calls=[asdict(call) for call in exc.completion.tool_calls],
+                              usage=_usage_dict(exc.completion.usage))
             record.update({"status": "rejected", "error_type": type(exc).__name__, "error": exc.reason})
             self._failure_metadata(record, request, exc, backend_called=backend_called)
             raise
@@ -409,6 +426,13 @@ class _TracedModel:
             record.update({"status": "failed", "error_type": type(exc).__name__})
             self._failure_metadata(record, request, exc, backend_called=backend_called)
             raise
+        finally:
+            if backend_called:
+                if isinstance(self.backend, ResponsesModel):
+                    actual = record.get("response_metadata", {}).pop("transport", {})
+                    record["request_transport"].update(actual)
+                if self.cache is not None:
+                    self.cache.record(record, self.backend.input_fingerprints if isinstance(self.backend, ResponsesModel) else None)
 
 
 @dataclass
@@ -417,6 +441,9 @@ class _AgentState:
     model: _TracedModel
     workspace: Optional[FileWorkspace] = None
     directory: Any = None
+    commands: Any = None
+    command_scope: ExitStack | None = None
+    resources: ExitStack | None = None
     pins: tuple[Message, ...] = ()
     env_pins: tuple[Message, ...] = ()
     initialized: bool = False
@@ -439,11 +466,17 @@ class SimpleAgent(BaseAgent):
     """Explicit opt-in alternative to APIAgent, consuming ``messages: delta``.
 
     ``simple_agent_config`` accepts ``context`` (SimpleRuntimeConfig fields),
-    ``tools`` (``enabled``, ``workspace_parent``, ``limits``), and
+    ``tools`` (``enabled``, ``workspace_parent``, ``limits``, optional ``command``), and
     ``output_token_parameter`` (``max_completion_tokens`` or ``max_tokens``).
+    For native OpenAI, ``api`` selects Chat Completions (default), ``responses``
+    or ``responses_websocket``. ``cache_diagnostics`` records API cache metrics.
+    On supported native Responses models, ``summary_prompt_cache: disabled``
+    skips prompt cache reads and writes for summaries only.
     ``backend: litellm`` opts into the optional SDK with a required qualified
     ``litellm.model`` and ``litellm.api`` (``chat_completions`` or ``responses``).
     An injected async ``model_backend`` is caller-owned and useful for tests.
+    Configure ``tools.command.profile`` or pass a trusted ``command_profile``
+    after opting in. Only a Python caller may inject an executor backend.
     """
     def __init__(
         self, name: str = "SimpleAgent", api_key: Optional[str] = None,
@@ -454,13 +487,15 @@ class SimpleAgent(BaseAgent):
         max_completion_tokens: Optional[int] = 30000, *,
         simple_agent_config: Optional[Mapping] = None, env_message_mode: str = "delta",
         model_backend: Any = None, tool_setup: Any = None, codex_bin: Optional[str] = None,
+        command_profile: CommandProfile | None = None,
     ) -> None:
         super().__init__(name)
         if env_message_mode != "delta":
             raise ValueError("SimpleAgent requires append-only env messages with return_mode: delta")
         self.env_message_mode = env_message_mode
         config = _mapping(simple_agent_config, "simple_agent")
-        unknown = set(config) - {"context", "tools", "output_token_parameter", "tool_choice", "backend", "litellm"}
+        unknown = set(config) - {"context", "tools", "output_token_parameter", "tool_choice", "backend", "litellm",
+                                 "api", "cache_diagnostics", "summary_prompt_cache"}
         if unknown:
             raise ValueError("unknown simple_agent settings: " + ", ".join(sorted(unknown)))
         self.backend = config.get("backend", "native")
@@ -474,7 +509,7 @@ class SimpleAgent(BaseAgent):
             raise ValueError("simple_agent.litellm requires backend: litellm")
         self.context_config = SimpleRuntimeConfig(**_mapping(config.get("context"), "simple_agent.context"))
         self.tools_config = _mapping(config.get("tools"), "simple_agent.tools")
-        unknown_tools = set(self.tools_config) - {"enabled", "workspace_parent", "limits"}
+        unknown_tools = set(self.tools_config) - {"enabled", "workspace_parent", "limits", "command"}
         if unknown_tools:
             raise ValueError("unknown simple_agent.tools settings: " + ", ".join(sorted(unknown_tools)))
         self.tools_enabled = self.tools_config.get("enabled", False)
@@ -482,6 +517,22 @@ class SimpleAgent(BaseAgent):
             raise ValueError("simple_agent.tools.enabled must be boolean")
         if self.tools_enabled and not self.tools_config.get("workspace_parent"):
             raise ValueError("enabled simple_agent tools require workspace_parent")
+        self.command_config = None
+        if "command" in self.tools_config:
+            from .command import CommandConfig
+            command = CommandConfig.from_mapping(self.tools_config["command"])
+            if command.enabled:
+                self.command_config = command
+        if command_profile is not None:
+            from .command import CommandProfile
+            if not isinstance(command_profile, CommandProfile):
+                raise ValueError("command_profile must be a CommandProfile instance")
+            if self.command_config is None:
+                raise ValueError("A CommandProfile requires explicit simple_agent.tools.command opt-in")
+            if self.command_config.profile is not None:
+                raise ValueError("Choose either tools.command.profile or the command_profile argument")
+            self.command_config = replace(self.command_config, profile=command_profile)
+        self._command_profile = self.command_config.profile if self.command_config else None
         self.tool_limits = ToolLimits(**{"max_records": 512,
             **_mapping(self.tools_config.get("limits"), "simple_agent.tools.limits")})
         self.output_token_parameter = config.get("output_token_parameter", "max_completion_tokens")
@@ -490,11 +541,17 @@ class SimpleAgent(BaseAgent):
         self.tool_choice = config.get("tool_choice", "required")
         if self.tool_choice not in ("required", "auto"):
             raise ValueError("simple_agent.tool_choice must be required or auto")
-        if self.backend == "litellm":
+        self.provider = str(provider or "auto").strip().lower()
+        self.api, self.cache_diagnostics = api_options(config, provider=self.provider, model=model, thinking=thinking)
+        self.summary_prompt_cache = summary_cache_option(config, api=self.api)
+        if self.summary_prompt_cache == "disabled" and model_backend is not None:
+            raise ValueError("simple_agent.summary_prompt_cache cannot disable caching on an injected model_backend")
+        if self.api != "chat_completions":
+            self.base_url = str(base_url or "").strip() or OPENAI_BASE_URL
+        elif self.backend == "litellm":
             self.base_url = (str(base_url).strip() or None) if base_url is not None else None
         else:
             self.base_url = str(base_url or "https://dashscope.aliyuncs.com/compatible-mode/v1")
-        self.provider = str(provider or "auto").strip().lower()
         if self.backend == "litellm" and self.provider == "codex":
             raise ValueError("simple_agent.backend: litellm cannot be combined with provider: codex")
         self.model = str(model or ("gpt-6.1-sol" if self.provider == "codex" else "qwen3-vl-plus"))
@@ -509,7 +566,11 @@ class SimpleAgent(BaseAgent):
         if self.backend == "litellm" and thinking is not None:
             raise ValueError("LiteLLM backend uses reasoning_effort; thinking must be null")
         self.thinking_type = APIAgent._normalize_thinking_type(thinking)
-        self.reasoning_effort = APIAgent._normalize_reasoning_effort(reasoning_effort)
+        if self.provider == "codex":
+            from ..codex_agent import normalize_codex_reasoning_effort
+            self.reasoning_effort = normalize_codex_reasoning_effort(reasoning_effort)
+        else:
+            self.reasoning_effort = APIAgent._normalize_reasoning_effort(reasoning_effort)
         if self.provider == "codex" and self.reasoning_effort is None:
             self.reasoning_effort = "medium"
         self.max_completion_tokens = APIAgent._normalize_max_completion_tokens(max_completion_tokens)
@@ -519,7 +580,7 @@ class SimpleAgent(BaseAgent):
         parameter_source.client = SimpleNamespace(provider=self.provider, base_url_host=(urlparse(self.base_url).hostname or "").lower())
         parameter_source.thinking_type = self.thinking_type
         parameter_source.reasoning_effort = self.reasoning_effort
-        if self.backend == "litellm":
+        if self.backend == "litellm" or self.api != "chat_completions":
             self.extra_body, self._request_reasoning_effort = {}, self.reasoning_effort
         elif self.provider == "codex":
             if self.thinking_type is not None:
@@ -527,7 +588,12 @@ class SimpleAgent(BaseAgent):
             self.extra_body, self._request_reasoning_effort = {}, None
         else:
             self.extra_body, self._request_reasoning_effort = parameter_source._request_parameters()
-        self._api_key = api_key if self.backend == "litellm" else (api_key or os.getenv("OPENROUTER_API_KEY") or os.getenv("DASHSCOPE_API_KEY") or os.getenv("OPENAI_API_KEY"))
+        if self.api != "chat_completions":
+            self._api_key = api_key or os.getenv("OPENAI_API_KEY")
+        elif self.backend == "litellm":
+            self._api_key = api_key
+        else:
+            self._api_key = api_key or os.getenv("OPENROUTER_API_KEY") or os.getenv("DASHSCOPE_API_KEY") or os.getenv("OPENAI_API_KEY")
         if model_backend is not None and not callable(getattr(model_backend, "complete", None)):
             raise TypeError("model_backend must expose async complete")
         if tool_setup is not None and not callable(tool_setup):
@@ -541,43 +607,93 @@ class SimpleAgent(BaseAgent):
         self._run_id = uuid.uuid4().hex
         self._case_id = uuid.uuid4().hex
         self._states: dict[Any, _AgentState] = {}
-        self._alternate_submission: AlternateSubmission | None = None
+        self._choices: tuple[AlternateSubmission, ...] = ()
+        self._application_root: Path | None = None
+        self._application_env: dict[str, str] = {}
+        self._review_only = False
         self._transition_tools_enabled = False
         self._realtime_transitions = False
         self._pending_transitions: dict[int, _TransitionRecord] = {}
         self._terminal_transitions: dict[int, _TransitionRecord] = {}
         self.last_trace_by_agent: dict = {}
 
+    @property
+    def _native_submission(self) -> bool:
+        return self.tools_enabled or self._tool_setup is not None or bool(self._choices) or self.command_config is not None
+
+    @property
+    def command_workspace_parent(self) -> Path | None:
+        """Parent for private, automatically cleaned command or application directories."""
+        return self._command_profile.workspace_parent if self._command_profile else None
+
+    @property
+    def command_python_executable(self) -> Path | None:
+        """Explicit operator selection for commands, independent of the model runtime."""
+        return self._command_profile.python_executable if self._command_profile else None
+
+    @property
+    def _command_root(self) -> Path | None:
+        return self._application_root or (self._command_profile.workspace if self._command_profile else None)
+
+    @property
+    def _application_bases(self) -> tuple[str, ...]:
+        return tuple(name for name in self._application_env if name.startswith("AGENTARK_PYTHON_"))
+
     def _state(self, agent_idx: Any) -> _AgentState:
-        if self._closed:
-            raise RuntimeError("SimpleAgent is closed")
-        if agent_idx not in self._states:
-            directory = workspace = registry = None
+        if agent_idx in self._states:
+            return self._states[agent_idx]
+        if self._closed or self._review_only:
+            raise RuntimeError("SimpleAgent is closed to new decisions")
+        if self._command_root is not None and self._states:
+            raise AgentReuseError("An application workspace belongs to a single agent")
+        with ExitStack() as resources:
+            directory = workspace = registry = commands = command_scope = None
+            limits = self.tool_limits
+            if self.command_config is not None and self.timeout_s is not None:
+                limits = replace(limits, timeout_seconds=min(limits.timeout_seconds, self.timeout_s))
             if self.tools_enabled:
                 parent = Path(self.tools_config["workspace_parent"])
                 parent.mkdir(parents=True, exist_ok=True)
                 directory = TemporaryDirectory(prefix="agentark-simple-case-", dir=parent)
-                workspace = FileWorkspace(directory.name, limits=self.tool_limits,
+                resources.callback(directory.cleanup)
+                workspace = FileWorkspace(directory.name, limits=limits,
                                           transition_tools=self._transition_tools_enabled,
                                           realtime_transitions=self._realtime_transitions)
                 registry = workspace
-            elif self._tool_setup is not None or self._alternate_submission is not None:
-                registry = ToolRegistry(limits=self.tool_limits)
-            native = registry is not None
-            try:
-                if native:
-                    # Reserve before any caller-owned tool registration.
-                    register_submission(registry, self._alternate_submission)
-                if self._tool_setup is not None:
-                    self._tool_setup(registry)
-            except BaseException:
-                if directory is not None:
-                    directory.cleanup()
-                raise
-            traced = _TracedModel(self._backend, native_submission=native, config=self.context_config,
-                                  tool_choice=self.tool_choice, alternate_submission=self._alternate_submission)
+            elif self._native_submission:
+                registry = ToolRegistry(limits=limits)
+            if registry is not None:
+                register_submission(registry, self._choices)
+            if self.command_config is not None:
+                from .command import CommandWorkspace
+                # Keep file-tool records and the writable command directory separate.
+                root = self._command_root
+                if root is None:
+                    root = Path(resources.enter_context(TemporaryDirectory(
+                        prefix="simple-command-", dir=self.command_workspace_parent)))
+                command_scope = resources.enter_context(ExitStack())
+                command = self.command_config
+                if command.profile is not None and self._application_env:
+                    # Collision checks precede binding the application workspace.
+                    env = {**command.profile.env, **self._application_env}
+                    command = replace(command, profile=replace(command.profile, env=env))
+                commands = command_scope.enter_context(CommandWorkspace(
+                    root, command, env=self._application_env if command.profile is None else None))
+                commands.register(registry, application_bases=self._application_bases)
+            if self._tool_setup is not None:
+                self._tool_setup(registry)
+            backend = self._backend
+            if self._owns_backend and self.api == "responses_websocket":
+                # The owner-level HTTP backend remains stateless for review.
+                # One action connection belongs to exactly one case and seat.
+                backend = ResponsesModel(self, websocket=True)
+                resources.callback(lambda: self._loop.run(backend.close()) if self._loop is not None else None)
+            traced = _TracedModel(backend, native_submission=registry is not None, config=self.context_config,
+                                  tool_choice=self.tool_choice, choices=self._choices,
+                                  cache_diagnostics=self.cache_diagnostics)
             self._states[agent_idx] = _AgentState(
-                SimpleRuntime(traced, self.context_config, tools=registry), traced, workspace, directory)
+                SimpleRuntime(traced, self.context_config, tools=registry), traced, workspace, directory,
+                commands=commands, command_scope=command_scope, resources=resources.pop_all())
         return self._states[agent_idx]
 
     def _image(self, url: str) -> ImagePart:
@@ -628,6 +744,36 @@ class SimpleAgent(BaseAgent):
             result.append(Message(role, tuple(parts) or (TextPart(""),)))
         return tuple(result)
 
+    def _native_pin(self, message: Message) -> Message:
+        return adapt_native_environment_pin(message, application_tools=self.command_config is not None or len(self._choices) > 1)
+
+    def _native_instructions(self) -> str:
+        instructions = native_choice_instructions(self._choices)
+        if self._command_profile is not None:
+            return instructions + (
+                "\n\nUse exec_command for workspace commands, write_stdin to send input or poll, "
+                "cancel_command to stop a command, and view_workspace_image for images. "
+                "Finish host calls before the final selection. "
+                + self._command_profile.instructions(application_bases=self._application_bases)
+            )
+        if self.command_config is not None:
+            instructions += (
+                "\n\nUse the declared exec_command host tool in the private workspace to write and test "
+                "programs. Use write_stdin to poll a running command, cancel_command to stop it, and "
+                "view_workspace_image for workspace images. Finish host calls before making a final "
+                "selection. Work only with your own files and supplied observations. Never inspect other "
+                "directories, task source, hidden state, credentials, processes or network resources. "
+                "These restrictions apply to your programs too. "
+            )
+            if self._application_env:
+                instructions += (
+                    "Use only the explicitly approved Python variables for interpreter selection. "
+                    "Install packages only from the local wheelhouse into your own workspace venv."
+                )
+            else:
+                instructions += "Use installed dependencies only. Do not inspect environment variables."
+        return instructions
+
     def _prepare(self, agent_idx: Any, obs_dict: Any, *, preview: bool = False) -> tuple[_AgentState, AgentRequest, tuple[Message, ...], int, tuple[Message, ...]]:
         messages = self._messages(obs_dict)
         if self._closed:
@@ -640,13 +786,10 @@ class SimpleAgent(BaseAgent):
         env_pins = tuple(message for message in messages if message.role in ("system", "developer"))
         dynamic = tuple(message for message in messages if message.role not in ("system", "developer"))
         if not state.initialized:
-            native = self.tools_enabled or self._tool_setup is not None or self._alternate_submission is not None
-            if native:
-                instructions = (self._alternate_submission.native_instructions()
-                                if self._alternate_submission is not None else NATIVE_INSTRUCTIONS)
-                pins = (Message.text("system", instructions),) + tuple(
+            if self._native_submission:
+                pins = (Message.text("system", self._native_instructions()),) + tuple(
                     Message("developer", (TextPart("Environment task instructions (task rules and available actions):\n"),)
-                            + adapt_native_environment_pin(message).parts)
+                            + self._native_pin(message).parts)
                     for message in env_pins)
             else:
                 pins = env_pins + (Message.text("developer", _INSTRUCTIONS),)
@@ -681,6 +824,8 @@ class SimpleAgent(BaseAgent):
             dynamic = dynamic[1:]
         if not dynamic:
             raise ValueError("delta must contain a new visible observation or result")
+        if not state.initialized:
+            dynamic = tuple(Message.text("user", c.objective) for c in self._choices if c.objective) + dynamic
         attempt = state.attempt
         for message in dynamic:
             if message.role == "user":
@@ -706,18 +851,74 @@ class SimpleAgent(BaseAgent):
                     continue
                 state, request, dynamic, _, _ = self._prepare(agent_idx, obs_dict, preview=True)
                 pins = tuple(message for message in request.messages if message.role in ("system", "developer"))
-                previous = tuple(message for message in state.runtime.working_snapshot if message.role not in ("system", "developer"))
-                out[agent_idx] = chat_messages(pins + request.decision_messages + previous + dynamic)
+                # Only the stable leading instructions are already in pins.
+                # Preserve any interleaved developer snapshots in working history.
+                previous = state.runtime.working_snapshot[len(state.pins):]
+                if self.context_config.decision_context_policy == "pinned_v1":
+                    pins += request.decision_messages
+                out[agent_idx] = chat_messages(pins + previous + dynamic + state.runtime.decision_context_tail(request))
             return out
+
+    def enable_application_choices(self, choices) -> None:
+        """Register case-scoped final declarations before any agent has started."""
+        with self._lock:
+            if self._states or self._closed or self._choices:
+                raise AgentReuseError("enable an alternate submission before the first decision")
+            declarations = tuple(AlternateSubmission.from_choice(c) for c in choices)
+            names = {c.spec.name for c in declarations}
+            if not declarations or len(names) != len(declarations) or SUBMISSION_NAME in names:
+                raise ValueError("alternate action tools must have distinct names")
+            self._choices = declarations
 
     def enable_alternate_submission(self, submission: AlternateSubmission) -> None:
         """Select an alternate final-action tool for the next live case."""
+        self.enable_application_choices((submission,))
+
+    @contextmanager
+    def application_workspace(self, root: Path, *, base_executables=()):
+        """Bind the caller's case directory only for an explicitly enabled command profile."""
         with self._lock:
-            if self._states or self._closed or self._alternate_submission is not None:
-                raise AgentReuseError("enable an alternate submission before the first decision")
-            if submission.spec.name == SUBMISSION_NAME:
-                raise ValueError("alternate action tool must have a distinct name")
-            self._alternate_submission = submission
+            if self.command_config is None:
+                raise ValueError("Application workspace requires explicit simple_agent.tools.command opt-in")
+            if self._command_profile is not None and self._command_profile.workspace is not None:
+                raise ValueError("Application workspace cannot override a fixed command profile workspace")
+            if self._states or self._closed or self._application_root is not None or not self._choices:
+                raise AgentReuseError("bind an application workspace after registration and before the first decision")
+            application_root = Path(root).resolve(strict=True)
+            application_env = {}
+            if base_executables:
+                application_env = {f"AGENTARK_PYTHON_{i}": str(path) for i, path in enumerate(base_executables, 1)}
+                application_env["PIP_FIND_LINKS"] = (application_root / "wheelhouse").as_uri()
+                if self._command_profile is None:
+                    application_env["PIP_REQUIRE_VIRTUALENV"] = "1"
+                elif self._command_profile.package_policy == "online":
+                    raise ValueError("The offline application wheelhouse cannot use package_policy=online")
+                elif any(key.upper() in application_env for key in self._command_profile.env):
+                    raise ValueError("Command profile cannot override application environment variables")
+            self._application_root = application_root
+            self._application_env = application_env
+        try:
+            yield
+        finally:
+            with self._lock:
+                if self._application_root is not None and self._transition_tools_enabled and self._states:
+                    # Feedback still needs the immutable observation records, never the command directory.
+                    self._review_only = True
+                    self._application_root = None
+                    self._application_env = {}
+                    for state in self._states.values():
+                        state.command_scope.close()
+                        state.commands = None
+                        state.runtime.tools.cancel_commands = None
+                elif self._application_root is not None:
+                    self.reset()
+
+    def cancel_commands(self) -> None:
+        """End live sessions at attempt boundaries without discarding case files."""
+        with self._lock, ExitStack() as cleanup:
+            for state in reversed(self._states.values()):
+                if state.commands is not None:
+                    cleanup.callback(state.commands.cancel_all)
 
     def enable_transition_tools(self, *, realtime: bool = False) -> None:
         """Enable batch process-frame tools before an on-demand case's first decision."""
@@ -837,8 +1038,8 @@ class SimpleAgent(BaseAgent):
         image_count = 0
         extensions = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif"}
         for message in messages:
-            if self.tools_enabled or self._tool_setup is not None or self._alternate_submission is not None:
-                message = adapt_native_environment_pin(message)
+            if self._native_submission:
+                message = self._native_pin(message)
             parts = []
             for part in message.parts:
                 if isinstance(part, TextPart):
@@ -894,10 +1095,26 @@ class SimpleAgent(BaseAgent):
                 "tool_choice": self.tool_choice,
                 "env_message_mode": "delta", "sdk_max_retries": self.max_retries,
                 "custom_tools": self._tool_setup is not None, "tools_enabled": self.tools_enabled,
-                "native_action_submission": (self.tools_enabled or self._tool_setup is not None
-                                             or self._alternate_submission is not None)}
+                "native_action_submission": self._native_submission}
+        # Keep the historical trace shape when the new policies are inactive.
+        context = summary["context"]
+        if context.get("decision_context_policy") == "pinned_v1":
+            context.pop("decision_context_policy")
+        if context.get("context_budget_policy") == "legacy_v1":
+            context.pop("context_budget_policy")
+        if self.command_config is not None:
+            summary["tools"]["command"] = self.command_config.summary()
+            if self.provider == "codex":
+                from .codex_model import COMMAND_TRANSPORT_VERSION
+                summary["codex_command_transport_version"] = COMMAND_TRANSPORT_VERSION
         if self.backend == "litellm":
             summary.update({"backend": "litellm", "litellm": dict(self.litellm_config)})
+        if self.api != "chat_completions":
+            summary.update(api=self.api, cache_diagnostics=self.cache_diagnostics)
+            if self.summary_prompt_cache != "default":
+                summary["summary_prompt_cache"] = self.summary_prompt_cache
+        elif self.cache_diagnostics:
+            summary["cache_diagnostics"] = True
         return summary
 
     def _trace(self, state: _AgentState, archive_start: int, *, final=None, action=None, error=None, extra_events=()) -> dict:
@@ -927,12 +1144,30 @@ class SimpleAgent(BaseAgent):
                             "summary_calls": sum(call["purpose"] == "summary" for call in state.model.calls),
                             "action": _total_usage(action_usages), "summary": _total_usage(summary_usages)},
             "simple_agent": {**self.configuration_summary(), "turn": state.turn, "attempt": state.attempt}}
+        if self.cache_diagnostics:
+            trace["agent_usage"]["cache"] = cache_totals(state.model.calls)
         if error is not None:
             trace["error_type"] = type(error).__name__
         return trace
 
-    def forward_with_trace(self, obs: dict) -> tuple[dict, dict]:
+    @contextmanager
+    def _decision_scope(self):
         with self._lock:
+            try:
+                yield
+            except BaseException:
+                if self.command_config is not None:
+                    self.cancel_commands()
+                raise
+
+    def forward_with_trace(self, obs: dict) -> tuple[dict, dict]:
+        with self._decision_scope():
+            if self._review_only:
+                raise AgentReuseError("Reset after application workspace cleanup before another decision")
+            if self._command_root is not None and sum(
+                not (isinstance(value, dict) and value.get("skip_infer")) for value in (obs or {}).values()
+            ) > 1:
+                raise AgentReuseError("An application workspace belongs to a single agent")
             responses, traces = {}, {}
             self.last_trace_by_agent = traces
             for agent_idx, obs_dict in (obs or {}).items():
@@ -963,7 +1198,9 @@ class SimpleAgent(BaseAgent):
                 except Exception as exc:
                     traces[agent_idx] = self._trace(state, archive_start, error=exc)
                     raise
-                action = APIAgent._extract_action(result.text)
+                selection_event = next((e for e in reversed(state.model.events) if "selection" in e), None)
+                action = (selection_event["translated_action"] if selection_event is not None
+                          else APIAgent._extract_action(result.text))
                 state.last_final = result.text
                 try:
                     provider_final = state.model.calls[-1].get("completion", result.text) if state.model.events else result.text
@@ -975,9 +1212,10 @@ class SimpleAgent(BaseAgent):
                 state.last_identity = request.identity
                 traces[agent_idx] = self._trace(state, archive_start, final=result.text, action=action, extra_events=(snapshot_event,))
                 responses[agent_idx] = {"action": action, "assistant": result.text}
-                selection = next((event["selection"] for event in reversed(state.model.events) if "selection" in event), None)
-                if selection is not None:
-                    responses[agent_idx]["action_selection"] = selection
+                if selection_event is not None:
+                    responses[agent_idx]["action_selection"] = selection_event["selection"]
+                    if action is None:
+                        responses[agent_idx]["assistant"] = provider_final
             return responses, traces
 
     def forward_with_details(self, obs: dict) -> dict:
@@ -1017,7 +1255,7 @@ class SimpleAgent(BaseAgent):
                 "There is no action or reset tool. Read the motion if it helps explain the result, "
                 "and distinguish observed evidence from any inference."
             ))
-            recent = state.runtime.working_snapshot
+            recent = state.runtime.review_snapshot
             ending = terminal
             if transition is not None:
                 ending += (transition.index,)
@@ -1076,19 +1314,23 @@ class SimpleAgent(BaseAgent):
 
     def reset(self, obs: Any = None) -> None:
         """Start a fresh case; no observation is consumed until forward()."""
-        with self._lock:
+        with self._lock, ExitStack() as cleanup:
             if self._closed:
                 # Serial evaluation closes each case but reuses its agent
                 # factory object. Explicit reset starts a new owned client/loop.
                 self._closed = False
                 if self._owns_backend:
                     self._backend = self._new_backend()
-            for state in self._states.values():
-                state.runtime.close()
-                if state.directory is not None:
-                    state.directory.cleanup()
+            # Unwind every state even when one injected backend cannot cancel.
+            # Runtime cancellation precedes release of that state's resources.
+            for state in reversed(self._states.values()):
+                cleanup.callback(state.resources.close)
+                cleanup.callback(state.runtime.close)
             self._states.clear()
-            self._alternate_submission = None
+            self._choices = ()
+            self._application_root = None
+            self._application_env = {}
+            self._review_only = False
             self._transition_tools_enabled = False
             self._realtime_transitions = False
             self._pending_transitions.clear()
@@ -1100,23 +1342,26 @@ class SimpleAgent(BaseAgent):
         with self._lock:
             if self._closed:
                 return
-            self.reset()
-            if self._loop is not None:
-                try:
-                    if self._owns_backend:
-                        self._loop.run(self._backend.close())
-                finally:
-                    self._loop.close()
-                    self._loop = None
-                    self._closed = True
-            self._closed = True
+            try:
+                with ExitStack() as cleanup:
+                    if self._loop is not None:
+                        cleanup.callback(self._loop.close)
+                        if self._owns_backend:
+                            cleanup.callback(lambda: self._loop.run(self._backend.close()))
+                    self.reset()
+            finally:
+                self._loop = None
+                self._closed = True
 
     def _new_backend(self):
+        if self.api != "chat_completions":
+            return ResponsesModel(self)
         if self.backend == "litellm":
             from .litellm_model import LiteLLMModel
             return LiteLLMModel(self)
         if self.provider == "codex":
             from .codex_model import CodexModel
             return CodexModel(model=self.model, reasoning_effort=self.reasoning_effort or "medium",
-                              timeout_s=self.timeout_s, codex_bin=self.codex_bin)
+                              timeout_s=self.timeout_s, codex_bin=self.codex_bin,
+                              command_tools=self.command_config is not None)
         return _OpenAIModel(self)

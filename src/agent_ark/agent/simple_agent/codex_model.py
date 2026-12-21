@@ -19,11 +19,13 @@ from tempfile import TemporaryDirectory
 from typing import Any, Mapping
 
 from .encoding import tool_declarations
-from .models import ModelResponseError, SummaryResponseError
+from .models import ModelResponseError, SubmissionResponseError, SummaryResponseError
 from .types import ImagePart, ModelCompletion, ModelRequest, ModelUsage, TextPart, ToolCall
 
 
 _CALL_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
+COMMAND_TRANSPORT_VERSION = 3
+_COMMAND_TEXT = {"exec_command": "cmd", "write_stdin": "chars"}
 _ALLOWED_ITEMS = frozenset({"userMessage", "agentMessage", "reasoning"})
 _MAX_SDK_ERROR_EVENTS = 8
 _SDK_IMPORT_ERROR = "provider: codex requires optional openai-codex; install the project's codex extra"
@@ -70,7 +72,7 @@ def _jsonable(value: Any):
     raise ModelResponseError("Codex SDK returned an unsupported audit value")
 
 
-def _strict_json(text: str):
+def _strict_json(text: str, *, strict=True):
     def pairs(items):
         result = {}
         for key, value in items:
@@ -92,9 +94,43 @@ def _strict_json(text: str):
             for item in value:
                 finite(item)
 
-    result = json.loads(text, object_pairs_hook=pairs, parse_constant=bad_constant)
+    result = json.loads(text, strict=strict, object_pairs_hook=pairs, parse_constant=bad_constant)
     finite(result)
     return result
+
+
+def _command_arguments(text, tool):
+    """Recover only literal line breaks or tabs in a declared command's text field."""
+    from .tools import _schema
+
+    if len(text.encode("utf-8")) > 131072:
+        raise ValueError("oversized tool arguments")
+    field = _COMMAND_TEXT[tool.name]
+    args = _strict_json(text, strict=False)
+    fields = ({"cmd": str, "workdir": str, "yield_time_ms": int} if field == "cmd" else
+              {"chars": str, "session_id": str, "eof": bool, "yield_time_ms": int})
+    if (type(args) is not dict or type(args.get(field)) is not str
+            or any(type(value) is not fields.get(key) for key, value in args.items())
+            or not any(ch in args[field] for ch in "\r\n\t")
+            or not _schema(tool.schema, args)):
+        raise ValueError("invalid command arguments")
+    for key, value in args.items():
+        if isinstance(value, str):
+            allowed = "\r\n\t" if key == field else ""
+            if any((ord(ch) < 32 or 127 <= ord(ch) <= 159) and ch not in allowed for ch in value):
+                raise ValueError("invalid command control character")
+    return json.dumps(args, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+
+
+def _tool_arguments(text, command_tool):
+    try:
+        if type(_strict_json(text)) is not dict:
+            raise ValueError("invalid tool arguments")
+    except json.JSONDecodeError as exc:
+        if command_tool is None or not exc.msg.startswith("Invalid control character"):
+            raise
+        return _command_arguments(text, command_tool)
+    return text
 
 
 class CodexModel:
@@ -106,7 +142,11 @@ class CodexModel:
     """
 
     def __init__(self, *, model: str = "gpt-6.1-sol", reasoning_effort: str = "medium",
-                 timeout_s: float | None = 600.0, codex_bin: str | None = None) -> None:
+                 timeout_s: float | None = 600.0, codex_bin: str | None = None,
+                 command_tools: bool = False) -> None:
+        if type(command_tools) is not bool:
+            raise ValueError("command_tools must be a boolean")
+        self.command_tools = command_tools
         self.model = model
         self.reasoning_effort = reasoning_effort
         self.timeout_s = timeout_s
@@ -156,7 +196,7 @@ class CodexModel:
                                 "name": name_schema, "arguments_json": {"type": "string"}}}}}}
 
     @staticmethod
-    def _input_items(request: ModelRequest) -> list[dict]:
+    def _input_items(request: ModelRequest, *, command_tools=False) -> list[dict]:
         """One neutral encoder for both the SDK turn and its audit record."""
         transport = (
             "You are a stateless model component inside SimpleAgent. The supplied message roles "
@@ -178,6 +218,12 @@ class CodexModel:
             "output tokens; this is a requested budget, not a provider hard cap.\n"
             "Declared runtime tools: " + json.dumps(tool_declarations(request.tools), ensure_ascii=False)
         )
+        if command_tools and any(tool.name in _COMMAND_TEXT for tool in request.tools):
+            transport += (
+                "\nFor multiline cmd or chars, JSON-encode the arguments object first, then encode "
+                r"that string again for arguments_json. A line break must appear as \\n in the outer "
+                r'JSON, for example "arguments_json":"{\"cmd\":\"echo one\\necho two\"}".'
+            )
         inputs = [{"type": "text", "text": transport}]
         for message_index, message in enumerate(request.messages):
             label = {"message_index": message_index, "role": message.role}
@@ -198,10 +244,10 @@ class CodexModel:
         return inputs
 
     @staticmethod
-    def _inputs(request: ModelRequest, sdk) -> list:
+    def _inputs(request: ModelRequest, sdk, *, command_tools=False) -> list:
         return [sdk.TextInput(text=item["text"]) if item["type"] == "text"
                 else sdk.ImageInput(url=item["url"])
-                for item in CodexModel._input_items(request)]
+                for item in CodexModel._input_items(request, command_tools=command_tools)]
 
     def request_transport(self, request: ModelRequest) -> dict:
         """Exact application-authored turn input, excluding SDK internals.
@@ -211,7 +257,7 @@ class CodexModel:
         temporary host paths.
         """
         return {"transport": "codex_sdk_structured_json", "boundary": "sdk_turn_input",
-                "inputs": self._input_items(request), "output_schema": self._schema(request),
+                "inputs": self._input_items(request, command_tools=self.command_tools), "output_schema": self._schema(request),
                 "effort": self.reasoning_effort, "thread_base_instructions": "",
                 "thread_developer_instructions": "", "ephemeral": True,
                 "sdk_added_context": "not_exposed_by_sdk"}
@@ -393,7 +439,8 @@ class CodexModel:
                 self.last_response_metadata["sdk_thread_id"] = thread.id
                 # Exactly one turn start; SDK connection retries remain inside
                 # that turn. Never resume, steer, compact, or reissue the request.
-                turn_start = asyncio.create_task(thread.turn(self._inputs(request, sdk), effort=self.reasoning_effort,
+                inputs = self._inputs(request, sdk, command_tools=self.command_tools)
+                turn_start = asyncio.create_task(thread.turn(inputs, effort=self.reasoning_effort,
                                                              output_schema=self._schema(request)))
                 self.last_response_metadata.update(sdk_turn_start_requests=1, sdk_turn_starts=None)
                 turn = await asyncio.shield(turn_start)
@@ -627,20 +674,48 @@ class CodexModel:
                 or len(value["tool_calls"]) > 32):
                 raise ValueError("invalid envelope")
             calls = []
-            declared = {tool.name for tool in request.tools}
+            originals = []
+            recovered = []
+            rejected = []
+            declared = {tool.name: tool for tool in request.tools}
             for call in value["tool_calls"]:
                 if (type(call) is not dict or set(call) != {"id", "name", "arguments_json"}
                     or not isinstance(call["id"], str) or not _CALL_ID.fullmatch(call["id"])
                     or not isinstance(call["name"], str) or call["name"] not in declared
-                    or not isinstance(call["arguments_json"], str)
-                    or type(_strict_json(call["arguments_json"])) is not dict):
+                    or not isinstance(call["arguments_json"], str)):
                     raise ValueError("invalid declared tool call")
-                calls.append(ToolCall(call["id"], call["name"], call["arguments_json"]))
-            result = ModelCompletion(value["text"], counts, tuple(calls))
+                # Validate size and UTF-8 before treating inner JSON as correctable.
+                original = ToolCall(call["id"], call["name"], call["arguments_json"])
+                originals.append(original)
+                command = self.command_tools and original.name in _COMMAND_TEXT
+                try:
+                    arguments = _tool_arguments(original.arguments_json, declared[original.name] if command else None)
+                except UnicodeError:
+                    raise
+                except (ValueError, RecursionError):
+                    if not command:
+                        raise
+                    rejected.append({"call_id": original.call_id, "name": original.name})
+                    continue  # Validate every sibling before allowing a correction.
+                if arguments != original.arguments_json:
+                    recovered.append({"call_id": call["id"], "name": call["name"]})
+                    calls.append(ToolCall(original.call_id, original.name, arguments))
+                else:
+                    calls.append(original)
+            result = ModelCompletion(value["text"], counts, tuple(originals if rejected else calls))
+            if rejected:
+                result.text.encode("utf-8")
         except (ValueError, TypeError, RecursionError, UnicodeError):
             raise ModelResponseError("Codex SDK returned an invalid structured completion") from None
+        if rejected:
+            self.last_response_metadata.update(status="rejected", command_argument_rejections=rejected)
+            raise SubmissionResponseError(result,
+                "Invalid command arguments_json. Encode the arguments object as strict JSON, then "
+                "encode it as a string in the outer JSON. Escape backslashes, quotes and line breaks.")
         if request.purpose == "summary" and not result.text.strip():
             raise SummaryResponseError("empty_content", counts)
+        if recovered:
+            self.last_response_metadata["command_argument_recoveries"] = recovered
         self.last_response_metadata["status"] = "completed"
         return result
 

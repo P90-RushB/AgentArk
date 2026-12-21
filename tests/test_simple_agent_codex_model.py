@@ -191,6 +191,30 @@ def test_codex_selection_is_lazy_and_has_no_http_or_key_dependency(monkeypatch):
         agent.close()
 
 
+def test_standard_codex_evaluation_accepts_ultra_without_changing_backend():
+    runtime = build_model_runtimes([{
+        'agent_type': 'simple', 'provider': 'codex', 'model': 'gpt-6.3-astra',
+        'reasoning_effort': 'ULTRA',
+    }])[0]
+    agent = runtime['agent']
+    try:
+        assert runtime['model'] == 'gpt-6.3-astra'
+        assert runtime['reasoning_effort'] == agent.reasoning_effort == 'ultra'
+        assert isinstance(agent._backend, CodexModel)
+        assert agent._backend.reasoning_effort == 'ultra'
+    finally:
+        agent.close()
+
+
+def test_ultra_does_not_change_http_reasoning_effort_validation():
+    from agent_ark.agent.api_agent import APIAgent
+
+    with pytest.raises(ValueError, match='reasoning_effort'):
+        APIAgent._normalize_reasoning_effort('ultra')
+    with pytest.raises(ValueError, match='reasoning_effort'):
+        SimpleAgent(provider='openai', reasoning_effort='ultra')
+
+
 def test_each_request_gets_new_process_home_cwd_thread_and_complete_usage(fake_sdk):
     fake_sdk.scripts = [successful(envelope("first")), successful(envelope("second"), usage=False)]
     backend = CodexModel(codex_bin="selected-bin")
@@ -491,7 +515,7 @@ def test_fast_policy_sdk_selection_rejects_mixed_batch_and_does_not_leak_across_
         agent.close()
 
 
-@pytest.mark.parametrize("effort", [None, "high", "max"])
+@pytest.mark.parametrize("effort", [None, "high", "max", "ultra"])
 def test_codex_summary_preserves_action_effort_in_actual_turn_and_audit(fake_sdk, effort):
     fake_sdk.scripts = [successful(envelope("action")), successful(envelope("concise notes"))]
     agent = SimpleAgent(provider="codex", reasoning_effort=effort, max_completion_tokens=20480)

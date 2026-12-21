@@ -139,6 +139,39 @@ def test_omitted_simple_settings_equal_explicit_effective_defaults():
     assert build_evaluation_identity(minimal) == build_evaluation_identity(explicit)
 
 
+@pytest.mark.parametrize('provider,options,sdk07_hash', [
+    ('openai', {}, 'c40924bc6d79d09aaa5b0273935acce4cf0ea5697bed2bd4287fb44a7a76ed68'),
+    ('openai', {'api': 'responses'}, '33c1479ac947e163eb6c2181d3e5d3b7acb5bbc6e73e189f7ffe4b1e9ad34174'),
+    ('openai', {'api': 'responses_websocket'}, '999cc07e95bef0c62a8ee08b4671d69d5ab2935a490559ebf4f32feba42f89bf'),
+    ('openai', {'backend': 'litellm', 'litellm': {'model': 'openai/test-model'}},
+     '7d1ff62d4c27375a64ca118591498d33c43bfd1aec72d58bde0edeeafcb0e846'),
+    ('codex', {}, '0b64a319f3a1b3d0768d525ed0a703d6db309ec2eaf96efd8abb9d0dd099488a'),
+])
+def test_cache_optimization_policies_preserve_existing_identity(provider, options, sdk07_hash):
+    original = {'agent_type': 'simple', 'provider': provider, 'model': 'test-model',
+                'simple_agent': deepcopy(options)}
+    old = build_evaluation_identity(original)
+    assert old['config_sha256'] == sdk07_hash
+
+    explicit = deepcopy(original)
+    explicit['simple_agent']['context'] = {'decision_context_policy': 'pinned_v1',
+                                           'context_budget_policy': 'legacy_v1'}
+    explicit['simple_agent']['summary_prompt_cache'] = 'default'
+    assert build_evaluation_identity(explicit) == old
+
+    append = deepcopy(explicit)
+    append['simple_agent']['context']['decision_context_policy'] = 'append_v1'
+    separate = deepcopy(explicit)
+    separate['simple_agent']['context']['context_budget_policy'] = 'separate_native_v1'
+    assert len({old['config_sha256'], build_evaluation_identity(append)['config_sha256'],
+                build_evaluation_identity(separate)['config_sha256']}) == 3
+
+    if options.get('api') in ('responses', 'responses_websocket'):
+        no_summary_cache = deepcopy(explicit)
+        no_summary_cache['simple_agent']['summary_prompt_cache'] = 'disabled'
+        assert build_evaluation_identity(no_summary_cache) != old
+
+
 @pytest.mark.parametrize('config,old_hash', [
     ({'agent_type': 'simple', 'provider': 'openai', 'model': 'test-model'},
      'e57a2f3f5b16b81648ce586f423e2356f61f6ae3c798826094dfa06284ac9bc8'),

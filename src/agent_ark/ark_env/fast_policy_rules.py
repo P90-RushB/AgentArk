@@ -4,6 +4,7 @@ import ast
 import json
 import math
 import operator
+import os
 import queue
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from typing import Literal
 
 FastPolicyDecision = Literal["wait", "trigger", "finish"]
 FastPolicyScalar = int | float | bool | str | None
+VISION_METADATA = ("seq", "time_s", "skipped")
 
 _DECISIONS = frozenset(("wait", "trigger", "finish"))
 _RGB_NAMES = frozenset(("rgb_width", "rgb_height"))
@@ -44,6 +46,8 @@ _MAX_STRING_LENGTH = 128
 _MAX_NUMBER = (1 << 53) - 1
 _MAX_RGB_SIDE = 2048
 _MAX_RGB_PIXELS_READ = 4096
+_MAX_DETECTION_PIXELS = 2_097_152
+_MAX_DETECTION_RUNS = 16_384
 _MAX_REQUEST_BYTES = 98304
 _MAX_RESPONSE_BYTES = 1024
 
@@ -104,7 +108,7 @@ def _rule_error(message):
     return FastPolicyError("invalid_rule", message)
 
 
-def _parse_rule(source, sensor_names, allow_rgb):
+def _parse_rule(source, sensor_names, allow_rgb, *, vision_only=False):
     if not _source_size_is_valid(source):
         raise _rule_error("Rule source must be valid UTF-8 and fit within 4096 bytes.")
     try:
@@ -134,7 +138,7 @@ def _parse_rule(source, sensor_names, allow_rgb):
     ):
         raise _rule_error("Provide exactly one def on_sample(sample, state).")
 
-    validator = _RuleValidator(sensor_names, allow_rgb)
+    validator = _RuleValidator(sensor_names, allow_rgb, vision_only)
     if not validator.block(function.body):
         raise _rule_error("Every path must return 'wait', 'trigger', or 'finish'.")
     if validator.read_locals - validator.local_names:
@@ -145,9 +149,10 @@ def _parse_rule(source, sensor_names, allow_rgb):
 
 
 class _RuleValidator:
-    def __init__(self, sensor_names, allow_rgb):
+    def __init__(self, sensor_names, allow_rgb, vision_only):
         self.sensor_names = sensor_names
         self.allow_rgb = allow_rgb
+        self.vision_only = vision_only
         self.local_names = set()
         self.read_locals = set()
         self.state_keys = set()
@@ -169,7 +174,8 @@ class _RuleValidator:
                 always_returns = always_returns or (then_returns and else_returns)
             elif isinstance(node, ast.Assign) and len(node.targets) == 1:
                 target = node.targets[0]
-                if isinstance(target, ast.Name) and _valid_local(target.id):
+                if (isinstance(target, ast.Name) and _valid_local(target.id)
+                        and not (self.vision_only and target.id == "rgb_blob")):
                     self.local_names.add(target.id)
                 elif isinstance(target, ast.Subscript):
                     self.subscription(target, write=True)
@@ -230,8 +236,9 @@ class _RuleValidator:
             return
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             name = node.func.id
-            if name in _BUILTINS and (name == "abs" or self.allow_rgb):
-                if node.keywords or len(node.args) != _BUILTINS[name]:
+            arity = 11 if self.vision_only and name == "rgb_blob" else _BUILTINS.get(name)
+            if arity and (name == "abs" or self.allow_rgb):
+                if node.keywords or len(node.args) != arity:
                     raise _rule_error("Use the required positional arguments for policy functions.")
                 for arg in node.args:
                     self.expression(arg)
@@ -250,7 +257,7 @@ def _numeric(value):
 
 
 class _RuleEvaluation:
-    def __init__(self, sample, state, rgb):
+    def __init__(self, sample, state, rgb, detector=None):
         self.sample = sample
         self.state = state
         self.rgb = rgb
@@ -260,6 +267,9 @@ class _RuleEvaluation:
         }
         self.operations = _MAX_OPERATIONS
         self.remaining_pixels = _MAX_RGB_PIXELS_READ
+        self.detector = detector
+        self.blobs = {}
+        self.detection_pixels = _MAX_DETECTION_PIXELS
 
     def charge(self):
         self.operations -= 1
@@ -328,7 +338,24 @@ class _RuleEvaluation:
         if node.func.id == "pixel":
             x, y, channel = args
             return self.rgb_mean(x, y, 1, 1, channel)
+        if node.func.id == "rgb_blob":
+            return self.rgb_blob(*args)
         return self.rgb_mean(*args)
+
+    def rgb_blob(self, metric, x, y, width, height, *bounds):
+        if (self.rgb is None or self.detector is None or metric not in ("area", "cx", "cy", "count")
+                or any(type(v) is not int for v in (x, y, width, height, *bounds))
+                or min(x, y) < 0 or min(width, height) < 1
+                or x + width > self.rgb.width or y + height > self.rgb.height
+                or any(not 0 <= low <= high <= 255 for low, high in zip(bounds[:3], bounds[3:]))):
+            raise FastPolicyError("rule_error", "Invalid rgb_blob metric, rectangle or RGB range.")
+        key = (x, y, width, height, bounds)
+        if key not in self.blobs:
+            self.detection_pixels -= width * height
+            if self.detection_pixels < 0:
+                raise FastPolicyError("rule_error", "The rule exceeded its detection pixel budget.")
+            self.blobs[key] = self.detector.measure(self.rgb, x, y, width, height, bounds)
+        return self.blobs[key][metric]
 
     def rgb_mean(self, x, y, width, height, channel):
         if (
@@ -355,6 +382,90 @@ class _RuleEvaluation:
         return total / area
 
 
+def _largest_run_component(np, edges):
+    """Label horizontal runs by first pixel. Diagonal neighbours also touch."""
+    stride = edges.shape[1]
+    indexes = np.flatnonzero(edges)
+    starts, stops = indexes[::2], indexes[1::2]
+    parents = list(range(len(starts)))
+
+    def root(i):
+        while i != parents[i]:
+            parents[i] = parents[parents[i]]
+            i = parents[i]
+        return i
+
+    # One extra column between rows prevents wrap-around at the frame edges.
+    # Stops are exclusive. Sweep the preceding row once in raster order.
+    left, right = starts.tolist(), stops.tolist()
+    previous = 0
+    for i in range(len(parents)):
+        while right[previous] < left[i] - stride:
+            previous += 1
+        j = previous
+        while left[j] <= right[i] - stride:
+            a, b = root(i), root(j)
+            parents[max(a, b)] = min(a, b)
+            j += 1
+
+    labels = np.array([root(i) for i in range(len(parents))])
+    lengths = stops - starts
+    label = np.bincount(labels, weights=lengths).argmax()
+    selected = labels == label
+    sizes = lengths[selected]
+    rows, columns = np.divmod(starts[selected], stride)
+    area = int(sizes.sum())
+    cx = float(((columns + (sizes - 1) / 2) * sizes).sum() / area)
+    cy = float((rows * sizes).sum() / area)
+    return area, cx, cy
+
+
+class _BlobDetector:
+    """Trusted image operators only. No array or module enters the rule language."""
+
+    def __init__(self):
+        import numpy as np
+
+        try:
+            import cv2
+        except (ImportError, OSError):
+            cv2 = None
+        self.np = np
+        self.cv = cv2 if (hasattr(cv2, "connectedComponentsWithStatsWithAlgorithm")
+                          and hasattr(cv2, "CCL_SAUF")) else None
+
+    def measure(self, frame, x, y, width, height, bounds):
+        np, cv = self.np, self.cv
+        image = np.frombuffer(frame.data, dtype=np.uint8).reshape(frame.height, frame.width, 3)
+        roi = image[y:y + height, x:x + width]
+        if cv is not None:
+            mask = cv.inRange(roi, bounds[:3], bounds[3:])
+        else:
+            mask = np.ones((height, width), dtype=bool)
+            for channel in range(3):
+                mask &= roi[:, :, channel] >= bounds[channel]
+                mask &= roi[:, :, channel] <= bounds[channel + 3]
+        count = int(np.count_nonzero(mask))
+        if not count:
+            return {"count": 0, "area": 0, "cx": None, "cy": None}
+
+        # Bound component storage and work on noisy masks before labelling.
+        edges = np.empty((height, width + 1), dtype=bool)
+        edges[:, 0], edges[:, -1] = mask[:, 0], mask[:, -1]
+        np.not_equal(mask[:, :-1], mask[:, 1:], out=edges[:, 1:-1])
+        if np.count_nonzero(edges) > 2 * _MAX_DETECTION_RUNS:
+            raise FastPolicyError("rule_error", "Too many color runs. Use a smaller rectangle or narrower RGB range.")
+        if cv is None:
+            area, cx, cy = _largest_run_component(np, edges)
+        else:
+            # SAUF numbers labels in row-major order, including when areas tie.
+            _, _, stats, centers = cv.connectedComponentsWithStatsWithAlgorithm(mask, 8, cv.CV_32S, cv.CCL_SAUF)
+            label = 1 + stats[1:, cv.CC_STAT_AREA].argmax()
+            area = int(stats[label, cv.CC_STAT_AREA])
+            cx, cy = map(float, centers[label])
+        return {"count": count, "area": area, "cx": x + cx, "cy": y + cy}
+
+
 def _read_message(stream, limit):
     line = stream.readline(limit + 1)
     if not line or len(line) > limit or not line.endswith(b"\n"):
@@ -371,8 +482,19 @@ def _worker_main():
     sink = sys.stdout.buffer
     state = {}
     try:
-        rule, sensor_names, allow_rgb = _read_message(source, _MAX_REQUEST_BYTES)
-        statements = _parse_rule(rule, frozenset(sensor_names), allow_rgb)
+        rule, sensor_names, allow_rgb, vision_paths = _read_message(source, _MAX_REQUEST_BYTES)
+        statements = _parse_rule(rule, frozenset(sensor_names), allow_rgb, vision_only=vision_paths is not None)
+        detector = None
+        if vision_paths is not None and any(
+            isinstance(node, ast.Call) and node.func.id == "rgb_blob"
+            for statement in statements for node in ast.walk(statement)
+        ):
+            # -I -S skips site hooks, editable installs, user site and PYTHONPATH.
+            # Only use the host interpreter's install roots, never a model path.
+            sys.path.extend(vision_paths)
+            detector = _BlobDetector()
+            if detector.cv is not None:
+                detector.cv.setNumThreads(1)
         _write_message(sink, {"ready": True})
         sink.flush()
         while True:
@@ -382,7 +504,7 @@ def _worker_main():
                 if not allow_rgb or not (1 <= width <= _MAX_RGB_SIDE and 1 <= height <= _MAX_RGB_SIDE):
                     raise FastPolicyError("invalid_sample", "RGB is unavailable or oversized.")
                 rgb = FastPolicyRgbFrame(width, height, source.read(width * height * 3))
-            decision = _RuleEvaluation(sample, state, rgb).block(statements)
+            decision = _RuleEvaluation(sample, state, rgb, detector).block(statements)
             _write_message(sink, {"decision": decision})
             sink.flush()
     except EOFError:
@@ -397,14 +519,33 @@ def _worker_main():
     sink.flush()
 
 
+def _vision_worker_env():
+    """Don't pass model credentials or user-defined Python/native search paths."""
+    env = {
+        "PATH": os.defpath, "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
+    }
+    for name in ("TEMP", "TMP", "TMPDIR"):
+        if name in os.environ:
+            env[name] = os.environ[name]
+    if os.name == "nt":
+        system = os.environ["SystemRoot"]
+        prefix = Path(sys.prefix)
+        env.update(SystemRoot=system, WINDIR=system)
+        env["PATH"] = os.pathsep.join(map(str, (
+            prefix, prefix / "DLLs", prefix / "Library" / "bin", Path(system) / "System32", system,
+        )))
+    return env
+
+
 class FastPolicyWorker:
     """Keep a policy and its scalar state in a dedicated interpreter process.
 
     The rule can see only subscribed scalar values and optional RGB samples.
+    Vision-only rules require one packed image plus seq, time_s and skipped.
     The child sends a decision or a fixed diagnostic over a bounded pipe.
     """
 
-    def __init__(self, source, sensor_names=(), *, allow_rgb=False, startup_timeout_s=5.0):
+    def __init__(self, source, sensor_names=(), *, allow_rgb=False, vision_only=False, startup_timeout_s=5.0):
         if not _source_size_is_valid(source):
             raise _rule_error("Rule source must be valid UTF-8 and fit within 4096 bytes.")
         if not isinstance(sensor_names, (tuple, list, set, frozenset)) or len(sensor_names) > _MAX_SENSOR_NAMES:
@@ -415,6 +556,24 @@ class FastPolicyWorker:
             raise _rule_error("Select RGB access with a boolean.")
         self._sensor_names = frozenset(sensor_names)
         self._allow_rgb = allow_rgb
+        if type(vision_only) is not bool or (vision_only and (
+                not allow_rgb or self._sensor_names != frozenset(VISION_METADATA))):
+            raise _rule_error("Vision-only rules require RGB and exactly seq, time_s and skipped.")
+        self._vision_only = vision_only
+        vision_paths = None
+        if vision_only:
+            import sysconfig
+
+            paths = sysconfig.get_paths()
+            vision_paths = sorted({paths["purelib"], paths["platlib"]})
+        self._start(
+            [sys.executable, "-I", "-S", str(Path(__file__).resolve()), "--worker"],
+            (source, sorted(self._sensor_names), allow_rgb, vision_paths), startup_timeout_s,
+            env=_vision_worker_env() if vision_only else None,
+        )
+
+    def _start(self, command, setup, startup_timeout_s, *, on_started=None, **options):
+        """One outstanding binary sample and a bounded JSON reply, also used by vision programs."""
         self._requests = queue.SimpleQueue()
         self._request_lock = threading.Lock()
         self._close_lock = threading.Lock()
@@ -422,16 +581,20 @@ class FastPolicyWorker:
         deadline = self._deadline(startup_timeout_s)
         try:
             self._process = subprocess.Popen(
-                [sys.executable, "-I", "-S", str(Path(__file__).resolve()), "--worker"],
+                command,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                **options,
             )
         except OSError:
             raise FastPolicyError("worker_error", "Could not start the policy worker.") from None
         self._io_thread = threading.Thread(target=self._exchange, name="AgentArk fast-policy pipe", daemon=True)
         try:
+            self._before_setup()
             self._io_thread.start()
-            response = self._request((source, sorted(self._sensor_names), allow_rgb), b"", deadline)
+            if on_started is not None:
+                on_started(self)
+            response = self._request(setup, b"", deadline)
             if response != {"ready": True}:
                 raise FastPolicyError("worker_error", "The policy worker did not acknowledge setup.")
         except BaseException:
@@ -469,6 +632,12 @@ class FastPolicyWorker:
             if type(key) is not str or key not in self._sensor_names or not _valid_scalar(value):
                 raise FastPolicyError("invalid_sample", "Sample must contain only subscribed scalar fields.")
             sample[key] = value
+        if self._vision_only and (
+            rgb is None or type(sample.get("seq")) is not int or sample["seq"] < 0
+            or type(sample.get("time_s")) not in (int, float) or sample["time_s"] < 0
+            or type(sample.get("skipped")) is not int or sample["skipped"] < 0
+        ):
+            raise FastPolicyError("invalid_sample", "A vision-only sample requires an RGB frame and valid timing.")
         if rgb is not None:
             if not self._allow_rgb or type(rgb) is not FastPolicyRgbFrame:
                 raise FastPolicyError("invalid_sample", "RGB requires a subscribed packed frame.")
@@ -477,7 +646,9 @@ class FastPolicyWorker:
         else:
             request = (sample, 0, 0)
             data = b""
-        response = self._request(request, data, deadline)
+        return self._decision(self._request(request, data, deadline))
+
+    def _decision(self, response):
         decision = response.get("decision")
         if type(decision) is str and decision in _DECISIONS and len(response) == 1:
             return decision
@@ -507,6 +678,12 @@ class FastPolicyWorker:
         finally:
             self._request_lock.release()
 
+    def _before_setup(self):
+        pass
+
+    def _read_response(self):
+        return _read_message(self._process.stdout, _MAX_RESPONSE_BYTES)
+
     def _exchange(self):
         try:
             while True:
@@ -519,10 +696,10 @@ class FastPolicyWorker:
                     if data:
                         self._process.stdin.write(data)
                     self._process.stdin.flush()
-                    response = _read_message(self._process.stdout, _MAX_RESPONSE_BYTES)
+                    response = self._read_response()
                     if type(response) is not dict:
                         raise ValueError("Invalid worker reply.")
-                except (OSError, EOFError, ValueError):
+                except (OSError, EOFError, ValueError, RecursionError):
                     response = {"code": "worker_error", "message": "The policy worker connection closed."}
                 result.put(response)
         finally:
@@ -534,6 +711,9 @@ class FastPolicyWorker:
                 self._process.stdout.close()
                 self._process.wait()
 
+    def _kill(self):
+        self._process.kill()
+
     def _stop(self):
         with self._close_lock:
             if self._closed:
@@ -541,7 +721,7 @@ class FastPolicyWorker:
             self._closed = True
             self._requests.put(None)
             try:
-                self._process.kill()
+                self._kill()
             except ProcessLookupError:
                 pass
 

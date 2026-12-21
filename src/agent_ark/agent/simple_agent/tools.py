@@ -251,7 +251,8 @@ class ToolRegistry:
     """Trusted application extensions; tools never receive an SDK Action client."""
     def __init__(self, *, limits: ToolLimits | None = None) -> None:
         self.limits = limits or ToolLimits()
-        self._tools: dict[str, tuple[ToolSpec, Callable]] = {}
+        self.cancel_commands: Callable[[], None] | None = None
+        self._tools: dict[str, tuple[ToolSpec, Callable | None]] = {}
         self._owner: object | None = None
         self._binding: tuple[str, str, str] | None = None
         self._current: AgentInputIdentity | None = None
@@ -275,11 +276,21 @@ class ToolRegistry:
         return tuple(spec for spec, _ in self._tools.values())
 
     def register(self, spec: ToolSpec, function: Callable) -> None:
+        if not callable(function):
+            raise ValueError("invalid or duplicate tool registration")
+        self._register(spec, function)
+
+    def register_final(self, spec: ToolSpec) -> None:
+        """Reserve a declaration validated by the submission adapter, with no executable handler."""
+        self._register(spec, None)
+
+    def _register(self, spec: ToolSpec, function: Callable | None) -> None:
         if self._owner is not None or self._binding is not None:
             raise AgentReuseError("register tools before creating a harness")
-        if not isinstance(spec, ToolSpec) or not callable(function) or spec.name in self._tools or len(self._tools) >= 32:
+        if not isinstance(spec, ToolSpec) or spec.name in self._tools or len(self._tools) >= 32:
             raise ValueError("invalid or duplicate tool registration")
-        _schema(spec.schema, preflight=True)
+        if function is not None:
+            _schema(spec.schema, preflight=True)
         self._tools[spec.name] = spec, function
 
     def accept_input(self, request: AgentRequest) -> None:
@@ -295,6 +306,8 @@ class ToolRegistry:
                 previous = (self._current.episode_id, self._current.incarnation)
                 if scope[0] == previous[0] and scope[1] < previous[1]:
                     raise AgentReuseError("tool incarnation regressed")
+                if scope != previous and self.cancel_commands is not None:
+                    self.cancel_commands()
                 if scope != previous and (scope[0] == previous[0] or request.history_policy == "omit"):
                     self._generation += 1
                     self._scopes.clear()
@@ -325,6 +338,8 @@ class ToolRegistry:
                 if call.name not in self._tools:
                     raise ToolError("Unknown tool. Use one of the declared tools.")
                 spec, function = self._tools[call.name]
+                if function is None:
+                    raise ToolError("A final submission cannot execute as a host tool.")
                 try:
                     arguments = _arguments(call.arguments_json)
                     valid = _schema(spec.schema, arguments)

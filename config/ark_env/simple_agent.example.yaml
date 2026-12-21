@@ -26,6 +26,15 @@ env_cfg:
 
 eval:
   output_path: tmp/simple_agent_results.jsonl
+  # Optional for a compatible realtime, vision-only Func task. See
+  # docs/realtime-fast-policy.md in the source repository. The worker Python
+  # can be an existing user-provided environment with NumPy installed.
+  # fast_policy: true
+  # execution_profile: local_experimental
+  # vision_program:
+  #   enabled: true
+  #   mode: controller
+  #   python_executable: "${AGENTARK_COMMAND_PYTHON}"
   # Record a failed case and continue the batch after recovery is exhausted.
   stop_on_error: false
   fixed_env_id: 0
@@ -74,6 +83,12 @@ models:
       # backend options: native (default) or litellm (optional Python SDK).
       # See simple_agent_litellm.example.yaml for Chat / Responses configuration.
       backend: native
+      # api: chat_completions  # native default; responses or responses_websocket
+      # Native Responses requires provider: openai, an explicit model, an
+      # OpenAI API key and a compatible base_url (or omit it). Omit thinking.
+      # Install .[responses] in the Python environment for WebSocket mode.
+      # cache_diagnostics: true  # opt-in for Chat/LiteLLM; on for native Responses
+      # summary_prompt_cache: disabled  # native Responses only, one-shot summaries
       # Native rounds can choose a host tool or the terminal submit_action.
       # Use auto for endpoints that do not support required tool selection.
       tool_choice: required
@@ -84,6 +99,11 @@ models:
         # tool_rounds_v1: default, completed tool batches within a decision.
         # message_chunks_v1: prior message chunks; whole_turn_v1: legacy turns.
         compaction_policy: tool_rounds_v1
+        # Optional cache-friendly decision state; default pinned_v1 preserves the old prompt.
+        # decision_context_policy: append_v1
+        # Optional text/native-replay character budgeting; default legacy_v1.
+        # context_budget_policy: separate_native_v1
+        # Native replay still counts towards byte, token and archive limits.
         # separate_native_v1: text/full tool arguments use action limits;
         # IDs/native replay use a separate byte cap. All still count in context.
         # legacy_v1: reproduce the old combined text/native action accounting.
@@ -118,6 +138,26 @@ models:
         enabled: true
         # Run this example from the Python repository so tmp/ is Git-ignored.
         workspace_parent: tmp/simple_agent_workspaces
+        # Optional local shell tools for trusted evaluation code. Default off.
+        # command:
+        #   enabled: true
+        #   executor: local_experimental
+        #   timeout_seconds: 300
+        #   max_sessions: 4
+        #   max_output_bytes: 8192
+        #   profile:  # optional caller policy; omit for the historical defaults
+        #     allow_network: false
+        #     package_policy: installed  # installed | offline | online
+        #     # python_executable: "${AGENTARK_COMMAND_PYTHON}"
+        #     # workspace: "${AGENTARK_COMMAND_WORKSPACE}"  # one exact case/seat
+        #     # workspace_parent: "${AGENTARK_COMMAND_ROOT}"  # private case dirs
+        #     # shell: "${AGENTARK_COMMAND_SHELL}"
+        #     # path_prefix: []
+        #     # env: {}  # nonsecret values only
+        # Online package policy requires allow_network: true. Paths must exist;
+        # workspace and workspace_parent are mutually exclusive. Custom executor
+        # backends remain available through the Python CommandProfile interface.
+        # See docs/simple-agent-tools.md for the execution and isolation limits.
         limits:
           max_records: 512
           max_published_bytes: 536870912
