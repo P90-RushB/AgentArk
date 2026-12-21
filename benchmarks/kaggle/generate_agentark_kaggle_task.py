@@ -62,7 +62,7 @@ def build_litellm_notebook(*, wrapper_commit: str | None = None) -> dict:
     text = _backend_template("litellm", wrapper_commit)
     text = _replace_once(text,
         'DEFAULT_BENCHMARK_TASK_NAME_FALLBACK = f"agentark-{DEFAULT_TASK_SLUG.replace(\'_\', \'-\')}"',
-        'DEFAULT_BENCHMARK_TASK_NAME_FALLBACK = f"agentark-{DEFAULT_TASK_SLUG.replace(\'_\', \'-\')}-litellm-responses-auto"')
+        'DEFAULT_BENCHMARK_TASK_NAME_FALLBACK = f"agentark-{DEFAULT_TASK_SLUG.replace(\'_\', \'-\')}-litellm-auto-api"')
     notebook = json.loads(NATIVE_NOTEBOOK_PATH.read_text(encoding="utf-8"))
     _, *chunks = text.split("# %%\n")
     cells = [cell for cell in notebook["cells"] if cell["cell_type"] == "code"]
@@ -88,13 +88,18 @@ native notebook and existing benchmark definitions retain their original bytes
 and conditions.
 
 The generic defaults evaluate **MarbleStop seeds 1–10**, normalizing its 0–1
-final-attempt reward. Every LiteLLM model uses the same first-request policy:
-**Responses API, `tool_choice: auto`, omitted temperature and optional reasoning**.
-The selected Model Proxy model remains unchanged; there is no model-name routing.
+final-attempt reward. The notebook reads the model selected by Kaggle. With
+`DEFAULT_LITELLM_API = "auto"`, Model Proxy slugs starting with
+`anthropic/claude-` use **Chat Completions** and other models use **Responses**.
+This works around a Kaggle Responses tool-continuation error observed with Opus
+5.5. The selected model ID is passed through unchanged. The API is chosen before
+the first request and reported in the log and full-run summary. LiteLLM still
+defaults to `tool_choice: auto` and omits temperature and reasoning parameters.
 Only LiteLLM Responses canonicalizes `/openapi/v1` to `/openapi`.
 
-Edit `DEFAULT_LITELLM_API = "responses"` (`chat_completions` is also supported),
-`DEFAULT_TOOL_CHOICE = None` (`auto` for LiteLLM, `required` for native), or
+Set `DEFAULT_LITELLM_API` to `responses` or `chat_completions` to force one API for
+the entire task. Other editable settings include
+`DEFAULT_TOOL_CHOICE = None` (`auto` for LiteLLM, `required` for native) and
 `DEFAULT_TEMPERATURE = "default"` (omitted for LiteLLM, `1.0` for native).
 Matching `AGENTARK_KAGGLE_LITELLM_API`, `AGENTARK_KAGGLE_TOOL_CHOICE`, and
 `AGENTARK_KAGGLE_TEMPERATURE` environment settings override those constants.
@@ -145,8 +150,8 @@ Known limitation: `google/gemini-2.5-flash` rejects Responses requests containin
 multiple function tools with HTTP 400 (`Multiple tools are supported only when
 they are all search tools`). For that model, explicitly choose
 `DEFAULT_LITELLM_API = "chat_completions"` or
-`AGENTARK_KAGGLE_LITELLM_API=chat_completions` before running. No automatic
-model-name rule or API fallback is applied; use a new benchmark name for Chat.
+`AGENTARK_KAGGLE_LITELLM_API=chat_completions` before running in a task configured
+for that route. The automatic Claude rule does not cover this model.
 The tested `xai/grok-4.6` Responses route also returned HTTP 404 (`requested
 model not found`). Chat is available as the same explicit API alternative; this
 probe did not live-validate Grok Chat support.
@@ -234,7 +239,7 @@ def generate(
         raise ValueError("require 0 <= seed_start <= seed_end and env_id >= 0")
     text = _backend_template(backend, wrapper_commit)
     task_slug = _slugify(task_name)
-    slug = f"agentark-{task_slug}" + ("-litellm-responses-auto" if backend == "litellm" else "")
+    slug = f"agentark-{task_slug}" + ("-litellm-auto-api" if backend == "litellm" else "")
     func_name = _function_name(slug)
     output_path = output or ROOT / f"{func_name}.py"
     if output_path.exists():

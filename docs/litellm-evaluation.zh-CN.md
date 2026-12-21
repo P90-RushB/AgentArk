@@ -170,49 +170,52 @@ wrapper 源码固定到不可变 commit；发布 benchmark 时应保留该 pin �
 已有原生 Notebook 保留各自的 pin 和行为。执行方法见
 [Kaggle benchmark 说明](../benchmarks/kaggle/README.md)。
 
-当前 Notebook 和共享 Kaggle 模板对所有选定模型采用同一套 LiteLLM 策略：Responses、
-`tool_choice: auto`、省略温度，以及省略可选推理设置。模型名称不再决定 API 或参数。
-这套策略属于 Kaggle helper；核心 LiteLLM 配置省略这些字段时仍默认 Chat Completions
-和 `required`。
+Notebook 和共享 Kaggle 模板根据任务页选中的模型来选 LiteLLM API。`auto` 策略对
+`anthropic/claude-*` 模型使用 Chat Completions，其余模型使用 Responses。两条路由都
+默认使用 `tool_choice: auto`，并省略温度和可选推理参数。核心 LiteLLM 配置省略
+API 和工具选择时，默认使用 Chat Completions 和 `required`。
 
 | Notebook／模板常量 | 环境变量覆盖 | 取值和默认行为 |
 | --- | --- | --- |
-| `DEFAULT_LITELLM_API = "responses"` | `AGENTARK_KAGGLE_LITELLM_API` | `responses` 或 `chat_completions` |
+| `DEFAULT_LITELLM_API = "auto"` | `AGENTARK_KAGGLE_LITELLM_API` | `auto` 按 Kaggle 模型标识选择，`responses` 或 `chat_completions` 显式固定本次运行的 API |
 | `DEFAULT_TOOL_CHOICE = None` | `AGENTARK_KAGGLE_TOOL_CHOICE` | `auto` 或 `required`；`None` 在 LiteLLM 下选择 `auto`，在原生后端下选择 `required` |
 | `DEFAULT_TEMPERATURE = "default"` | `AGENTARK_KAGGLE_TEMPERATURE` | `default` 在 LiteLLM 下省略温度，在原生后端下选择 `1.0`；`null`／`none` 省略温度；有限数字显式设置温度 |
 
 环境变量优先于常量。向 `_write_eval_config` 或 `_run_agentark_eval` 显式传入的
 `temperature` 参数（包括 `None`）又优先于温度环境变量。Python 常量也可使用 `None`
 省略温度，或填写有限数字；布尔值和非有限值会被拒绝。无效设置会在首次请求前失败。
-这些控制项直接决定首次请求，不会根据异常切换 API 或参数。配置中用
-`temperature: null` 记录省略温度；推理仍为可选项，helper 不会强制发送
-`reasoning_effort: none`。
+API 在首次请求前确定，整次运行使用同一条路由。Notebook 会打印实际 API，完整评测摘要
+通过 `litellm_api` 记录它。
+配置中用 `temperature: null` 表示省略温度，可按模型支持情况显式指定推理参数。
 
 原生生成仍保留 Chat Completions、`required`、温度 `1.0` 和既有的温度报错重试。
-LiteLLM 的 SDK 重试为零，不支持参数的报错直接保留。旧版已导入 Notebook 仍保留原先的
-模型名规则：手动选择 Responses 和 null 温度并不会改变旧版只识别 Opus 别名的自动工具
-选择规则。应显式设置工具选择，或导入新生成的 Notebook 来使用统一策略。
+LiteLLM 的 SDK 重试为零，不支持参数的报错直接保留。要在 Kaggle 上使用新的 API 策略，
+请导入重新生成的 Notebook。已发布版本继续使用构建时导入的代码。
 
 `auto` 仍提供函数工具，模型也仍被要求使用 `submit_action`，但不强制模型调用工具。
 按 SimpleAgent 既有行为，纯文字响应会结束本次决策，可能成为无效的环境动作。
-本次调整不添加提醒、重试或基于异常的回退。所选 API 和工具选择参与评测指纹；新的默认
-benchmark 名称以 `-litellm-responses-auto` 结尾，改变这些条件时应使用新的 benchmark 名称
-和输出路径。统一策略减少了模型之间的隐式差异，但不保证每个当前或未来模型都支持所选
-API、图像、工具和参数。
+所选 API 和工具选择参与评测指纹。新的默认 benchmark 名称以 `-litellm-auto-api` 结尾。
+改变评测条件时应使用新的 benchmark 名称和输出路径。各模型仍需用所选 API 验证图像、
+工具和参数的兼容性。
 
 例如，以 `--backend litellm` 生成 `Snake`，默认文件为
-`agentark_snake_litellm_responses_auto.py`，CLI 发现的函数标识为
-`agentark_snake_litellm_responses_auto`，benchmark slug 为
-`agentark-snake-litellm-responses-auto`。显式 `--output` 可以覆盖文件名；生成的函数和
+`agentark_snake_litellm_auto_api.py`，CLI 发现的函数标识为
+`agentark_snake_litellm_auto_api`，benchmark slug 为
+`agentark-snake-litellm-auto-api`。显式 `--output` 可以覆盖文件名，生成的函数和
 benchmark 身份仍标明新的评测条件。
+
+Opus 5.5 在 Kaggle Responses 路由返回了摘要为空且缺少加密状态的推理条目。带回该条目和
+工具结果后，两个 seed 的首次工具续轮都收到 HTTP 400。较早的小型 Responses 探测没有收到
+推理条目，因此没有覆盖这种情况。历史 Chat Completions 评测用 `tool_choice: auto` 和显式
+`temperature: 1.0` 跑完了两个 seed。Claude 系列的默认路由依据这次 Opus 的兼容性证据设定。
+[失败运行日志](https://www.kaggle.com/code/xunyiljg/doorspin3turns/log?scriptVersionId=368439891)
 
 一个已确认的限制是 Kaggle Gemini 2.5 Flash（`google/gemini-2.5-flash`）：生产适配器
 发送包含两个函数工具的 Responses 请求时，返回 HTTP 400 `invalid_prompt`：
 "Multiple tools are supported only when they are all search tools"。
 该配置应通过 `DEFAULT_LITELLM_API = "chat_completions"` 或
 `AGENTARK_KAGGLE_LITELLM_API=chat_completions` 显式选择 Chat Completions。
-这是手动指定的评测条件；helper 不识别模型名称，也不会改用其他 API 重试。
-Gemini 3 Flash Preview 的生产适配器探测成功，不代表 Gemini 2.5 Flash 也兼容。
+`auto` 会将此模型路由到 Responses，请在运行前设置覆盖项。
 
 本次测试的 Grok 4.6 Responses 路由（`xai/grok-4.6`）在首次生产适配器请求时返回
 HTTP 404 "requested model not found"。Chat Completions 也是该路由可显式配置的
@@ -342,8 +345,7 @@ SimpleAgent 共用的不透明 ID 结构上限现已与既有 1 MiB 原生状态
 
 ## 验证范围
 
-下列证据类型的覆盖范围各不相同。历史打包运行属于统一 Kaggle Responses／auto 策略
-之前的条件，不能据此认证新策略已在各供应商上验证通过；供应商探测也不等于打包任务评测。
+历史运行采用表中所列 API 和参数。小型协议探测的证据覆盖实际发出的请求。
 下列私有运行的原始 trace 仅为本地证据，不作为分发的 fixture 或公开推理状态转储。
 
 | 验证 | 已建立的范围 |
@@ -355,7 +357,9 @@ SimpleAgent 共用的不透明 ID 结构上限现已与既有 1 MiB 原生状态
 | 独立零模型打包配置 smoke，run 6479201 | 使用同一 env／task artifact 和源码 overlay，seeds 1–2 reset，模型请求为零。在实际 Mods 目录抓取的 YAML／JSON 结构相等，任务／seed／func 模式正确，不可变 baseline 哈希与 run 6475894 一致。这是后续配置材料化检查，不是追补该次评测未抓到的配置对。 |
 | Kaggle Gemini 3.8 Flash／Responses／auto／打包 `DoorSpin3Turns`，seeds 1–2，run 6475894 | 使用 `tool_rounds_v1` 与 `separate_native_v1`：63 次模型请求全部完成（59 action、4 summary），5 次上下文重启；3 次 125,169–195,906 字符的原生提交被接纳并执行，最大 ID 为 65,129 字符。两 case 分别执行 5／3 个环境步后触及既有 16 轮动作请求上限。最后决策的请求前缀、工具结果和图片哈希完整。这是定向长状态／压缩证据，不是完整 case 通过；本次未抓取有效 YAML／JSON 配置对。 |
 | 合成证据：离线 fake SDK 与本地 HTTP loopback | Chat／Responses 请求、多模态和工具续轮、签名及状态校验、包含 phase 的 Responses 条目顺序、重试、预算、压缩、trace 和评测身份。这些受控响应不认证供应商支持。 |
-| 生产适配器 v2 探测／Responses | Sol 6.1（`openai/gpt-6.1-sol`，run 6231754）、Opus 5.5（`anthropic/claude-opus-5-5@default`，run 6231755）和 Gemini 3 Flash Preview（`google/gemini-3-flash-preview`，run 6231756）均通过。每次探测实际调用生产 `aresponses` 三次：前两个图像轮次覆盖宿主 echo 结果、原生状态续传和动作提交，第三次为不带工具的图像摘要。统一使用 `auto`，省略温度和 reasoning effort，重试为零。这些是小型协议 smoke，不是 Unity 或完整 `DoorSpin3Turns` 评测。 |
+| 生产适配器 v2 探测／Responses | Sol 6.1（`openai/gpt-6.1-sol`，run 6231754）、Opus 5.5（`anthropic/claude-opus-5-5@default`，run 6231755）和 Gemini 3 Flash Preview（`google/gemini-3-flash-preview`，run 6231756）各完成三次 `aresponses` 调用，覆盖图像输入、宿主 echo 结果、动作提交和不带工具的图像摘要。Opus 的响应未包含推理条目。三次探测都用 `auto`，省略温度和 reasoning effort，SDK 重试为零。 |
+| Kaggle Opus 5.5／Responses／auto／`DoorSpin3Turns`，Notebook scriptVersion 368439891 | 两个 seed 在 `list_files` 的首次续轮都收到 HTTP 400 `each thinking block must contain thinking`，环境动作数为零。上一条响应的推理条目摘要为空，且缺少 `encrypted_content` 或其他可见签名字段。AgentArk 原样回传了该条目。 |
+| 历史 Kaggle Opus 5.5／Chat Completions／auto／`temperature: 1.0`／`DoorSpin3Turns`，run 5932147 | 两个 seed 各完成十个环境动作，API 错误为零。这次运行验证了 Opus 5.5 在该任务的这组 Chat 配置。 |
 | 生产适配器探测：Kaggle Gemini 2.5 Flash（`google/gemini-2.5-flash`）／Responses | 包含两个函数工具的请求返回 HTTP 400 `invalid_prompt`："Multiple tools are supported only when they are all search tools"。配置此路由时应显式覆盖为 Chat API；没有自动回退。 |
 | 生产适配器 v2 探测：Kaggle Grok 4.6（`xai/grok-4.6`）／Responses | 首次请求返回 HTTP 404 "requested model not found"。外层 benchmark 虽报告完成，子进程回执仍明确记录失败。Chat 是可显式配置的替代条件，不是已完成真实验证的结果。 |
 | 原始 OpenAI SDK 探测：Kaggle Gemini 3 Flash Preview／Responses | 直接 SDK 调用 `/models/openapi/responses`，通过双工具、双轮探测，报告 2700 tokens；`/models/openapi/v1/responses` 返回 HTTP 405。仅属传输证据，不代表生产适配器或打包任务通过。 |

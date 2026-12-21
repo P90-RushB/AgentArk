@@ -79,7 +79,7 @@ def test_generated_task_uses_generic_simple_template_and_immutable_pin(tmp_path,
                  "Optional": __import__("typing").Optional, "_UNSET_TEMPERATURE": object(), "DEFAULT_TEMPERATURE": "default",
                  "AGENTARK_ROOT": tmp_path, "RESULT_PATH": tmp_path / "tmp" / "simple.jsonl",
                  "ENV_ROOT": tmp_path / "env", "MOD_PATH": tmp_path / "Mods", "CONFIG_PATH": tmp_path / "eval.yaml",
-                 "DEFAULT_MODEL_BACKEND": "native", "DEFAULT_LITELLM_API": "responses", "DEFAULT_TOOL_CHOICE": None}
+                 "DEFAULT_MODEL_BACKEND": "native", "DEFAULT_LITELLM_API": "auto", "DEFAULT_TOOL_CHOICE": None}
     exec(compile(ast.Module(body=functions, type_ignores=[]), str(output), "exec"), namespace)
     namespace["_write_eval_config"](task_name="RobotPainting", seed_start=2, seed_end=4, env_id=7,
                                    model="selected-model", base_url="https://proxy.example/genai",
@@ -163,11 +163,11 @@ def test_litellm_notebook_is_generated_from_shared_template_and_published_backen
     assert f'AGENTARK_COMMIT = "{pin}"' in source
     assert 'DEFAULT_MODEL_BACKEND = "litellm"' in source
     assert 'DEFAULT_TOOL_CHOICE = None' in source
-    assert 'DEFAULT_LITELLM_API = "responses"' in source
+    assert 'DEFAULT_LITELLM_API = "auto"' in source
     assert 'DEFAULT_TEMPERATURE = "default"' in source
     assert "_is_kaggle_astra" not in source and "claude-opus" not in source
     assert "_simple_litellm_seeds_" in source and '"/tmp/agentark_kaggle_litellm_work"' in source
-    assert '}-litellm-responses-auto"' in source
+    assert '}-litellm-auto-api"' in source
     assert 'DEFAULT_SEED_START = 1' in source and 'DEFAULT_SEED_END = 10' in source
     assert '"MarbleStop"' in source and '"DoorSpin3Turns"' not in source
     assert all(cell["execution_count"] is None and not cell["outputs"] for cell in notebook["cells"] if cell["cell_type"] == "code")
@@ -191,21 +191,21 @@ def test_generator_backend_defaults_keep_native_and_separate_litellm_outputs(tmp
     historical.write_text("historical LiteLLM conditions", encoding="utf-8")
     optional = module.generate(task_name="Snake", seed_start=1, seed_end=2, env_id=0, output=None, backend="litellm")
     assert historical.read_text(encoding="utf-8") == "historical LiteLLM conditions"
-    assert native.name == "agentark_snake.py" and optional.name == "agentark_snake_litellm_responses_auto.py"
+    assert native.name == "agentark_snake.py" and optional.name == "agentark_snake_litellm_auto_api.py"
     native_source, optional_source = native.read_text(), optional.read_text()
     assert f'AGENTARK_COMMIT = "{module.DEFAULT_WRAPPER_COMMIT}"' in native_source
     assert 'DEFAULT_MODEL_BACKEND = "native"' in native_source
     assert f'AGENTARK_COMMIT = "{"a" * 40}"' in optional_source
     assert 'DEFAULT_MODEL_BACKEND = "litellm"' in optional_source
-    assert 'def agentark_snake_litellm_responses_auto(llm)' in optional_source
-    assert 'agentark_snake_litellm_responses_auto.run(kbench.llm)' in optional_source
-    assert '"agentark-snake-litellm-responses-auto"' in optional_source
+    assert 'def agentark_snake_litellm_auto_api(llm)' in optional_source
+    assert 'agentark_snake_litellm_auto_api.run(kbench.llm)' in optional_source
+    assert '"agentark-snake-litellm-auto-api"' in optional_source
     assert '_simple_litellm_seeds_' in optional_source
     assert 'return float(summary["mean_score_reward"])' in optional_source
     custom = module.generate(task_name="Snake", seed_start=1, seed_end=2, env_id=0,
                              output=tmp_path / "custom.py", backend="litellm")
     assert custom.name == "custom.py"
-    assert 'def agentark_snake_litellm_responses_auto(llm)' in custom.read_text(encoding="utf-8")
+    assert 'def agentark_snake_litellm_auto_api(llm)' in custom.read_text(encoding="utf-8")
 
 
 def test_litellm_generation_requires_a_published_pin_without_native_fallback(tmp_path):
@@ -252,6 +252,8 @@ def test_kaggle_entry_points_preserve_their_score_metrics(tmp_path, monkeypatch,
                  "DEFAULT_EVAL_ATTEMPTS": 3, "DEFAULT_MAX_COMPLETION_TOKENS": 30000, "DEFAULT_ENV_ID": 0,
                  "_should_run_full_eval": lambda: True, "_require_model_proxy_env": lambda: ("https://proxy.example", "unused", "model"),
                  "_install_and_configure_agentark": lambda: {}, "_download_task": lambda task: task,
+                 "_selected_model_backend": lambda: "litellm" if notebook == "litellm" else "native",
+                 "_selected_litellm_api": lambda model: "responses",
                  "_run_agentark_eval": lambda *args, **kwargs: rows, "_export_result_jsonl": lambda rows: "results.jsonl",
                  "_export_summary_json": summaries.append, "kbench": SimpleNamespace(assertions=SimpleNamespace(assert_in=assert_in))}
     exec(compile(ast.Module(body=functions, type_ignores=[]), "kaggle_scoring", "exec"), namespace)

@@ -78,23 +78,23 @@ Its runnable defaults remain generic MarbleStop seeds 1â€“10 with score range 0â
 The shared Python template `agentark_simple_task_template.py` still defaults to
 native HTTP, including Gemini. Both fresh generator backends select the current
 immutable wrapper pin; `--backend litellm` gives the default generated filename
-and Python function a `_litellm_responses_auto` suffix and the benchmark slug
-a `-litellm-responses-auto` suffix. For example:
+and Python function a `_litellm_auto_api` suffix and the benchmark slug
+a `-litellm-auto-api` suffix. For example:
 
 ```bash
 python benchmarks/kaggle/generate_agentark_kaggle_task.py --backend litellm \
   --task-name Snake --seed-start 1 --seed-end 2
 ```
 
-This produces `benchmarks/kaggle/agentark_snake_litellm_responses_auto.py` with
-function `agentark_snake_litellm_responses_auto` and benchmark slug
-`agentark-snake-litellm-responses-auto`. The CLI discovers that function
+This produces `benchmarks/kaggle/agentark_snake_litellm_auto_api.py` with
+function `agentark_snake_litellm_auto_api` and benchmark slug
+`agentark-snake-litellm-auto-api`. The CLI discovers that function
 identifier when loading the generated task. An explicit `--output` may choose
 another filename. Push and run the new condition with:
 
 ```bash
-kaggle b t push agentark-snake-litellm-responses-auto -f benchmarks/kaggle/agentark_snake_litellm_responses_auto.py --wait
-kaggle b t run agentark-snake-litellm-responses-auto -m your-model-slug --wait
+kaggle b t push agentark-snake-litellm-auto-api -f benchmarks/kaggle/agentark_snake_litellm_auto_api.py --wait
+kaggle b t run agentark-snake-litellm-auto-api -m your-model-slug --wait
 ```
 
 Omitting `--backend` preserves native generation with the current pin. An
@@ -111,11 +111,12 @@ Only one Python implementation is maintained. The generator's
 tests verify the generated notebook, empty outputs, immutable pin, and offline
 import. The new notebook contains no source overlays or diagnostic patches.
 
-LiteLLM mode uses the same default for every selected model: Responses,
-`tool_choice: auto`, omitted temperature, and omitted optional reasoning
-settings. Model names do not choose these settings. The selected wire model
-remains unchanged in `model`; the LiteLLM
-route prefixes it with `openai/` to use the same Model Proxy `/openapi` endpoint.
+One LiteLLM notebook can run the models selected in Kaggle's task page. Before
+the first request, the `auto` API policy selects Chat Completions for Kaggle's
+`anthropic/claude-*` model slugs and Responses for all other slugs. Both routes
+default to `tool_choice: auto` and omit temperature and optional reasoning
+settings. The selected model slug is passed unchanged to the proxy. The
+LiteLLM model config adds `openai/` to select its OpenAI adapter.
 The Responses mode removes a trailing `/v1` from `/openapi/v1`, using the proxy's
 supported `/openapi/responses` route; native and LiteLLM Chat keep their existing URL handling.
 For example, `openai/gpt-6-astra` becomes
@@ -123,7 +124,7 @@ For example, `openai/gpt-6-astra` becomes
 
 | Constant | Environment override | Values and default |
 | --- | --- | --- |
-| `DEFAULT_LITELLM_API = "responses"` | `AGENTARK_KAGGLE_LITELLM_API` | `responses` or `chat_completions` |
+| `DEFAULT_LITELLM_API = "auto"` | `AGENTARK_KAGGLE_LITELLM_API` | `auto` selects by the Kaggle model slug. `responses` and `chat_completions` fix one API for the run. |
 | `DEFAULT_TOOL_CHOICE = None` | `AGENTARK_KAGGLE_TOOL_CHOICE` | `auto` or `required`; `None` selects `auto` for LiteLLM and `required` for native |
 | `DEFAULT_TEMPERATURE = "default"` | `AGENTARK_KAGGLE_TEMPERATURE` | `default` selects omitted temperature for LiteLLM and `1.0` for native; `null`/`none` omits it; a finite number sets it explicitly |
 
@@ -132,7 +133,9 @@ argument to `_write_eval_config` or `_run_agentark_eval`, including `None`, take
 precedence over the temperature environment override. Python constants also
 accept `None` or a finite numeric temperature; booleans and nonfinite values are
 rejected. Invalid settings fail during config authoring. The selected settings
-apply to the first request; no API or parameter fallback is triggered by errors.
+apply from the first request through the end of the run. The notebook prints
+the chosen API, the full evaluation summary records it as `litellm_api`, and
+the evaluation fingerprint includes it.
 Omitted temperature is recorded as `temperature: null`; reasoning remains
 optional, with no forced `reasoning_effort: none`.
 
@@ -177,10 +180,9 @@ technical execution; the model did not solve seed 2. See the
 This is a Kaggle notebook/shared-template policy. Core LiteLLM configs continue
 to default to Chat Completions and `required`. Native generation retains Chat
 Completions, `required`, temperature `1.0`, and its existing temperature-error
-retry. The frozen native notebook remains unchanged. Older imported LiteLLM
-notebooks keep their original model-name rules: manually selecting Responses and
-null temperature does not change their old Opus-only automatic tool-choice
-mapping. Choose tool choice explicitly or import the new generated notebook.
+retry. Import the generated notebook to use the new API policy on Kaggle.
+Existing published versions continue to use the notebook code they were built
+with.
 
 `auto` continues to expose function tools and instruct the model to
 `submit_action`, without forcing a tool call. A prose-only response ends the
@@ -192,18 +194,26 @@ Local manual YAML can also set `tool_choice: auto` under `simple_agent`.
 
 LiteLLM mode uses zero SDK retries and keeps unsupported-parameter errors
 visible. Choose a new benchmark name and output path for these evaluation
-conditions; the new default name ends in `-litellm-responses-auto`. This uniform
-policy does not guarantee that every current or future model supports Responses,
-images, tools, and the chosen parameters. Historical Astra Responses/required and
-Opus Chat/auto results do not certify the new policy across vendors. Existing
-tasks, seeds, artifacts, and score formulas remain intact.
+conditions. The default name ends in `-litellm-auto-api`. The route policy is
+a compatibility default. Individual models still need validation with the
+selected API, images, tools, and parameters.
+
+In a packaged Opus 5.5 Responses run, the proxy returned a reasoning item with
+an empty summary and no encrypted state. AgentArk replayed it with the tool
+result and the first continuation returned HTTP 400 for both seeds. An earlier
+Chat Completions run completed both seeds with `tool_choice: auto` and explicit
+`temperature: 1.0`. That evidence motivates the Kaggle Claude route default.
+It covers Opus 5.5 under those historical Chat settings. See the
+[validation matrix](../../docs/litellm-evaluation.md#validation-scope) and
+[the failed Responses run](https://www.kaggle.com/code/xunyiljg/doorspin3turns/log?scriptVersionId=368439891).
 
 Kaggle Gemini 2.5 Flash (`google/gemini-2.5-flash`) has a known Responses
 limitation: the production adapter's request with two function tools returned
 HTTP 400 `invalid_prompt`: "Multiple tools are supported only when they are all
 search tools". Select `DEFAULT_LITELLM_API = "chat_completions"` or
 `AGENTARK_KAGGLE_LITELLM_API=chat_completions` explicitly for this configuration.
-There is no model-name routing or automatic API fallback.
+The `auto` policy routes this model to Responses, so use the explicit override
+before starting the evaluation.
 
 The tested Grok 4.6 Responses route (`xai/grok-4.6`) returned HTTP 404
 "requested model not found" on its first production-adapter request. The same
@@ -214,7 +224,7 @@ benchmark's completion status did not establish success.
 | Evidence | Established scope |
 | --- | --- |
 | Synthetic SDK / local HTTP loopback | Controlled image, tool continuation, state, and configuration behavior; no provider certification. |
-| Production adapter v2 / Responses | Sol 6.1 (`openai/gpt-6.1-sol`, run 6231754), Opus 5.5 (`anthropic/claude-opus-5-5@default`, run 6231755), and Gemini 3 Flash Preview (`google/gemini-3-flash-preview`, run 6231756) passed three actual production `aresponses` calls each: two image turns with a host echo result, native continuation and action submission, then a third tool-free image summary. All used auto, omitted temperature/reasoning effort, and zero retries. These are small protocol smokes, not Unity/full Door evaluations. Gemini 2.5 Flash returned the two-function-tool HTTP 400 above; Grok 4.6 (`xai/grok-4.6`) returned HTTP 404 "requested model not found" on its first request. Chat alternatives remain unverified here. |
+| Production adapter v2 / Responses | Sol 6.1 (run 6231754), Opus 5.5 (run 6231755), and Gemini 3 Flash Preview (run 6231756) each completed a three-request protocol probe with image input, tool continuation, action submission, and summary. The Opus probe emitted no reasoning item, so it did not exercise the later rejection. |
 | Raw OpenAI SDK / Gemini 3 Flash Preview | `/models/openapi/responses` passed two tools and two turns, with 2,700 tokens reported; `/models/openapi/v1/responses` returned HTTP 405. This is transport-only, not production-adapter proof. |
 | Historical packaged `DoorSpin3Turns` evaluation | Astra used Responses/required/null temperature; Opus used Chat/auto/temperature 1.0. Full results and quota limits remain in the [historical validation matrix](../../docs/litellm-evaluation.md#validation-scope). |
 
@@ -234,7 +244,7 @@ cell, edit the defaults for the new task:
 | Setting | Snake smoke example | Purpose |
 | --- | --- | --- |
 | `DEFAULT_TASK_NAME` | `Snake` | Selects the AgentArk task package |
-| `DEFAULT_BENCHMARK_TASK_NAME_FALLBACK` | `agentark-snake-litellm-responses-auto` | Gives the LiteLLM evaluation conditions their own benchmark name; choose a separate name for native conditions |
+| `DEFAULT_BENCHMARK_TASK_NAME_FALLBACK` | `agentark-snake-litellm-auto-api` | Gives the LiteLLM evaluation conditions their own benchmark name. Choose a separate name for native conditions. |
 | `DEFAULT_SEED_START` / `DEFAULT_SEED_END` | `1` / `2` | Keeps the first real test short; restore the formal range afterward |
 | `DEFAULT_TASK_SCORE_SCALE_MIN` / `DEFAULT_TASK_SCORE_SCALE_MAX` | `0` / `6` | Normalizes Snake's final-attempt reward for the notebook leaderboard |
 
@@ -454,7 +464,7 @@ Useful environment overrides for the modern SimpleAgent notebook/template:
 - `AGENTARK_KAGGLE_ENV_ID`, default `0`
 - `AGENTARK_KAGGLE_MODEL`, explicit model override for local or remote runs
 - `AGENTARK_KAGGLE_BACKEND`, `native` or `litellm`; the shared template defaults to native and the LiteLLM notebook defaults to LiteLLM
-- `AGENTARK_KAGGLE_LITELLM_API`, `responses` (LiteLLM Kaggle default) or `chat_completions`
+- `AGENTARK_KAGGLE_LITELLM_API`, `auto` (LiteLLM Kaggle default), `responses`, or `chat_completions`
 - `AGENTARK_KAGGLE_TOOL_CHOICE`, `auto` or `required`; defaults to auto for LiteLLM and required for native
 - `AGENTARK_KAGGLE_TEMPERATURE`, `default`, `null`, `none`, or a finite number; default omits temperature for LiteLLM and uses `1.0` for native
 - `AGENTARK_KAGGLE_MAX_COMPLETION_TOKENS`, default `30000`

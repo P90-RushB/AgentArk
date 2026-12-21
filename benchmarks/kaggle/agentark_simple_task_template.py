@@ -58,7 +58,7 @@ DEFAULT_MAX_COMPLETION_TOKENS = 30000
 # LiteLLM requires a published wrapper revision containing that optional backend.
 # The pinned native default remains usable without the optional SDK.
 DEFAULT_MODEL_BACKEND = "native"
-DEFAULT_LITELLM_API = "responses"  # Or chat_completions; independent of model name.
+DEFAULT_LITELLM_API = "auto"  # Claude uses Chat Completions. Other models use Responses.
 # None uses auto for LiteLLM, required for native.
 # auto permits function tools without forcing a call; submit_action is still instructed.
 DEFAULT_TOOL_CHOICE = None  # Set required or auto, or AGENTARK_KAGGLE_TOOL_CHOICE.
@@ -131,11 +131,15 @@ def _selected_model_backend() -> str:
     return backend
 
 
-def _selected_litellm_api() -> str:
+def _selected_litellm_api(model: str) -> str:
     api = os.getenv("AGENTARK_KAGGLE_LITELLM_API", DEFAULT_LITELLM_API)
-    if not isinstance(api, str) or api.strip().lower() not in {"chat_completions", "responses"}:
-        raise ValueError("DEFAULT_LITELLM_API / AGENTARK_KAGGLE_LITELLM_API must be chat_completions or responses")
-    return api.strip().lower()
+    if not isinstance(api, str) or api.strip().lower() not in {"auto", "chat_completions", "responses"}:
+        raise ValueError("DEFAULT_LITELLM_API / AGENTARK_KAGGLE_LITELLM_API must be auto, chat_completions or responses")
+    api = api.strip().lower()
+    if api == "auto":
+        # Kaggle's Responses bridge can return Claude thinking without a usable signature.
+        return "chat_completions" if model.strip().lower().startswith("anthropic/claude-") else "responses"
+    return api
 
 
 def _selected_tool_choice(backend: str) -> str:
@@ -480,11 +484,12 @@ def _write_eval_config(
     temperature = _selected_temperature(backend, temperature)
     backend_yaml = ""
     if backend == "litellm":
-        api = _selected_litellm_api()
+        api = _selected_litellm_api(model)
         if api == "responses" and openai_base_url.endswith("/openapi/v1"):
             openai_base_url = openai_base_url[:-len("/v1")]
         backend_yaml = ("      backend: litellm\n      litellm:\n"
                         f"        model: {json.dumps('openai/' + model)}\n        api: {api}\n")
+        print(f"AgentArk model={model} backend={backend} litellm_api={api}", flush=True)
     temperature_yaml = "null" if temperature is None else f"{float(temperature):g}"
     RESULT_PATH.parent.mkdir(parents=True, exist_ok=True)
     config = f"""
@@ -1016,6 +1021,8 @@ def agentark_task_seeds_1_10(llm) -> float:
         raise ValueError("AGENTARK_KAGGLE_MAX_COMPLETION_TOKENS must be a positive integer")
     env_id = int(os.getenv("AGENTARK_KAGGLE_ENV_ID", str(DEFAULT_ENV_ID)))
     base_url, api_key, model = _require_model_proxy_env()
+    model_backend = _selected_model_backend()
+    litellm_api = _selected_litellm_api(model) if model_backend == "litellm" else None
 
     env = _install_and_configure_agentark()
     task_name = _download_task(task_name)
@@ -1038,6 +1045,8 @@ def agentark_task_seeds_1_10(llm) -> float:
         task_score_scale_min=task_score_scale_min,
         task_score_scale_max=task_score_scale_max,
     )
+    summary["model_backend"] = model_backend
+    summary["litellm_api"] = litellm_api
     summary["max_completion_tokens"] = max_completion_tokens
     summary["exported_result_path"] = _export_result_jsonl(results)
     summary["wall_time_s"] = round(time.time() - started, 3)

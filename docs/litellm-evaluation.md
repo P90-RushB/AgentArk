@@ -187,15 +187,16 @@ the AgentArk wrapper source to its fixed commit; retain that pin with published
 benchmark conditions. Existing native notebooks retain their own pins and behavior.
 See [Kaggle benchmark instructions](../benchmarks/kaggle/README.md) for execution.
 
-The current notebook and shared Kaggle template use one LiteLLM policy for every
-selected model: Responses, `tool_choice: auto`, omitted temperature, and omitted
-optional reasoning settings. Model names do not choose an API or parameters.
-This policy belongs to the Kaggle helpers; the core LiteLLM configuration still
-defaults to Chat Completions and `required` when those fields are omitted.
+The notebook and shared Kaggle template select the LiteLLM API from the model
+chosen on the Kaggle task page. The `auto` API policy uses Chat Completions for
+`anthropic/claude-*` model slugs and Responses for all other slugs. Both routes
+default to `tool_choice: auto` and omit temperature and optional reasoning
+settings. Core LiteLLM configuration defaults to Chat Completions and
+`required` when those fields are omitted.
 
 | Notebook/template constant | Environment override | Values and default |
 | --- | --- | --- |
-| `DEFAULT_LITELLM_API = "responses"` | `AGENTARK_KAGGLE_LITELLM_API` | `responses` or `chat_completions` |
+| `DEFAULT_LITELLM_API = "auto"` | `AGENTARK_KAGGLE_LITELLM_API` | `auto` selects by the Kaggle model slug. `responses` and `chat_completions` fix one API for the run. |
 | `DEFAULT_TOOL_CHOICE = None` | `AGENTARK_KAGGLE_TOOL_CHOICE` | `auto` or `required`; `None` selects `auto` for LiteLLM and `required` for native |
 | `DEFAULT_TEMPERATURE = "default"` | `AGENTARK_KAGGLE_TEMPERATURE` | `default` selects omitted temperature for LiteLLM and `1.0` for native; `null`/`none` omits it; a finite number sets it explicitly |
 
@@ -203,44 +204,51 @@ Environment overrides take precedence over constants. An explicit `temperature`
 argument to `_write_eval_config` or `_run_agentark_eval`, including `None`, takes
 precedence over the temperature environment override. Python constants also
 accept `None` to omit temperature or a finite numeric temperature; booleans and
-nonfinite values are rejected. Invalid settings fail before the first request. These controls
-author that first request, with no exception-driven API or parameter fallback.
+nonfinite values are rejected. Invalid settings fail before the first request.
+The effective API is selected before the first request and used throughout the
+run. The notebook prints the chosen API and the full evaluation summary records
+it as `litellm_api`.
 The model config records omitted temperature as `temperature: null`. Reasoning
 remains optional; the helper does not force `reasoning_effort: none`.
 
 Native generation retains Chat Completions, `required`, temperature `1.0`, and
 its existing temperature-error retry. LiteLLM uses zero SDK retries and leaves
-unsupported-parameter errors visible. Older imported notebooks retain their
-original model-name rules: manually choosing Responses and null temperature
-does not change their old Opus-only automatic tool-choice mapping. Set the tool
-choice explicitly or import the newly generated notebook for the uniform policy.
+unsupported-parameter errors visible. Import the generated notebook to use the
+new API policy on Kaggle. Published versions continue to use the notebook code
+they were built with.
 
 `auto` still exposes function tools and the model remains instructed to use
 `submit_action`, but it does not force a tool call. Existing SimpleAgent behavior
 ends a decision on a prose-only response, which can become an invalid environment
 action. This change adds no reminder, retry or exception-based fallback. The
 selected API and tool choice participate in the evaluation fingerprint. The new
-default benchmark name ends in `-litellm-responses-auto`; use a new benchmark name
-and output path when changing these conditions. A single policy reduces hidden
-differences between models, but does not guarantee that every current or future
-model supports the chosen API, images, tools, and parameters.
+default benchmark name ends in `-litellm-auto-api`. Use a new benchmark name and
+output path when changing these conditions. Individual models still need
+validation with the chosen API, images, tools, and parameters.
 
 For example, generating `Snake` with `--backend litellm` creates
-`agentark_snake_litellm_responses_auto.py`, defines the CLI-discovered function
-`agentark_snake_litellm_responses_auto`, and uses benchmark slug
-`agentark-snake-litellm-responses-auto`. An explicit `--output` may override the
+`agentark_snake_litellm_auto_api.py`, defines the CLI-discovered function
+`agentark_snake_litellm_auto_api`, and uses benchmark slug
+`agentark-snake-litellm-auto-api`. An explicit `--output` may override the
 filename; the generated function and benchmark identity still identify the new
 conditions.
+
+On Kaggle's Responses route, Opus 5.5 returned a reasoning item with an empty
+summary and no encrypted state. The first tool continuation replayed that item
+and got HTTP 400 for both seeds. The earlier small Responses probe passed without
+emitting a reasoning item. The historical Chat Completions run completed both
+seeds with `tool_choice: auto` and explicit `temperature: 1.0`. The Claude
+family default is a compatibility choice based on that Opus evidence. See
+[the failed run](https://www.kaggle.com/code/xunyiljg/doorspin3turns/log?scriptVersionId=368439891).
 
 One known limitation is Kaggle Gemini 2.5 Flash (`google/gemini-2.5-flash`): a
 production-adapter Responses request containing two function tools returned
 HTTP 400 `invalid_prompt`: "Multiple tools are supported only when they are all
 search tools". Select Chat Completions explicitly with
 `DEFAULT_LITELLM_API = "chat_completions"` or
-`AGENTARK_KAGGLE_LITELLM_API=chat_completions` for that configuration. This is a
-manual evaluation condition; the helper does not recognize model names or retry
-with another API. The successful production-adapter Gemini 3 Flash Preview
-probe does not establish support for Gemini 2.5 Flash.
+`AGENTARK_KAGGLE_LITELLM_API=chat_completions` for that configuration. The `auto`
+policy selects Responses for this model. Set the override before starting the
+run.
 
 The tested Grok 4.6 Responses route (`xai/grok-4.6`) returned HTTP 404
 "requested model not found" on its first production-adapter request. Chat
@@ -411,9 +419,9 @@ reproduction of the former 64 KiB ID rejection requires the older source pin.
 
 ## Validation scope
 
-The evidence types below establish different scopes. Historical packaged runs
-predate the uniform Kaggle Responses/auto policy and do not certify that new
-policy across vendors. A provider probe is not a packaged task evaluation.
+The evidence types below establish different scopes. Each historical run uses
+the API and parameters shown in its row. A small protocol probe covers the
+requests it exercised.
 Raw traces from the private runs below are local-only evidence, not distributed
 fixtures or public reasoning-state dumps.
 
@@ -426,7 +434,9 @@ fixtures or public reasoning-state dumps.
 | Separate no-model packaged config smoke, run 6479201 | The same env/task artifacts and source overlay reset seeds 1–2 with zero model requests. Captured active Mods YAML/JSON pairs are structurally equal, task/seed/func mode match, and the immutable baseline hash matches run 6475894. This is a later configuration-materialization check, not retrospective capture of that evaluation's missing pairs. |
 | Kaggle Gemini 3.8 Flash / Responses / auto / packaged `DoorSpin3Turns`, seeds 1–2, run 6475894 | `tool_rounds_v1` and `separate_native_v1`: 63 completed model requests (59 action, 4 summary), five context restarts, and three native submissions of 125,169–195,906 characters accepted and executed; largest ID 65,129 characters. Both cases subsequently exhausted the existing 16 action-round limit after 5/3 environment steps. Final-decision request prefixes, tool results and image hashes were preserved. This is targeted long-state/compaction evidence, not a complete case pass; effective YAML/JSON pairs were not captured in this run. |
 | Synthetic: offline fake-SDK and local HTTP loopback | Chat and Responses requests, multimodal/tool continuation, signatures/state validation, ordered Responses items including phases, retries, limits, compaction, trace and evaluation-identity behavior. These controlled responses do not certify provider support. |
-| Production-adapter v2 probes / Responses | Sol 6.1 (`openai/gpt-6.1-sol`, run 6231754), Opus 5.5 (`anthropic/claude-opus-5-5@default`, run 6231755), and Gemini 3 Flash Preview (`google/gemini-3-flash-preview`, run 6231756) passed. Each probe made three actual production `aresponses` calls: two image turns covering a host echo result, native continuation and action submission, then a third tool-free image summary. All used `auto`, omitted temperature and reasoning effort, and zero retries. These are small protocol smokes, not Unity or full `DoorSpin3Turns` evaluations. |
+| Production-adapter v2 probes / Responses | Sol 6.1 (`openai/gpt-6.1-sol`, run 6231754), Opus 5.5 (`anthropic/claude-opus-5-5@default`, run 6231755), and Gemini 3 Flash Preview (`google/gemini-3-flash-preview`, run 6231756) each completed three `aresponses` calls covering image input, a host echo result, action submission, and a tool-free image summary. The Opus response contained no reasoning item. All used `auto`, omitted temperature and reasoning effort, and zero SDK retries. |
+| Kaggle Opus 5.5 / Responses / auto / `DoorSpin3Turns`, Notebook scriptVersion 368439891 | Both seeds received HTTP 400 `each thinking block must contain thinking` on the first `list_files` continuation and submitted zero environment actions. The prior response contained a reasoning item with an empty summary and no `encrypted_content` or other visible signature field. AgentArk replayed that item unchanged. |
+| Historical Kaggle Opus 5.5 / Chat Completions / auto / `temperature: 1.0` / `DoorSpin3Turns`, run 5932147 | Both seeds completed ten environment actions each, with zero API errors. This run validates these Chat settings for Opus 5.5 on that task. |
 | Production-adapter probe: Kaggle Gemini 2.5 Flash (`google/gemini-2.5-flash`) / Responses | A request with two function tools returned HTTP 400 `invalid_prompt`: "Multiple tools are supported only when they are all search tools". Use the explicit Chat API override when configuring this route; no automatic fallback is added. |
 | Production-adapter v2 probe: Kaggle Grok 4.6 (`xai/grok-4.6`) / Responses | The first request returned HTTP 404 "requested model not found". The child receipt records failure even though the outer benchmark reported completion. Chat is an explicit configurable alternative, not a live-verified result. |
 | Raw OpenAI SDK probe: Kaggle Gemini 3 Flash Preview / Responses | A direct SDK call to `/models/openapi/responses` passed two tools and two turns, with 2,700 tokens reported. `/models/openapi/v1/responses` returned HTTP 405. This is transport-only evidence, not a production-adapter or packaged-task pass. |
