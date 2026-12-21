@@ -137,22 +137,38 @@ Python 包会从当前目录或其父目录中自动加载最近的 `.env`。显
 
 ## 无桌面的 Linux 环境
 
-视觉观测需要 display。无桌面会话的 Linux 服务器应安装 Xvfb：
+在 Linux 桌面上需要直接操作 Unity 窗口时，按普通方式启动 Player。
+跑模型评测或回放时，给 Unity 加 `-batchmode` 并保持图形开启，AgentArk 仍可采集相机图像。
+视觉任务使用 `no_graphics: false`，省略 `-nographics`。
+
+如果机器已有可用的 GPU 图形显示，直接使用该显示。服务器没有显示会话时，可以安装 Xvfb：
 
 ```bash
 sudo apt update
 sudo apt install -y xvfb
 ```
 
-然后编辑 `AGENTARK_MOD_PATH` 所指目录中的 `config.yaml`，设置：
+在没有显示会话的 Linux 服务器上跑评测或回放时，把下面几项加到本次运行 YAML 现有的 `env_cfg` 中：
 
 ```yaml
-virtual_display: true
+env_cfg:
+  virtual_display: true
+  no_graphics: false
+  additional_args: ["-batchmode", "-force-glcore"]
 ```
 
-环境服务工作流还应在对应的 AgentArk server 配置中保持
-`virtual_display: true`。示例 server 配置已在 `env_cfg.env_config_overrides`
-中启用该选项。
+`virtual_display: true` 允许 AgentArk 按需启动 Xvfb。使用已经配置好的 GPU 显示时，
+设置 `additional_args: ["-batchmode"]` 和 `virtual_display: false`。
+Unity Player 日志中的 `Renderer:` 会显示实际使用的是 GPU 还是 Mesa 的 CPU 渲染器（llvmpipe）。
+
+在无显示会话的服务器上使用环境服务时，应在对应的 AgentArk server 配置中启用
+`virtual_display: true`。示例 server 配置在 `env_cfg.env_config_overrides`
+中启用了该选项。
+
+RobotPainting（Task107）等单步物理计算较长的任务，可以在本次运行 YAML 的
+`env_cfg` 中显式设置 `unity_start_timeout_s: 600`，并根据实际单步耗时调整。
+该设置也控制等待动作响应的 RPC 时限。未配置时，包装器以 600 秒作为兜底值，
+但运行包配置可能指定其他时限。
 
 ## 冒烟测试
 

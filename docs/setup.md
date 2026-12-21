@@ -144,24 +144,43 @@ Set `AGENTARK_AUTO_LOAD_DOTENV=0` to disable auto-loading.
 
 ## Headless Linux
 
-Visual observations need a display. On a Linux server without a desktop session,
-install Xvfb:
+If you want to interact with the Unity window on a Linux desktop, use the normal
+Player launch. For automated evaluation or replay, pass `-batchmode` to Unity
+and keep graphics enabled. AgentArk can still capture camera observations in
+batch mode. Use `no_graphics: false` and leave out `-nographics` for visual tasks.
+
+Use an existing GPU-backed display when one is configured. On a server without
+a display, install Xvfb:
 
 ```bash
 sudo apt update
 sudo apt install -y xvfb
 ```
 
-Then edit `config.yaml` under the directory configured by `AGENTARK_MOD_PATH`
-and set:
+For evaluation or replay on a server without a display, add these fields to
+the existing `env_cfg` in the run's YAML:
 
 ```yaml
-virtual_display: true
+env_cfg:
+  virtual_display: true
+  no_graphics: false
+  additional_args: ["-batchmode", "-force-glcore"]
 ```
 
-For env-server workflows, also keep `virtual_display: true` in the relevant
-AgentArk server config. The example server config already enables it under
-`env_cfg.env_config_overrides`.
+`virtual_display: true` lets AgentArk start Xvfb when needed. On a configured
+GPU display, use `additional_args: ["-batchmode"]` and set
+`virtual_display: false`. Check the Unity Player log's `Renderer:` line to see
+whether graphics actually use the GPU or Mesa's CPU renderer (llvmpipe).
+
+For env-server workflows on a server without a display, enable
+`virtual_display: true` in the server configuration. The example server
+configuration sets it under `env_cfg.env_config_overrides`.
+
+For long physics actions such as RobotPainting (Task107), explicitly set
+`unity_start_timeout_s: 600` in the run YAML's existing `env_cfg` when needed,
+and adjust the value based on measured action times. This setting also controls
+the RPC wait for action responses. The wrapper falls back to 600 seconds when
+no timeout is configured. A packaged runtime may specify a different value.
 
 ## Smoke Test
 
