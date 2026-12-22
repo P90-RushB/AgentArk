@@ -201,7 +201,6 @@ def test_codex_correction_uses_registered_choice_and_only_the_current_thread(tmp
 
 @pytest.mark.parametrize("initial, status", [
     (None, "completed"), (" \t", "completed"), (envelope("run_fast_policy", **RULE), "interrupted"),
-    (envelope("run_fast_policy", **RULE) + "<tool_call>{}</tool_call>", "completed"),
     (envelope("run_fast_policy", **RULE) * 2, "completed"),
     (envelope("publish_policy", entrypoint="<params>.py").replace("<params>", r"\u003cparams>"), "completed"),
 ])
@@ -223,6 +222,220 @@ def test_codex_workspace_ambiguous_or_incomplete_turn_never_replayed(tmp_path, i
     assert request["status"] == status and request["completion"] == (initial or "")
     assert request["usage"] == trace["usage"] == {"total": {"total_tokens": 71}}
     assert "action_extracted" not in trace
+
+
+@pytest.mark.parametrize("kind", ["func", "application"])
+def test_codex_mixed_reply_dispatches_only_the_resubmitted_selection(approved_files, kind):
+    original = '<tool_call>{"name":"Tap","arguments":{"text":"original"}}</tool_call>'
+    mixed = original + "\n" + "echo " * 10000 + (
+        '<tool_call>{"name":"FUNC_NAME","arguments":{...}}</tool_call> '
+        '<agentark>{"name":"CHOICE_NAME","arguments":{...}}</agentark>'
+    )
+    accepted = ('<tool_call>{"name":"Tap","arguments":{"text":"corrected"}}</tool_call>'
+                if kind == "func" else envelope("capture_frames", camera_id=0, max_frames=2, max_sim_ms=500))
+    calls, dispatched = [], []
+
+    def run(prompt, **kwargs):
+        assert not dispatched
+        calls.append(prompt)
+        return SimpleNamespace(final_response=mixed if len(calls) == 1 else accepted,
+                               usage={"total": {"total_tokens": 30 + len(calls)}})
+
+    model = build_model_runtimes([{"name": "planner", "provider": "codex", "sandbox": "workspace_write",
+                                  "timeout_s": None}])[0]
+    model["agent"] = _offline_workspace_sdk(run)
+    case = dict(case_id="test", task_name="Game", group_seed=1, **python_case(approved_files))
+
+    class Env(ProgramEnv):
+        def step(self, payload, info):
+            assert kind == "func" and info["observation_seq"] == 10 and len(calls) == 2
+            assert payload[1] == {"action": accepted, "assistant": accepted}
+            dispatched.append(payload[1]["action"])
+            return self.transition(4, "done", 1, 1)
+
+        def capture_frames(self, workspace, info, **kwargs):
+            assert kind == "application" and info["observation_seq"] == 10 and len(calls) == 2
+            dispatched.append(kwargs)
+            return self.transition(4, "done", 1)
+
+    result = evaluate_case(Env(), model, case)
+    assert len(dispatched) == 1 and len(calls) == 2 and result["turns"] == 1
+    assert "Resubmit exactly one action" in calls[1] and "echo " not in calls[1]
+    trace = result["steps"][0]["raw_response_by_agent"]["1"]
+    first, retry = trace["model_requests"]
+    assert first["completion"] == mixed and first["submission_status"] == "rejected"
+    assert retry["completion"] == accepted and retry["submission_status"] == "accepted"
+    assert not retry["request_images"] and trace["assistant_raw"] == accepted
+    assert trace["usage"] == retry["usage"] == {"total": {"total_tokens": 32}}
+
+
+@pytest.mark.parametrize("mode", ["per_agent", "per_turn"])
+def test_codex_mixed_legacy_reply_resubmits_on_its_own_thread(mode):
+    launches = []
+    params = "<params>{\"value\":2}</params>"
+
+    def start(**kwargs):
+        prompts = []
+        launches.append(prompts)
+
+        def run(prompt, **kwargs):
+            prompts.append(prompt)
+            return SimpleNamespace(final_response=(
+                '<params>{\"value\":1}</params><tool_call>{}</tool_call>' if len(prompts) == 1 else params
+            ))
+
+        return SimpleNamespace(run=run)
+
+    agent = CodexAgent(thread_mode=mode, timeout_s=None)
+    agent._ensure_codex = lambda: SimpleNamespace(thread_start=start)
+    answer, trace = agent.forward_with_trace(OBS)
+    assert [len(prompts) for prompts in launches] == [2]
+    assert answer[1] == {"action": params, "assistant": params}
+    first, retry = trace[1]["model_requests"]
+    assert first["submission_status"] == "rejected" and retry["submission_status"] == "accepted"
+    assert len(agent._threads) == (1 if mode == "per_agent" else 0)
+
+
+def test_codex_literal_alternate_tag_in_func_arguments_does_not_trigger_a_retry(tmp_path):
+    response = '<tool_call>{"name":"Tap","arguments":{"text":"<agentark> sample"}}</tool_call>'
+    agent = _offline_workspace_sdk(lambda *args, **kwargs: SimpleNamespace(final_response=response))
+    with agent.application_workspace(tmp_path, base_executables=(sys.executable,)):
+        actions, trace = agent.forward_with_trace(OBS)
+    assert actions[1]["assistant"] == response
+    assert actions[1]["action"] == response.replace("<agentark>", r"\u003cagentark\u003e")
+    assert len(trace[1]["model_requests"]) == 1 and "agent_events" not in trace[1]
+
+
+def test_codex_passes_a_literal_func_in_legacy_params_as_data():
+    value = {"text": '<tool_call>{"name":"Tap","arguments":{}}</tool_call>'}
+    original = "<params>" + json.dumps(value) + "</params>"
+
+    def run(prompt, **kwargs):
+        return SimpleNamespace(final_response=original)
+
+    agent = CodexAgent(timeout_s=None)
+    agent._ensure_codex = lambda: SimpleNamespace(thread_start=lambda **kwargs: SimpleNamespace(run=run))
+    payload = agent.forward_with_details(OBS)[1]
+    assert payload["assistant"] == original
+    action = payload["action"]
+    assert action.startswith("<params>") and action.endswith("</params>") and "<tool_call>" not in action
+    assert json.loads(action[len("<params>"):-len("</params>")]) == value
+
+
+def test_codex_preserves_legacy_code_with_unpaired_action_markers():
+    source = 'public sealed class RobotAction { const string Marker = "<tool_call>"; }'
+    original = "<code>" + source + "</code>"
+    prompts = []
+
+    def run(prompt, **kwargs):
+        prompts.append(prompt)
+        return SimpleNamespace(final_response=original)
+
+    agent = CodexAgent(timeout_s=None)
+    agent._ensure_codex = lambda: SimpleNamespace(thread_start=lambda **kwargs: SimpleNamespace(run=run))
+    assert agent.forward_with_details(OBS)[1] == {"action": source, "assistant": original}
+    assert len(prompts) == 1
+
+
+@pytest.mark.parametrize("outer", ["params", "code"])
+def test_codex_does_not_execute_an_alternate_action_nested_in_a_legacy_envelope(outer):
+    inner = '<tool_call>{"name":"Tap","arguments":{}}</tool_call>'
+    initial = f"<{outer}>{inner}</{outer}>"
+    corrected = '<tool_call>{"name":"Wait","arguments":{"seconds":0.1}}</tool_call>'
+    outputs = iter((initial, corrected))
+    prompts = []
+
+    def run(prompt, **kwargs):
+        prompts.append(prompt)
+        return SimpleNamespace(final_response=next(outputs))
+
+    agent = CodexAgent(timeout_s=None)
+    agent._ensure_codex = lambda: SimpleNamespace(thread_start=lambda **kwargs: SimpleNamespace(run=run))
+    answer = agent.forward_with_details(OBS)
+    assert len(prompts) == 2 and answer[1]["action"] == corrected
+
+
+@pytest.mark.parametrize("sdk_accepts_images", [False, True])
+def test_codex_mixed_legacy_reply_keeps_remote_image_transport_compatible(sdk_accepts_images):
+    remote = "https://example.invalid/camera?token=private-value"
+    obs = {1: {"messages": [{"role": "user", "content": [
+        {"type": "text", "text": "Select one action"},
+        {"type": "image_url", "image_url": {"url": remote}},
+    ]}]}}
+    initial = '<tool_call>{"name":"Tap","arguments":{}}</tool_call><params>{}</params>'
+    corrected = '<tool_call>{"name":"Wait","arguments":{"seconds":0.1}}</tool_call>'
+    outputs = iter((initial, corrected))
+    prompts = []
+
+    def run(prompt, **kwargs):
+        prompts.append(prompt)
+        return SimpleNamespace(final_response=next(outputs))
+
+    agent = CodexAgent(timeout_s=None)
+    agent._ensure_codex = lambda: SimpleNamespace(thread_start=lambda **kwargs: SimpleNamespace(run=run))
+    if sdk_accepts_images:
+        agent._text_input_cls = agent._image_input_cls = SimpleNamespace
+    answer, trace = agent.forward_with_trace(obs)
+    assert answer[1]["action"] == corrected and len(prompts) == 2
+    if sdk_accepts_images:
+        assert prompts[0][1].url == remote
+    else:
+        assert isinstance(prompts[0], str)
+    first, retry = trace[1]["model_requests"]
+    assert first["request_transport"]["image_count"] == int(sdk_accepts_images)
+    assert not first["request_images"] and not retry["request_images"]
+    assert "private-value" not in str(trace)
+
+
+@pytest.mark.parametrize("outcome,error", [
+    ({"response": "<params>{}</params>"}, ValueError),
+    ({"final_response": "<params>{}</params>", "status": "interrupted"}, RuntimeError),
+    ({"final_response": "<params>{}</params>", "items": [{"type": "fileChange", "changes": []}]}, ValueError),
+])
+def test_codex_legacy_correction_requires_completed_final_response_without_tools(outcome, error):
+    initial = {"final_response": '<tool_call>{"name":"Tap","arguments":{}}</tool_call><params>{}</params>'}
+    replies = iter((initial, outcome))
+    calls = []
+
+    def run(prompt, **kwargs):
+        calls.append(prompt)
+        return next(replies)
+
+    agent = CodexAgent(timeout_s=None, thread_mode="per_turn")
+    agent._ensure_codex = lambda: SimpleNamespace(thread_start=lambda **kwargs: SimpleNamespace(run=run))
+    with pytest.raises(error):
+        agent.forward_with_trace(OBS)
+    assert len(calls) == 2
+    trace = agent.last_trace_by_agent[1]
+    assert "action_extracted" not in trace
+    assert trace["assistant_raw"] == initial["final_response"]
+
+
+@pytest.mark.parametrize("reply, tool", [
+    ('<tool_call>{"name":"Tap","arguments":{}}</tool_call><agentark>{}</agentark>', False),
+    ('<tool_call>{"name":"Tap","name":"Wait","arguments":{}}</tool_call>', False),
+    ('<tool_call>{"name":"Tap","arguments":{}}</tool_call> extra', False),
+    ('<tool_call>{"name":"Tap","arguments":{}}</tool_call>', True),
+])
+def test_codex_mixed_reply_rejects_invalid_repair_without_a_third_turn(tmp_path, reply, tool):
+    initial = '<tool_call>{"name":"Tap","arguments":{}}</tool_call>' + envelope("run_fast_policy", **RULE)
+    calls = []
+
+    def run(prompt, **kwargs):
+        calls.append(prompt)
+        if len(calls) == 1:
+            return SimpleNamespace(final_response=initial)
+        assert len(calls) == 2
+        items = [SimpleNamespace(type="fileChange", changes=[], status="completed")] if tool else []
+        return SimpleNamespace(final_response=reply, items=items)
+
+    agent = _offline_workspace_sdk(run)
+    with agent.application_workspace(tmp_path, base_executables=(sys.executable,)), pytest.raises(ValueError):
+        agent.forward_with_trace(OBS)
+    first, retry = agent.last_trace_by_agent[1]["model_requests"]
+    assert first["submission_status"] == retry["submission_status"] == "rejected"
+    assert first["completion"] == initial and retry["completion"] == reply
+    assert "action_extracted" not in agent.last_trace_by_agent[1]
 
 
 @pytest.mark.parametrize("correction,tool", [

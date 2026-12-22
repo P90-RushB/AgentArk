@@ -21,14 +21,14 @@ import threading
 import time
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import asdict, dataclass, field, is_dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .api_agent import APIAgent
 from .base_agent import BaseAgent
-from ..interaction.application import ApplicationChoice, decode_application_choice
+from ..interaction.application import ApplicationChoice, decode_application_choice, selected_func
 
 
 def normalize_codex_reasoning_effort(value: Any) -> Optional[str]:
@@ -71,6 +71,7 @@ class CodexRunOutput:
     usage: Any = None
     commands: tuple[dict, ...] = ()
     status: str = "completed"
+    thread: Any = field(default=None, repr=False, compare=False)
 
 
 class CodexAgent(BaseAgent):
@@ -85,6 +86,14 @@ class CodexAgent(BaseAgent):
         'Reply only with <agentark>{"name":"CHOICE_NAME","arguments":{...}}</agentark> '
         "using valid JSON, with no other text or control characters."
     )
+    _MIXED_CORRECTION = (
+        "Your previous reply contained mixed action tags and was rejected before submission. No environment "
+        "action was dispatched. Resubmit exactly one action using the action format declared for this "
+        "decision. Do not repeat any work, execute commands or use tools. Reply with only the complete "
+        "action block, with no other text, examples or control characters."
+    )
+    _ACTION_MARKER = re.compile(r"<\s*(/?)\s*(agentark|tool_call|params|code)\b", re.I)
+    _ACTION_BLOCK = re.compile(r"<(agentark|tool_call|params|code)>(.*?)</\1>", re.I | re.S)
 
     # Frozen parsed bodies of the English, brief-rationale and Chinese Func
     # wrappers. Never rewrite task-specific instructions or user observations.
@@ -395,8 +404,49 @@ Use an empty task_defects list when no concrete task problem was observed.
         # Never decode an action from repaired or partial text.
         # Check escaped markers as well so mixed/nested actions fail closed.
         visible = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m[1], 16)), text).replace(r"\/", "/")
-        tags = re.findall(r"<\s*(/?)\s*(agentark|tool_call|params|code)\b", visible.lower())
+        tags = CodexAgent._ACTION_MARKER.findall(visible.lower())
         return tags in ([("", "agentark")], [("", "agentark"), ("/", "agentark")])
+
+    @classmethod
+    def _action_markers(cls, text: str) -> tuple[set[str], str]:
+        kinds = {kind.lower() for _, kind in cls._ACTION_MARKER.findall(text)}
+        if len(kinds) <= 1:
+            return kinds, text
+
+        def escape_data(match: re.Match) -> str:
+            kind, body = match.groups()
+            if kind.lower() == "code":
+                return match[0]
+            try:
+                value = json.loads(body)
+            except (ValueError, RecursionError):
+                return match[0]
+            if not isinstance(value, dict):
+                return match[0]
+            # Legacy extraction and the environment both scan for literal tags.
+            # Keep those delimiters inside parsed strings as the same JSON data.
+            escaped = body.replace("<", "\\u003c").replace(">", "\\u003e")
+            return f"<{kind}>{escaped}</{kind}>"
+
+        outer_text = cls._ACTION_BLOCK.sub(escape_data, text)
+        marker_text = outer_text
+        if "code" in kinds:
+            def ignore_unpaired_code_markers(match: re.Match) -> str:
+                kind, body = match.groups()
+                if kind.lower() != "code":
+                    return match[0]
+                openings = set()
+                for closing, nested_kind in cls._ACTION_MARKER.findall(body.lower()):
+                    if closing and nested_kind in openings:
+                        return match[0]
+                    if not closing:
+                        openings.add(nested_kind)
+                # The legacy Code wrapper accepts source with an unpaired
+                # marker in a string or comment. Only the scan drops it.
+                return f"<{kind}>"
+
+            marker_text = cls._ACTION_BLOCK.sub(ignore_unpaired_code_markers, outer_text)
+        return {kind.lower() for _, kind in cls._ACTION_MARKER.findall(marker_text)}, outer_text
 
     @staticmethod
     def _remaining_time(deadline: float) -> float:
@@ -414,30 +464,48 @@ Use an empty task_defects list when no concrete task problem was observed.
         try:
             action, selection = self._application_choice(output.text, trace)
         except ValueError:
-            thread = self._threads.get(agent_idx)
-            if thread is None:
+            if output.thread is None and self._threads.get(agent_idx) is None:
                 raise
-            if deadline is not None:
-                self._remaining_time(deadline)
-            correction = CodexRenderedPrompt(self._APPLICATION_CORRECTION, [])
-            request = self._workspace_request(correction)
-            request.update(attempt=2, submission_status="not_submitted")
-            trace["model_requests"].append(request)
-            trace.setdefault("agent_events", []).append({
-                "kind": "codex_application_correction", "transport_version": self.PYTHON_WORKSPACE_TRANSPORT_VERSION,
-            })
-            try:
-                output = self._run_codex_with_timeout(
-                    correction, agent_idx=agent_idx, deadline=deadline, existing_thread=thread,
-                )
-            except Exception as exc:
-                request.update(status="failed", error_type=type(exc).__name__)
-                raise
-            self._record_workspace_output(trace, request, output)
-            request["submission_status"] = "rejected"
-            if any(event.get("type") not in ("userMessage", "agentMessage", "reasoning", "contextCompaction")
-                   for event in output.commands):
-                raise ValueError("Expected a text-only application correction without tools")
+            return self._resubmit(output, trace, agent_idx=agent_idx, deadline=deadline, mixed=False)
+        if deadline is not None:
+            self._remaining_time(deadline)
+        request["submission_status"] = "accepted"
+        return action, selection, output.text
+
+    def _resubmit(
+        self, output: CodexRunOutput, trace: dict, *, agent_idx: int, deadline: float | None, mixed: bool,
+    ):
+        first = trace["model_requests"][0]
+        first.update(attempt=1, submission_status="rejected")
+        thread = output.thread if output.thread is not None else self._threads.get(agent_idx)
+        if thread is None or output.status != "completed":
+            raise ValueError("Cannot resubmit an action without its completed decision thread")
+        if deadline is not None:
+            self._remaining_time(deadline)
+        prompt = self._MIXED_CORRECTION if mixed else self._APPLICATION_CORRECTION
+        correction = CodexRenderedPrompt(prompt, [])
+        request = self._workspace_request(correction)
+        request.update(attempt=2, submission_status="not_submitted")
+        trace["model_requests"].append(request)
+        trace.setdefault("agent_events", []).append({
+            "kind": "codex_action_correction" if mixed else "codex_application_correction",
+            "transport_version": self.PYTHON_WORKSPACE_TRANSPORT_VERSION,
+        })
+        try:
+            output = self._run_codex_with_timeout(
+                correction, agent_idx=agent_idx, deadline=deadline, existing_thread=thread,
+            )
+        except Exception as exc:
+            request.update(status="failed", error_type=type(exc).__name__)
+            raise
+        self._record_workspace_output(trace, request, output, require_completed=mixed)
+        request["submission_status"] = "rejected"
+        if any(event.get("type") not in ("userMessage", "agentMessage", "reasoning", "contextCompaction")
+               for event in output.commands):
+            raise ValueError("Expected a text-only action correction without tools")
+        if mixed:
+            action, selection = self._corrected_action(output.text, trace)
+        else:
             if not self._single_choice_marker(output.text):
                 raise ValueError("Expected one standalone <agentark> choice after correction")
             action, selection = self._application_choice(output.text, trace, allow_suffix=False)
@@ -448,6 +516,45 @@ Use an empty task_defects list when no concrete task problem was observed.
         # completion remains verbatim next to its own SDK input and usage.
         trace["assistant_raw"] = output.text
         return action, selection, output.text
+
+    def _corrected_action(self, text: str, trace: dict):
+        error = "Expected one standalone action after correction"
+        match = self._ACTION_BLOCK.fullmatch(text.strip(" \t\r\n"))
+        if match is None:
+            raise ValueError(error)
+        kind, body = match.groups()
+        kind = kind.lower()
+        tags = self._ACTION_MARKER.findall(text.lower())
+        if tags != [("", kind), ("/", kind)] or not body.strip():
+            raise ValueError(error)
+        if kind == "agentark":
+            if not self._choices or not self._single_choice_marker(text):
+                raise ValueError(error)
+            return self._application_choice(text, trace, allow_suffix=False)
+        if kind == "tool_call":
+            def unique(items):
+                value = dict(items)
+                if len(value) != len(items):
+                    raise ValueError(error)
+                return value
+
+            try:
+                if len(body.encode("utf-8")) > 131072:
+                    raise ValueError(error)
+                value = json.loads(body, object_pairs_hook=unique)
+                if (type(value) is not dict or set(value) != {"name", "arguments"}
+                        or type(value["name"]) is not str or not value["name"].strip()
+                        or type(value["arguments"]) is not dict):
+                    raise ValueError(error)
+                action = selected_func(value)
+                action.encode("utf-8")
+            except (ValueError, RecursionError):
+                raise ValueError(error) from None
+            return action, None
+        if self._application_pythons:
+            raise ValueError(error)
+        # Legacy wrappers still use their ordinary environment representation.
+        return APIAgent._extract_action(text), None
 
     def forward_with_trace(
         self,
@@ -468,20 +575,29 @@ Use an empty task_defects list when no concrete task problem was observed.
                 continue
 
             timeout = self.config.timeout_s
-            deadline = (time.monotonic() + float(timeout) if self._application_pythons
-                        and timeout is not None and float(timeout) > 0 else None)
+            deadline = (time.monotonic() + float(timeout)
+                        if timeout is not None and float(timeout) > 0 else None)
             messages = self._action_messages(obs_dict, int(agent_idx))
             rendered = self._messages_to_codex_prompt(messages, agent_idx=int(agent_idx))
             run_output = self._run_codex_with_timeout(rendered, agent_idx=int(agent_idx),
-                                                      **({"deadline": deadline} if deadline is not None else {}))
+                                                      **({"deadline": deadline}
+                                                         if self._application_pythons and deadline is not None else {}))
             response_text = run_output.text
             trace = trace_by_agent[agent_idx] = {"assistant_raw": response_text}
-            if self._application_root is not None:
+            markers, ordinary_text = self._action_markers(response_text)
+            mixed = len(markers) > 1
+            if self._application_root is not None or mixed:
                 request = self._workspace_request(rendered)
                 trace["model_requests"] = [request]
-                self._record_workspace_output(trace, request, run_output)
+                self._record_workspace_output(trace, request, run_output, require_completed=mixed)
             payload = responses[agent_idx] = {"assistant": response_text}
-            if self._choices and re.search(r"<\s*/?\s*agentark\b", response_text, re.I):
+            if mixed:
+                action_text, selection, payload["assistant"] = self._resubmit(
+                    run_output, trace, agent_idx=int(agent_idx), deadline=deadline, mixed=True,
+                )
+                if selection is not None:
+                    payload["action_selection"] = selection
+            elif self._choices and "agentark" in markers:
                 if self._application_pythons:
                     action_text, payload["action_selection"], payload["assistant"] = self._workspace_selection(
                         run_output, trace, agent_idx=int(agent_idx), deadline=deadline,
@@ -489,9 +605,9 @@ Use an empty task_defects list when no concrete task problem was observed.
                 else:
                     action_text, payload["action_selection"] = self._application_choice(response_text, trace)
             else:
-                action_text = APIAgent._extract_action(response_text)
+                action_text = APIAgent._extract_action(ordinary_text)
             payload["action"] = trace["action_extracted"] = action_text
-            if self._application_root is None:
+            if self._application_root is None and not mixed:
                 usage = self._usage_to_dict(run_output.usage)
                 if usage is not None:
                     trace["usage"] = usage
@@ -626,9 +742,9 @@ Use an empty task_defects list when no concrete task problem was observed.
     ) -> CodexRunOutput:
         def run() -> CodexRunOutput:
             if existing_thread is not None:
-                if self._threads.get(agent_idx) is not existing_thread:
+                if self.config.thread_mode == "per_agent" and self._threads.get(agent_idx) is not existing_thread:
                     raise RuntimeError("The application decision thread is no longer active")
-                return self._run_on_thread(existing_thread, rendered)
+                return self._run_on_thread(existing_thread, rendered, correction=True)
             return self._run_codex(rendered, agent_idx=agent_idx)
 
         timeout_s = self._remaining_time(deadline) if deadline is not None else self.config.timeout_s
@@ -662,13 +778,16 @@ Use an empty task_defects list when no concrete task problem was observed.
     def _run_codex(self, rendered: CodexRenderedPrompt, *, agent_idx: int) -> CodexRunOutput:
         return self._run_on_thread(self._get_thread(agent_idx), rendered)
 
-    def _run_on_thread(self, thread: Any, rendered: CodexRenderedPrompt) -> CodexRunOutput:
+    def _run_on_thread(self, thread: Any, rendered: CodexRenderedPrompt, *, correction: bool = False) -> CodexRunOutput:
         kwargs: Dict[str, Any] = {}
         if self.config.reasoning_effort is not None:
             kwargs["effort"] = self.config.reasoning_effort
         result = thread.run(self._to_sdk_input(rendered), **kwargs)
-        status = getattr(result, "status", "completed")
-        if self._application_pythons:
+        if isinstance(result, dict):
+            status, usage = result.get("status", "completed"), result.get("usage")
+        else:
+            status, usage = getattr(result, "status", "completed"), getattr(result, "usage", None)
+        if self._application_pythons or correction:
             # TurnResult.final_response is optional. Never use repr(result),
             # which can include commands and other non-final SDK items.
             text = (result.get("final_response") if isinstance(result, dict)
@@ -678,45 +797,60 @@ Use an empty task_defects list when no concrete task problem was observed.
             text = self._result_final_response(result)
         return CodexRunOutput(
             text=text,
-            usage=getattr(result, "usage", None),
-            commands=self._command_events(result) if self._application_root is not None else (),
+            usage=usage,
+            commands=self._command_events(result) if self._application_root is not None or correction else (),
             status=getattr(status, "value", status),
+            thread=thread,
         )
 
-    def _record_workspace_output(self, trace: dict, request: dict, output: CodexRunOutput) -> None:
+    def _record_workspace_output(
+        self, trace: dict, request: dict, output: CodexRunOutput, *, require_completed: bool = False,
+    ) -> None:
         request.update(status=output.status, completion=output.text)
         usage = self._usage_to_dict(output.usage)
         if usage is not None:
             # SDK totals are cumulative on a persistent thread. Keep both snapshots,
             # but only the latest cumulative total in the legacy decision field.
             trace["usage"] = usage
-            if self._application_pythons:
+            if self._application_pythons or require_completed:
                 request["usage"] = usage
         if output.commands:
             trace.setdefault("agent_events", []).extend(output.commands)
-        if self._application_pythons and output.status != "completed":
+        if (self._application_pythons or require_completed) and output.status != "completed":
             raise RuntimeError("Codex SDK application turn did not complete")
-        if self._application_pythons and not output.text.strip():
+        if (self._application_pythons or require_completed) and not output.text.strip():
             raise ValueError("Codex SDK application turn requires a nonempty final response")
 
     def _workspace_request(self, rendered: CodexRenderedPrompt) -> dict:
         """Audit only this SDK turn's ordered public inputs. The runner interns image bytes by digest."""
         parts = [{"type": "text", "text": rendered.prompt}]
         images = []
-        for url in rendered.image_urls:
+        workspace = self._application_root is not None
+        sends_images = self._text_input_cls is not None and self._image_input_cls is not None
+        image_urls = rendered.image_urls if workspace or sends_images else []
+        for url in image_urls:
             from PIL import Image
 
-            header, encoded = url.split(",", 1)
-            raw = base64.b64decode(encoded, validate=True)
-            with Image.open(io.BytesIO(raw)) as image:
-                images.append({
-                    "message_index": 0, "part_index": len(parts), "role": "user",
-                    "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw),
-                    "mime_type": header[5:].split(";", 1)[0], "width": image.width, "height": image.height,
-                })
+            try:
+                header, encoded = url.split(",", 1)
+                if not header.startswith("data:image/") or not header.endswith(";base64"):
+                    raise ValueError("Expected an inline observation image")
+                raw = base64.b64decode(encoded, validate=True)
+                with Image.open(io.BytesIO(raw)) as image:
+                    images.append({
+                        "message_index": 0, "part_index": len(parts), "role": "user",
+                        "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw),
+                        "mime_type": header[5:].split(";", 1)[0], "width": image.width, "height": image.height,
+                    })
+            except (ValueError, OSError):
+                if workspace:
+                    raise
+                # Legacy turns may submit SDK-supported remote images. Do not log
+                # their URLs or fetch them merely to fingerprint a rejected reply.
+                url = "[image URL omitted]"
             parts.append({"type": "image_url", "image_url": {"url": url}})
         transport = {"transport": "codex_sdk", "boundary": "sdk_turn_input",
-                     "image_count": len(images), "effort": self.config.reasoning_effort,
+                     "image_count": len(image_urls), "effort": self.config.reasoning_effort,
                      "sdk_added_context": "not_exposed_by_sdk"}
         if self._verified_player_flags is not None:
             transport.update(verified_player_flags=dict(self._verified_player_flags), model=self.config.model,
@@ -729,7 +863,12 @@ Use an empty task_defects list when no concrete task problem was observed.
 
     def _command_events(self, result: Any) -> tuple[dict, ...]:
         """Keep bounded command evidence. Do not copy the SDK's environment or thread config."""
+        def member(value, field, default=None):
+            return value.get(field, default) if isinstance(value, dict) else getattr(value, field, default)
+
         def relative(path):
+            if self._application_root is None:
+                return "[outside workspace]"
             path = Path(str(getattr(path, "root", path)))
             try:
                 return (self._application_root / path).resolve().relative_to(self._application_root).as_posix()
@@ -737,25 +876,27 @@ Use an empty task_defects list when no concrete task problem was observed.
                 return "[outside workspace]"
 
         commands = []
-        for wrapper in getattr(result, "items", ()):
-            item = getattr(wrapper, "root", wrapper)
-            kind = getattr(item, "type", None)
+        for wrapper in member(result, "items", ()):
+            item = member(wrapper, "root", wrapper)
+            kind = member(item, "type")
             if kind != "commandExecution":
                 event = {"kind": "codex_item", "type": kind}
                 if kind == "imageView":
-                    event["path"] = relative(item.path)
+                    event["path"] = relative(member(item, "path"))
                 elif kind == "fileChange":
-                    event["files"] = [relative(change.path) for change in item.changes[:64]]
-                    event["status"] = getattr(item.status, "value", item.status)
+                    event["files"] = [relative(member(change, "path")) for change in member(item, "changes", ())[:64]]
+                    status = member(item, "status")
+                    event["status"] = getattr(status, "value", status)
                 commands.append(event)
                 continue
-            command = item.command
-            output = item.aggregated_output or ""
+            command = member(item, "command", "")
+            output = member(item, "aggregated_output") or ""
+            status = member(item, "status")
             commands.append({
                 "kind": "codex_command", "command": command[:8192], "output": output[:4096],
                 "command_truncated": len(command) > 8192, "output_truncated": len(output) > 4096,
-                "status": getattr(item.status, "value", item.status), "exit_code": item.exit_code,
-                "duration_ms": item.duration_ms,
+                "status": getattr(status, "value", status), "exit_code": member(item, "exit_code"),
+                "duration_ms": member(item, "duration_ms"),
             })
         return tuple(commands)
 
