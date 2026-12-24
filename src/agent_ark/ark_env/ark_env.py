@@ -1087,6 +1087,80 @@ class ArkEnv(object):
     def step(self, code_act: Dict[int, Any], info: Optional[Dict[str, Any]] = None):
         return self._step(code_act, info)
 
+    def replay_realtime_v2_turn(self, source_step: dict, cut_count: int):
+        """Settle one recorded decision using the observations replayed by Unity."""
+        if not self.rollout_started or len(self.sub_env.ml_unity_id_map) != 1:
+            raise RuntimeError('Realtime replay v2 requires an active single-seat rollout')
+        if type(cut_count) is not int or cut_count < 1:
+            raise ValueError('Realtime replay v2 requires a delivered observation per turn')
+
+        source_info = source_step['info']
+        controller = source_info.get('controller')
+        is_controller = isinstance(controller, dict)
+        if is_controller:
+            if cut_count != len(controller['steps']):
+                raise ValueError('Realtime replay v2 controller cut count differs from its step count')
+        elif cut_count != 1:
+            raise ValueError('Realtime replay v2 allows multiple cuts only for a controller')
+
+        code_act = {int(uid): payload for uid, payload in source_step['actions'].items()}
+        (ml_id, uid), = self.sub_env.ml_unity_id_map.items()
+        unity_actions, expected_ml_actions = self._build_subenv_action(code_act)
+        caller_info = {'turn_index': source_step['turn_index']}
+        steps = []
+        total = {}
+        messages = []
+        ctx = self.rollout_ctx.msg_ctx
+
+        for index in range(cut_count):
+            result, sent_actions, kind = self.sub_env.replay_realtime_v2_delivery(info=caller_info)
+            receipt = result[3].get('fast_policy')
+            if not ((kind == 'ordinary' and receipt is None) or (kind == 'fast' and isinstance(receipt, dict))):
+                raise RuntimeError('Realtime replay v2 delivery kind disagrees with its policy receipt')
+            vision_op = receipt.get('vision_op') if receipt is not None else None
+            if is_controller != (vision_op == 'run_controller'):
+                raise RuntimeError('Realtime replay v2 controller delivery differs from the recorded turn')
+            if receipt is not None and receipt['sent_to_unity'] != bool(sent_actions):
+                raise RuntimeError('Realtime replay v2 fast receipt disagrees with its sent action')
+
+            if is_controller:
+                actions = {uid: {'action': sent_actions[ml_id], 'assistant': None}} if sent_actions else {}
+            else:
+                if sent_actions and {key: value or '' for key, value in sent_actions.items()} != expected_ml_actions:
+                    raise RuntimeError('Realtime replay v2 sent action differs from the recorded turn')
+                actions = unity_actions if kind == 'ordinary' or sent_actions else {}
+
+            obs, reward, done, info = self._finish_step(actions, *result)
+            if index + 1 < cut_count and info['attempt']['done']:
+                raise RuntimeError('Realtime replay v2 controller continued past an attempt boundary')
+            if is_controller:
+                steps.append(dict(receipt, action=actions.get(uid, {}).get('action'),
+                                  reward=reward, done=done, attempt=info['attempt']))
+                for seat, value in reward.items():
+                    total[seat] = total.get(seat, 0.0) + value
+                if ctx.append_only and ctx.return_mode == 'delta':
+                    messages.extend(obs[uid].get('messages') or ())
+
+        if is_controller:
+            if messages:
+                obs[uid]['messages'] = messages
+            reward = total
+            info['controller'] = {
+                'policy_id': receipt['policy_id'],
+                'status': receipt['status'],
+                'sent': sum(bool(step['sent_to_unity']) for step in steps),
+                'steps': steps,
+                'logical_actions_delta': sum(step['logical_actions_delta'] for step in steps),
+                'started_sim_time': steps[0].get('started_sim_time'),
+                'ended_sim_time': receipt['ended_sim_time'],
+            }
+        elif vision_op in ('publish_policy', 'reject_vision_program', 'capture_frames'):
+            # These operations produce host audit data. Replaying their delivery
+            # boundary settles Unity rewards without recreating workspace files.
+            auditable = ('status', 'policy_id', 'runtime_error', 'frames_saved')
+            info[vision_op] = {key: receipt[key] for key in auditable if key in receipt}
+        return obs, reward, done, info
+
     def fast_policy_manifest(self):
         """Return the current task's opted-in public sensor manifest, if available."""
         if not self.rollout_started:

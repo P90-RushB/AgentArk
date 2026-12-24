@@ -15,6 +15,7 @@ from agent_ark.ark_env.fast_policy import FastPolicyInterrupted
 from agent_ark.ark_env.fast_policy_rules import FastPolicyError, FastPolicyRgbFrame
 from agent_ark.ark_env.realtime import RealtimeWorker
 from agent_ark.ark_env.vision_program import VisionWorkspace
+from test_ark_env_rollout_semantics import make_env
 from test_fast_policy_bridge import FakePlayer, make_ark_env
 
 _CLOCK = dict(seq=3, skipped=1, time_s=.125)
@@ -258,6 +259,79 @@ def test_controller_commits_each_action_and_delivers_turn_rewards(rig, delta):
     assert [step['code_act'][1]['action'] for step in rig.transitions] == [
         command['actions'][1] for command in player.commands]
     assert not rig.work._workers
+
+
+@pytest.mark.parametrize('terminal', [False, True])
+def test_replay_controller_settles_each_cut_once_and_preserves_attempt_boundary(terminal):
+    env = make_env([], max_attempts=2)
+    env._attempt_step = 0
+    env.sub_env._take_transition_frames = lambda: {}
+    env.rollout_ctx.msg_ctx = SimpleNamespace(append_only=True, return_mode='delta')
+    transitions = []
+    env.rollout_ctx.record_transition = lambda **transition: transitions.append(transition)
+
+    def observation_messages(obs, **kwargs):
+        obs[1]['messages'] = [len(transitions)]
+        return obs
+
+    env.rollout_ctx.finalize_obs = observation_messages
+    env.rollout_ctx.on_attempt_reset = observation_messages
+    tap = '<tool_call>{"name":"Tap","arguments":{"x":3}}</tool_call>'
+
+    def delivery(action, reward, time, ended=False):
+        sent = action is not None
+        receipt = dict(vision_op='run_controller', policy_id='published-id',
+                       status='terminal' if ended else 'completed', sent_to_unity=sent,
+                       logical_actions_delta=int(sent), started_sim_time=time - .1, ended_sim_time=time)
+        realtime = dict(terminal=ended, terminal_reward=0.0)
+        result = (
+            {1: {'step_msg': 'recorded delivery'}},
+            {1: reward},
+            {1: ended, '__all__': ended},
+            {'fast_policy': receipt, 'realtime': realtime},
+        )
+        return result, {1: action} if sent else {}, 'fast'
+
+    deliveries = iter([
+        delivery(_PING, .25, .1),
+        delivery(tap, .5, .2),
+        delivery(None, .125, .3, ended=terminal),
+    ])
+    env.sub_env.replay_realtime_v2_delivery = lambda info: next(deliveries)
+    source = {'actions': {}, 'turn_index': 0, 'info': {'controller': {'steps': [{'reward': {1: 99}}] * 3}}}
+    obs, reward, done, info = env.replay_realtime_v2_turn(source, 3)
+
+    assert obs[1]['messages'] == [1, 2, 3]
+    assert reward == {1: .875} and not done['__all__']
+    assert [entry['code_act'] for entry in transitions] == [
+        {1: {'action': _PING, 'assistant': None}},
+        {1: {'action': tap, 'assistant': None}},
+        {},
+    ]
+    controller = info['controller']
+    assert controller['sent'] == controller['logical_actions_delta'] == 2
+    assert [item['reward'][1] for item in controller['steps']] == [.25, .5, .125]
+    assert info['attempt']['auto_reset'] == info['attempt']['done'] == terminal
+    assert not info['attempt']['success']
+    assert env.current_attempt_index == (2 if terminal else 1)
+    assert env._attempt_step == (0 if terminal else 2)
+    if terminal:
+        assert obs[1]['step_msg'] == 'reset-1'
+
+
+def test_replay_rejects_source_and_tape_disagreement():
+    env = make_env([])
+    env.rollout_ctx.msg_ctx = SimpleNamespace(append_only=False)
+    source = {'actions': {}, 'turn_index': 0, 'info': {'controller': {'steps': [{}, {}]}}}
+    with pytest.raises(ValueError, match='controller cut count'):
+        env.replay_realtime_v2_turn(source, 1)
+
+    result = ({1: {}}, {}, {1: False, '__all__': False}, {})
+    env.sub_env.replay_realtime_v2_delivery = lambda info: (result, {1: _PING}, 'ordinary')
+    source['info'] = {}
+    source['actions'] = {'1': {'action': '<tool_call>{"name":"Other","arguments":{}}</tool_call>'}}
+    with pytest.raises(RuntimeError, match='sent action differs'):
+        env.replay_realtime_v2_turn(source, 1)
 
 
 def test_publication_capture_and_invalid_id_do_not_invent_actions(rig):

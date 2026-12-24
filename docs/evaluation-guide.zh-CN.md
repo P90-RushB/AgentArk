@@ -862,17 +862,31 @@ replay:
 
 ### 实时动作回放
 
+实时回放适用于需要复现模型决策间隔、快策略触发时机、物理交互或计分过程的任务，
+也可以用来观察原评测中的操作。按任务的实际执行模式和记录类型选择配置。
+
+| 任务的执行方式 | 结果中的时序记录 | 回放配置 |
+| --- | --- | --- |
+| 同步任务（包括普通动画、视频观测） | 普通动作序列 | 默认回放 |
+| 实时任务，普通动作且快策略能力关闭 | `realtime_replay.version: 1` | `replay.realtime: true` |
+| 实时 Func 任务，启用快策略（结构化信息或纯视觉） | `realtime_replay.version: 2` | `replay.realtime: true` |
+
 模型推理期间仿真仍在推进，仅凭动作序列无法复现命令到达的时刻。`run_api_agent` 和
 `run_parallel_api_eval` 默认逐个 case 判断是否**自动记录动作时序**。条件是实际生效的
-`execution_mode: realtime`、单 Agent、快策略关闭、未加载历史前缀，且 reset 时
-Player 的 v1 时钟握手成功。自动录制跳过其他 case。同步任务（含动画或视频观测）沿用
-原有的评测结果格式和回放方式。
+`execution_mode: realtime`、单 Agent、未加载历史前缀，且 reset 时 Player 的 v1 时钟握手
+成功。同步任务（含动画或视频观测）沿用原有的评测结果格式和回放方式。
 
-无需添加配置或另存文件。直接在 `eval.output_path` 指定的结果 JSONL 中检查
-`realtime_replay.version: 1` 和每步派发时序。记录包含完整动作、时钟、命令回执、
-拒绝、奖励及重置和终局边界。如果后续快照缺少必要的时序数据，自动录制会输出
-`Automatic realtime record not replayable` 日志，保留评测结果，并移除
-`realtime_replay` 标记。
+直接在 `eval.output_path` 指定的结果 JSONL 中检查 `realtime_replay`。
+
+- v1 记录普通实时动作及每步派发时序。
+- v2 用于从第 1 局开始并启用受支持的实时 Func 快策略的评测。它按实际发生顺序记录传感器
+  订阅、Unity 派发 tick、观测序号、回执与每次结算。一次控制器调用可包含多组动作和观测。
+
+评测开启 `eval.fast_policy: true` 且收到受支持的快策略能力握手后，录制器自动选择回放 v2。
+回放记录格式的版本与任务的 `realtime.fast_policy_version` 是两个独立字段，前者由录制器写入。
+
+如果缺少必要的时序边界，自动录制会保留评测结果并移除回放标记。中断评测若保有完整的已结算
+前缀，可以用 `replay.allow_partial: true` 对照这部分。
 
 | `eval.record_realtime_replay` | 行为 |
 | --- | --- |
@@ -899,7 +913,7 @@ eval:
 
 回放已录制的动作时序时，显式设置 `replay.realtime: true`，从完整评测结果或精简副本中
 选取有时序记录的 case。复用同一任务包、任务参数、Player、种子、物理步长、attempt 预算
-和传输间隔。
+和传输间隔。可将原评测配置中的 `env_cfg` 复制到回放配置文件，并添加以下 `replay` 配置。
 
 ```yaml
 replay:
@@ -907,11 +921,20 @@ replay:
   realtime: true
   record_index: 0
   require_match: true
+  output_path: tmp/replay_results.jsonl
 ```
 
-回放 worker 按记录的物理 tick 和观测序号推进心跳，沿用原动作提交流程，校验派发、回执、
-拒绝、奖励及 attempt/reset 时序。回放时会重新计算物理状态，结果仍可能存在差异。
-缺少派发时序的旧实时记录无法精确复现动作调度。
+以 [回放配置示例](../config/ark_env/replay.example.yaml) 为模板，将填写好的回放配置保存到
+`tmp/replay.yaml`，在 AgentArk Python 仓库目录运行。
+
+```bash
+python -m agent_ark.ark_eval.run_replay --config tmp/replay.yaml
+```
+
+回放按记录的物理 tick 和观测序号推进心跳，沿用原动作提交流程，校验派发、回执、拒绝、奖励及
+重置和终局。v2 直接用记录的动作，无需运行模型或原快策略，也无需保存 RGB 文件。Unity 和游戏
+模拟器会重新计算状态，时序和结算对齐时仍可能有画面或模拟器帧号的差异。没有 v2 传输记录的旧
+快策略评测，可以在有足够旁录时另做推定复测，不能据此出具正式 `replay.match` 结论。
 
 ## 轨迹保存与加载
 

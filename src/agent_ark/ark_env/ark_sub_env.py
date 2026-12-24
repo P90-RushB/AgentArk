@@ -17,6 +17,7 @@ from mlagents_envs.side_channel.raw_bytes_channel import RawBytesChannel
 from agent_ark.ark_env.direct_env import EnvInfoManager, EnvWrapper, _OnDemandUnityEnvironment, _SharedXvfbManager
 from agent_ark.ark_env.realtime import RealtimeWorker, execution_mode, validate_realtime_config
 from agent_ark.ark_env.realtime_replay import validate_realtime_record
+from agent_ark.ark_env.realtime_replay_v2 import validate_replay_v2
 from agent_ark.ark_env.transition_result import encode_realtime_window
 
 
@@ -26,6 +27,8 @@ class ArkSubEnv(object):
     _realtime_replay_schedule = None
     _record_realtime = False
     _auto_record_realtime = False
+    _record_realtime_v2 = None
+    _replay_realtime_v2 = None
 
     _unity_start_lock = EnvWrapper._unity_start_lock
     _coerce_bool = staticmethod(EnvWrapper._coerce_bool)
@@ -329,8 +332,10 @@ class ArkSubEnv(object):
         """Opt into dispatch evidence on the next live reset, including attempt resets."""
         if type(enabled) is not bool:
             raise ValueError('Realtime recording must be explicitly enabled or disabled')
-        if self.realtime_replay_enabled:
+        if self.realtime_replay_enabled or self._replay_realtime_v2 is not None:
             raise ValueError('Realtime replay and live recording are mutually exclusive')
+        if enabled and self._record_realtime_v2 is not None:
+            raise ValueError('Choose only one realtime replay recording format')
         self._record_realtime = enabled
         self._auto_record_realtime = False
 
@@ -338,7 +343,8 @@ class ArkSubEnv(object):
         """Use the owner's completed reset handshake, without interrupting live heartbeats."""
         worker = self._realtime_worker
         config = self.env_info_mgr.env_config
-        if (self.realtime_replay_enabled or worker is None or not worker.supports_recording
+        if (self.realtime_replay_enabled or self._replay_realtime_v2 is not None
+                or self._record_realtime_v2 is not None or worker is None or not worker.supports_recording
                 or execution_mode(config) != 'realtime' or config['realtime'].get('fast_policy_version')
                 or len(self.ml_unity_id_map) != 1):
             return False
@@ -347,9 +353,61 @@ class ArkSubEnv(object):
 
     def enable_realtime_replay(self, record):
         """Install a validated clock schedule on a fresh environment before the first reset."""
-        if self.realtime_recording_enabled or self._realtime_worker is not None or self.env is not None:
+        if (self.realtime_recording_enabled or self._record_realtime_v2 is not None
+                or self._replay_realtime_v2 is not None or self._realtime_worker is not None or self.env is not None):
             raise RuntimeError('Realtime replay requires a fresh environment before reset')
         self._realtime_replay_schedule = validate_realtime_record(record)
+
+    @property
+    def realtime_recording_v2_enabled(self):
+        worker = self._realtime_worker
+        return worker is not None and worker.recording_v2_enabled
+
+    def enable_realtime_recording_v2(self, enabled=True, *, required=True):
+        """Request a fast-policy tape on the next reset; automatic mode can decline."""
+        if type(enabled) is not bool or type(required) is not bool:
+            raise ValueError('Realtime replay v2 recording flags must be boolean')
+        if enabled and (self.realtime_recording_enabled or self._replay_realtime_v2 is not None):
+            raise ValueError('Choose only one realtime replay recording or playback format')
+        self._record_realtime_v2 = required if enabled else None
+        if self._realtime_worker is not None:
+            self._realtime_worker.configure_recording_v2(self._record_realtime_v2)
+
+    def realtime_replay_v2_checkpoint(self):
+        worker = self._realtime_worker
+        return worker.replay_v2_checkpoint() if worker is not None else 0
+
+    def export_realtime_replay_v2(self, through):
+        if self._realtime_worker is None:
+            raise ValueError('Realtime replay v2 recording did not start')
+        return self._realtime_worker.export_replay_v2(through)
+
+    def enable_realtime_replay_v2(self, header):
+        """Validate the entire fast-policy tape before starting Unity."""
+        if (self.realtime_recording_enabled or self._record_realtime_v2 is not None
+                or self._replay_realtime_v2 is not None or self._realtime_worker is not None or self.env is not None):
+            raise RuntimeError('Realtime replay requires a fresh environment before reset')
+        events = validate_replay_v2(header)
+        self._replay_realtime_v2 = (header['fast_policy_version'], events)
+
+    def replay_realtime_v2_delivery(self, info=None):
+        if self._realtime_worker is None:
+            raise RuntimeError('Realtime replay v2 requires a reset Player')
+        self._transition_frames = {}
+        result, window, actions, kind = self._realtime_worker.replay_v2_delivery(info)
+        return self._deliver_realtime_result(result, window), actions, kind
+
+    def _validate_realtime_v2_profile(self):
+        if self._record_realtime_v2 is not True and self._replay_realtime_v2 is None:
+            return
+        config = self.env_info_mgr.env_config
+        settings = config.get('realtime')
+        version = settings.get('fast_policy_version') if isinstance(settings, dict) else None
+        if (execution_mode(config) != 'realtime' or config.get('action_mode') != 'func'
+                or type(version) is not int or version not in (1, 2)):
+            raise ValueError('Realtime replay v2 requires realtime Func mode with fast policy enabled')
+        if self._replay_realtime_v2 is not None and version != self._replay_realtime_v2[0]:
+            raise ValueError('Realtime replay v2 fast-policy version differs from the live configuration')
 
     def _validate_realtime_recording(self):
         config = self.env_info_mgr.env_config
@@ -371,6 +429,7 @@ class ArkSubEnv(object):
         EnvWrapper._validate_on_demand_video_config(self.env_info_mgr.env_config)
         if self._record_realtime or self.realtime_replay_enabled:
             self._validate_realtime_recording()
+        self._validate_realtime_v2_profile()
         if execution_mode(self.env_info_mgr.env_config) == 'realtime':
             validate_realtime_config(self.env_info_mgr.env_config)
             self._realtime_worker = RealtimeWorker(
@@ -379,6 +438,8 @@ class ArkSubEnv(object):
                 synchronous_step=self._step_sync,
                 timeout=max(150.0, self._get_unity_start_config()['timeout_wait_s'] + 30.0),
                 replay_schedule=self._realtime_replay_schedule,
+                record_v2=self._record_realtime_v2,
+                replay_v2=self._replay_realtime_v2[1] if self._replay_realtime_v2 is not None else None,
             )
             return self._realtime_worker.reset(prepared=True)
         return self._reset_prepared()
@@ -390,6 +451,7 @@ class ArkSubEnv(object):
         timing = validate_realtime_config(self.env_info_mgr.env_config)
         if self._record_realtime or self.realtime_replay_enabled:
             self._validate_realtime_recording()
+        self._validate_realtime_v2_profile()
         obs, info = self._reset_prepared()
         if timing is not None:
             self._attach_realtime_metadata(obs, info)

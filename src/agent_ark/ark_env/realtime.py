@@ -14,6 +14,10 @@ import threading
 import time
 
 from .realtime_replay import clock, supports_snapshot, validate_snapshot
+from .realtime_replay_v2 import (
+    RealtimeTapeRecorder, actions_for_tape, command_for_tape,
+    command_from_tape, playback_outcome, playback_state,
+)
 
 
 PROTOCOL_VERSION = 1
@@ -241,13 +245,19 @@ class RealtimeWorker:
     camera history. Rewards and bounded messages are accumulated until step.
     """
 
-    def __init__(self, reset, tick, close, *, synchronous_step=None, timeout=150.0, replay_schedule=None):
+    def __init__(self, reset, tick, close, *, synchronous_step=None, timeout=150.0, replay_schedule=None,
+                 record_v2=None, replay_v2=None):
         self._reset = reset
         self._tick = tick
         self._close = close
         self._synchronous_step = synchronous_step
         self._timeout = float(timeout)
         self._replay_schedule = replay_schedule
+        self._record_v2 = record_v2
+        self._v2_playback = replay_v2
+        self._v2_recorder = None
+        self._v2_cursor = 0
+        self._v2_seat = None
         self._replay_turn = 0
         self._replay_heartbeats = 0
         self._record_dispatch = False
@@ -294,6 +304,33 @@ class RealtimeWorker:
         result, window = self._call('step', (deepcopy(actions), expected_epoch, observation_seq, deepcopy(info or {}),
                                              auto_record))
         return (result, window) if include_window else result
+
+    def configure_recording_v2(self, required):
+        with self._snapshots_changed:
+            self._record_v2 = required
+            self._v2_recorder = None
+
+    @property
+    def recording_v2_enabled(self):
+        with self._snapshots_changed:
+            return self._v2_recorder is not None and not self._v2_recorder.stopped
+
+    def replay_v2_checkpoint(self):
+        with self._snapshots_changed:
+            if self._v2_playback is not None:
+                return self._v2_cursor
+            return self._v2_recorder.checkpoint if self._v2_recorder is not None else 0
+
+    def export_replay_v2(self, through):
+        with self._snapshots_changed:
+            if self._v2_recorder is None:
+                raise ValueError('Realtime replay v2 recording did not start')
+            header = self._v2_recorder.export_prefix(through)
+        # Appended events are immutable after publication.
+        return deepcopy(header)
+
+    def replay_v2_delivery(self, info=None):
+        return self._call('replay_v2_delivery', deepcopy(info or {}))
 
     def fast_policy_manifest(self):
         with self._snapshots_changed:
@@ -372,6 +409,8 @@ class RealtimeWorker:
         from agent_ark.ark_env.fast_policy import (
             FastPolicyInterrupted, FastPolicyLease, MAX_DELEGATIONS, execute_policy, validate_policy_request,
         )
+        if self._v2_playback is not None:
+            raise RuntimeError('Realtime replay v2 cannot run a live policy')
 
         if not self._api_lock.acquire(blocking=False):
             raise RuntimeError('realtime foreground API is busy')
@@ -450,7 +489,9 @@ class RealtimeWorker:
                     result = self._consume(info)
                     result[3]['fast_policy'] = receipt
                     window = self._take_history_window(meta)
-                    if vision is None or not vision.continue_after(receipt):
+                    continuing = vision is not None and vision.continue_after(receipt)
+                    self._record_v2_cut(result, 'fast', lease.command['actions'] if lease.sent else None)
+                    if not continuing:
                         return result, window
                     # A completed command releases exactly one slot. Retain the
                     # subscription and do accounting outside the snapshot lock.
@@ -626,7 +667,7 @@ class RealtimeWorker:
                 self._invalidate_observers()
             self._requests.put((kind, payload, future))
             try:
-                if kind == 'step' and self._replay_schedule is not None:
+                if kind == 'replay_v2_delivery' or (kind == 'step' and self._replay_schedule is not None):
                     return self._wait_for_replay_step(future)
                 return future.result(timeout=self._timeout)
             except FutureTimeoutError as exc:
@@ -674,8 +715,11 @@ class RealtimeWorker:
                             info.pop('_realtime_worker_record_dispatch', False) or self._replay_schedule is not None
                         )
                         if info.pop('_realtime_worker_sync', False):
-                            if self._record_dispatch:
+                            if self._record_dispatch or self._record_v2 is True or self._v2_playback is not None:
                                 raise ValueError('Realtime recording and replay require a realtime task')
+                            with self._snapshots_changed:
+                                if self._v2_recorder is not None:
+                                    self._v2_recorder.stopped = True
                             self._mode = 'sync'
                             self._epoch = None
                             self._latest = None
@@ -716,16 +760,22 @@ class RealtimeWorker:
                             self._fast_subscription_sequence = 0
                             self._observing_ready = True
                             self._capture_history = capture_history
+                            self._reset_v2(obs, meta, extension, fast_version)
                             if capture_history:
                                 self._history.start_window(meta['observation_seq'], meta['simulation_time'])
                                 self._history.append(_camera_snapshot(obs, meta))
                             self._snapshots_changed.notify_all()
                         # Replay owns a paused transport from the very first reset.
                         # An empty schedule is a valid zero-step partial recording.
-                        self._active = not self._terminal and self._replay_schedule is None
+                        self._active = (not self._terminal and self._replay_schedule is None
+                                        and self._v2_playback is None)
                         future.set_result(deepcopy((obs, info)))
                     elif kind == 'step':
+                        if self._v2_playback is not None:
+                            raise RuntimeError('Realtime replay v2 requires recorded deliveries')
                         future.set_result(self._submit(*payload))
+                    elif kind == 'replay_v2_delivery':
+                        future.set_result(self._replay_v2_delivery(payload))
                     else:
                         raise RuntimeError('unknown realtime owner operation')
                 except Exception as exc:
@@ -761,8 +811,18 @@ class RealtimeWorker:
             with self._snapshots_changed:
                 subscription = self._pending_fast_subscription
                 self._pending_fast_subscription = None
-            if subscription is not None:
-                command = {**(command or {}), 'fast_policy_subscription': subscription}
+                if subscription is not None:
+                    command = {**(command or {}), 'fast_policy_subscription': subscription}
+                recorder = self._v2_recorder
+                wire = None
+                if recorder is not None and command and not recorder.stopped:
+                    try:
+                        before = clock(snapshot_metadata(self._latest[0], self._latest[3]))
+                        wire = command_for_tape(command, self._v2_seat)
+                    except Exception:
+                        # Replay evidence must not prevent the actual command
+                        # or subscription from reaching Unity.
+                        recorder.stopped = True
             result = self._tick(command)
             obs, rewards, done, info = result
             meta = snapshot_metadata(obs, info)
@@ -776,6 +836,14 @@ class RealtimeWorker:
             raise
         extension = self._split_fast_extension(obs, info)
         with self._snapshots_changed:
+            if wire is not None and self._v2_recorder is recorder:
+                try:
+                    recorder.append({
+                        'kind': 'exchange', 'clock': list(before), 'command': wire,
+                        'after': list(clock(meta)), 'state': playback_state(meta, extension),
+                    })
+                except Exception:
+                    recorder.stopped = True
             for uid, reward in rewards.items():
                 self._rewards[uid] = self._rewards.get(uid, 0.0) + float(reward)
             self._func_errors.update((info or {}).get('func_render_errors', {}))
@@ -857,6 +925,21 @@ class RealtimeWorker:
                     raise RuntimeError('realtime command was not acknowledged by the Player')
                 self._advance(None)
         result = self._consume(info)
+        self._annotate_ordinary_result(result, command)
+        with self._snapshots_changed:
+            window = self._take_history_window(result[3]['realtime'])
+            self._record_v2_cut(result, 'ordinary', command['actions'] if command else None)
+        if dispatch is not None and (self._record_dispatch or (
+                self._fast_snapshot is None and supports_snapshot(result[3]['realtime']))):
+            # Keep transport audit data out of the observations and message history.
+            validate_snapshot(result[3]['realtime'])
+            result[3]['realtime']['dispatch'] = dispatch
+            if self._replay_schedule is not None:
+                self._replay_turn += 1
+        return result, window
+
+    @staticmethod
+    def _annotate_ordinary_result(result, command):
         if command is None:
             result[3]['realtime']['action_rejected'] = 'terminal'
             result[3]['realtime']['action_applied'] = False
@@ -887,16 +970,117 @@ class RealtimeWorker:
                     '<action_feedback>The submitted action was not executed because '
                     + reason + '.</action_feedback>'
                 )
-        with self._snapshots_changed:
-            window = self._take_history_window(result[3]['realtime'])
-        if dispatch is not None and (self._record_dispatch or (
-                self._fast_snapshot is None and supports_snapshot(result[3]['realtime']))):
-            # Keep transport audit data out of the observations and message history.
-            validate_snapshot(result[3]['realtime'])
-            result[3]['realtime']['dispatch'] = dispatch
-            if self._replay_schedule is not None:
-                self._replay_turn += 1
-        return result, window
+
+    def _reset_v2(self, obs, meta, extension, version):
+        if self._v2_playback is None and self._record_v2 is None:
+            return
+        try:
+            snapshot = {key: value for key, value in meta.items() if key != 'fast_policy'}
+            actions = snapshot.get('logical_actions')
+            sim_time = snapshot.get('simulation_time')
+            supported = (len(obs) == 1 and version in (1, 2) and isinstance(extension, dict)
+                         and extension.get('version') == version and supports_snapshot(snapshot, reset=True)
+                         and type(actions) is int and actions >= 0
+                         and type(sim_time) in (int, float) and math.isfinite(sim_time))
+            if not supported:
+                raise ValueError('Realtime replay v2 requires a single-seat fast-policy handshake')
+            self._v2_seat = next(iter(obs))
+            event = {'kind': 'reset', 'clock': list(clock(meta)), 'state': playback_state(meta, extension)}
+            if self._v2_playback is not None:
+                self._require_v2_event(event)
+                self._v2_cursor += 1
+                return
+            if self._v2_recorder is None:
+                self._v2_recorder = RealtimeTapeRecorder(version)
+            elif self._v2_recorder.version != version:
+                raise ValueError('Realtime replay v2 fast-policy version changed during the rollout')
+            self._v2_recorder.append(event)
+        except Exception:
+            if self._record_v2 is True or self._v2_playback is not None:
+                raise
+            if self._v2_recorder is not None:
+                self._v2_recorder.stopped = True
+
+    def _record_v2_cut(self, result, kind, sent_actions):
+        recorder = self._v2_recorder
+        if recorder is None or recorder.stopped:
+            return
+        try:
+            meta = result[3]['realtime']
+            event = {
+                'kind': 'cut', 'clock': list(clock(meta)), 'delivery': kind,
+                'state': playback_state(meta, self._fast_snapshot),
+                'outcome': playback_outcome(result, self._v2_seat),
+                'sent_actions': actions_for_tape(sent_actions, self._v2_seat),
+            }
+            if kind == 'fast':
+                event['fast_policy'] = {key: deepcopy(value) for key, value in result[3]['fast_policy'].items()
+                                        if key != 'episode_epoch'}
+            recorder.append(event)
+        except Exception:
+            recorder.stopped = True
+
+    def _require_v2_event(self, actual):
+        if self._v2_cursor >= len(self._v2_playback):
+            raise RuntimeError(f'Realtime replay v2 exhausted at event {self._v2_cursor}')
+        expected = self._v2_playback[self._v2_cursor]
+        if expected != actual:
+            fields = ', '.join(key for key in sorted(expected.keys() | actual.keys())
+                               if expected.get(key) != actual.get(key))
+            raise RuntimeError(f'Realtime replay v2 mismatch at event {self._v2_cursor}: {fields}')
+
+    def _advance_v2_to(self, target):
+        current = clock(snapshot_metadata(self._latest[0], self._latest[3]))
+        while current != target:
+            if self._terminal or self._timed_out or current[0] > target[0] or current[1] >= target[1]:
+                raise RuntimeError(f'Unreachable realtime replay v2 clock at event {self._v2_cursor}: '
+                                   f'expected {target}, got {current}')
+            self._advance(None)
+            observed = clock(snapshot_metadata(self._latest[0], self._latest[3]))
+            if observed[0] < current[0] or observed[1] <= current[1]:
+                raise RuntimeError(f'Realtime replay v2 clock failed to advance at event {self._v2_cursor}')
+            current = observed
+            self._replay_heartbeats += 1
+
+    def _replay_v2_delivery(self, info):
+        if self._v2_playback is None or self._latest is None:
+            raise RuntimeError('Realtime replay v2 requires a tape and a reset Player')
+        command = None
+        while self._v2_cursor < len(self._v2_playback):
+            event = self._v2_playback[self._v2_cursor]
+            if event['kind'] == 'reset':
+                raise RuntimeError(f'Realtime replay v2 expected reset before event {self._v2_cursor}')
+            at = tuple(event['clock'])
+            self._advance_v2_to(at)
+            if event['kind'] == 'exchange':
+                if self._terminal:
+                    raise RuntimeError(f'Realtime replay v2 cannot send after terminal at event {self._v2_cursor}')
+                outgoing = command_from_tape(event['command'], self._v2_seat, self._epoch)
+                if 'actions' in outgoing:
+                    command = outgoing
+                self._advance(outgoing)
+                self._replay_heartbeats += 1
+                meta = snapshot_metadata(self._latest[0], self._latest[3])
+                self._require_v2_event({**event, 'after': list(clock(meta)),
+                                        'state': playback_state(meta, self._fast_snapshot)})
+                self._v2_cursor += 1
+                continue
+            result = self._consume(info)
+            delivery = event['delivery']
+            sent = command['actions'] if command is not None else {}
+            if delivery == 'ordinary':
+                self._annotate_ordinary_result(result, command)
+            else:
+                result[3]['fast_policy'] = {**deepcopy(event['fast_policy']), 'episode_epoch': self._epoch}
+            meta = result[3]['realtime']
+            self._require_v2_event({
+                **event, 'state': playback_state(meta, self._fast_snapshot),
+                'outcome': playback_outcome(result, self._v2_seat),
+                'sent_actions': actions_for_tape(sent, self._v2_seat),
+            })
+            self._v2_cursor += 1
+            return result, self._take_history_window(meta), sent, delivery
+        raise RuntimeError(f'Realtime replay v2 exhausted at event {self._v2_cursor}')
 
     def _take_history_window(self, meta):
         if not self._capture_history:

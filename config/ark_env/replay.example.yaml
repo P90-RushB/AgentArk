@@ -11,7 +11,8 @@ replay:
   # JSONL produced by run_api_agent or run_parallel_api_eval.
   records_path: tmp/marble_stop_seed1.jsonl
   # Keep the default replay mode for synchronous tasks. Eligible single-agent
-  # realtime evaluations automatically include v1 timing in the result JSONL.
+  # realtime evaluations automatically include timing in the result JSONL
+  # (v1 for ordinary actions; v2 for supported fast-policy evaluations).
   # For timing replay, select a recorded case from that JSONL or the optional
   # compact copy, reuse the same task/runtime settings and enable the flag below.
   # Older action-only records lack a dispatch schedule.
@@ -27,6 +28,9 @@ replay:
   # group_seed: 1
   # env_id: 0
   # limit: 1
+  # To replay an explicitly selected incomplete record with confirmed steps:
+  # status: error
+  # allow_partial: true
 
   # Reuse the saved max_attempts so the replay consumes the same rollout budget.
   use_record_max_attempts: true

@@ -39,8 +39,9 @@ eval:
   stop_on_error: false
   fixed_env_id: 0
   # By default, eligible realtime cases record action timing in output_path.
-  # Requires a single agent, a v1 Player timing handshake, no fast policy and
-  # no loaded history prefix. Synchronous cases keep their existing behavior.
+  # Requires a single agent, a v1 Player timing handshake and no loaded
+  # history prefix. Ordinary actions use replay v1. Supported fast-policy
+  # Func rollouts from attempt 1 use replay v2. Synchronous cases are unchanged.
   # Omit record_realtime_replay for automatic selection. Set it to false to
   # disable timing capture or true to require support.
   # Optional separate image-free copy of recorded cases.

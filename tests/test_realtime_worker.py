@@ -19,6 +19,8 @@ from agent_ark.ark_env.realtime import (
     RealtimeWorker, _CameraSnapshot, _RealtimeWindow, _SnapshotHistory,
     execution_mode, validate_realtime_config, materialize_realtime_config,
 )
+from agent_ark.ark_env.realtime_replay import clock
+from agent_ark.ark_env.realtime_replay_v2 import RealtimeTapeRecorder, validate_replay_v2
 from agent_ark.ark_env.direct_env import EnvInfoManager, EnvWrapper
 from agent_ark.ark_env.transition_result import _VideoOptions, capture_transitions, encode_realtime_window
 from agent_ark.side_channels.agent_raw_bytes_channel import AgentRawBytesChannel
@@ -118,6 +120,202 @@ class FakeTransport:
     def close(self):
         self._owner()
         self.closed = True
+
+
+class FastReplayTransport(FakeTransport):
+    def __init__(self, *, supported=True, fast_version=2):
+        super().__init__()
+        self.supported = supported
+        self.fast_version = fast_version
+
+    def reset(self, **kwargs):
+        obs, info = super().reset(**kwargs)
+        if self.mode == 'realtime':
+            info['_realtime_worker_fast_version'] = self.fast_version
+            info['_realtime_worker_fast_interval'] = 0.1
+        return obs, info
+
+    def metadata(self):
+        meta = super().metadata()
+        meta['observation_seq'] += 1
+        if self.supported:
+            meta['last_applied_command_tick'] = self._applied_seq
+        meta['fast_policy'] = {
+            'version': self.fast_version, 'fixed_delta_seconds': 0.02, 'max_deadline_ticks': 60,
+            'camera_ids': [], 'fields': {}, 'values': {}, 'sample_valid': True,
+            'action_open': False, 'dispatch_seq': self._applied_seq,
+            'dispatch': 'dispatched' if self._applied_seq else 'none',
+            'dispatch_tick': self._applied_seq, 'dispatch_sim_time': self._applied_seq * 0.1,
+            'completed_seq': self._applied_seq, 'completion': 'completed' if self._applied_seq else 'none',
+            'completion_tick': self._applied_seq, 'completion_sim_time': self._applied_seq * 0.1,
+        }
+        if self.fast_version == 2:
+            meta['fast_policy'].update(scope_id='test', scope_revision=1, ready=True, actions=['Ping'])
+        return meta
+
+
+class RealtimeV2RecordingTest(unittest.TestCase):
+    _ping = {0: '<tool_call>{"name":"Ping","arguments":{}}</tool_call>'}
+
+    def worker(self, transport, *, required=False):
+        worker = RealtimeWorker(transport.reset, transport.tick, transport.close,
+                                synchronous_step=transport.sync_step, timeout=2, record_v2=required)
+        self.addCleanup(worker.close)
+        return worker
+
+    def test_auto_recording_can_decline_reset_without_affecting_live_actions(self):
+        transport = FastReplayTransport(supported=False)
+        worker = self.worker(transport)
+        worker.reset()
+        self.assertFalse(worker.recording_v2_enabled)
+        self.assertEqual(worker.replay_v2_checkpoint(), 0)
+        _, _, _, info = worker.step(self._ping)
+        self.assertTrue(info['realtime']['action_applied'])
+        self.assertEqual(len(transport.commands), 1)
+
+        required = self.worker(FastReplayTransport(supported=False), required=True)
+        with self.assertRaisesRegex(ValueError, 'fast-policy handshake'):
+            required.reset()
+
+    def test_auto_recording_can_decline_unencodable_reset(self):
+        transport = FastReplayTransport()
+        worker = self.worker(transport)
+        with patch('agent_ark.ark_env.realtime_replay_v2._wire_bytes', side_effect=TypeError('not JSON')):
+            worker.reset()
+        self.assertFalse(worker.recording_v2_enabled)
+        self.assertEqual(worker.replay_v2_checkpoint(), 0)
+        self.assertTrue(worker.step(self._ping)[3]['realtime']['action_applied'])
+
+    def test_auto_recording_loses_support_on_reset_but_keeps_confirmed_prefix(self):
+        for mode in ('realtime', 'sync'):
+            with self.subTest(mode=mode):
+                transport = FastReplayTransport()
+                worker = self.worker(transport)
+                try:
+                    worker.reset()
+                    worker.step(self._ping)
+                    checkpoint = worker.replay_v2_checkpoint()
+                    prefix = worker.export_replay_v2(checkpoint)
+                    transport.supported = False
+                    worker.reset(mode=mode)
+                    self.assertFalse(worker.recording_v2_enabled)
+                    self.assertEqual(worker.replay_v2_checkpoint(), checkpoint)
+                    self.assertEqual(worker.export_replay_v2(checkpoint), prefix)
+                    if mode == 'realtime':
+                        self.assertTrue(worker.step(self._ping)[3]['realtime']['action_applied'])
+                    else:
+                        self.assertEqual(worker.step(self._ping)[0][0]['action'], self._ping)
+                finally:
+                    worker.close()
+
+    def test_auto_recording_failures_preserve_a_valid_prefix_and_dispatch_actions(self):
+        def bad_post_clock(meta):
+            if meta['last_command_seq'] == 2:
+                raise ValueError('missing post-dispatch clock')
+            return clock(meta)
+
+        faults = (
+            patch('agent_ark.ark_env.realtime.clock', side_effect=ValueError('missing dispatch clock')),
+            patch('agent_ark.ark_env.realtime.clock', side_effect=bad_post_clock),
+            patch('agent_ark.ark_env.realtime_replay_v2._wire_bytes', side_effect=TypeError('not JSON')),
+            patch('agent_ark.ark_env.realtime.playback_outcome', side_effect=TypeError('bad outcome')),
+        )
+        for fault in faults:
+            with self.subTest(fault=fault.attribute, side_effect=fault.kwargs.get('side_effect')):
+                transport = FastReplayTransport()
+                worker = self.worker(transport)
+                try:
+                    worker.reset()
+                    self.assertTrue(worker.recording_v2_enabled)
+                    self.assertTrue(worker.step(self._ping)[3]['realtime']['action_applied'])
+                    checkpoint = worker.replay_v2_checkpoint()
+                    prefix = worker.export_replay_v2(checkpoint)
+                    validate_replay_v2(prefix)
+                    with fault:
+                        self.assertTrue(worker.step(self._ping)[3]['realtime']['action_applied'])
+                    self.assertFalse(worker.recording_v2_enabled)
+                    self.assertEqual(worker.replay_v2_checkpoint(), checkpoint)
+                    self.assertEqual(worker.export_replay_v2(checkpoint), prefix)
+                    self.assertTrue(worker.step(self._ping)[3]['realtime']['action_applied'])
+                    self.assertEqual(len(transport.commands), 3)
+                finally:
+                    worker.close()
+
+    def test_unacknowledged_fast_cut_freezes_before_delivery(self):
+        transport = FastReplayTransport()
+        worker = self.worker(transport)
+        worker.reset()
+        worker.step(self._ping)
+        prefix = worker.export_replay_v2(worker.replay_v2_checkpoint())
+        recorder = RealtimeTapeRecorder(2)
+        for event in prefix['events']:
+            recorder.append(event)
+
+        # The host has marked its new command sent but no Unity exchange has
+        # returned yet. A later native reply must not fill this gap retroactively.
+        recorder.append({'kind': 'cut', 'sent_actions': {'0': self._ping[0]},
+                         'fast_policy': {'sent_to_unity': True}})
+        recorder.append({'kind': 'exchange', 'command': {'actions': {'0': self._ping[0]}}})
+        self.assertTrue(recorder.stopped)
+        self.assertEqual(recorder.checkpoint, len(prefix['events']))
+        confirmed = recorder.export_prefix(recorder.checkpoint)
+        self.assertEqual(confirmed, prefix)
+        validate_replay_v2(confirmed)
+
+    def test_replay_v2_with_legacy_fast_protocol_v1(self):
+        from agent_ark.ark_env import fast_policy
+
+        class TriggerRule:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def evaluate(self, sample, *, rgb, timeout_s):
+                return 'trigger'
+
+        execute = fast_policy.execute_policy
+
+        def execute_inline(owner, lease, actions, source, *requested):
+            return execute(owner, lease, actions, source, *requested, worker_type=TriggerRule)
+
+        transport = FastReplayTransport(fast_version=1)
+        worker = self.worker(transport, required=True)
+        _, reset_info = worker.reset()
+        with patch.object(fast_policy, 'execute_policy', side_effect=execute_inline):
+            live, _ = worker.run_fast_policy(self._ping, source='trigger', fields=[], camera_ids=[],
+                                             wait_seconds=10, tail_seconds=0, info={})
+        self.assertEqual(live[3]['fast_policy']['status'], 'completed')
+        tape = worker.export_replay_v2(worker.replay_v2_checkpoint())
+        self.assertEqual(tape['fast_policy_version'], 1)
+        events = validate_replay_v2(json.loads(json.dumps(tape)))
+        self.assertEqual([event['kind'] for event in events], ['reset', 'exchange', 'cut'])
+        command = events[1]['command']
+        self.assertIn('deadline_tick', command)
+        self.assertNotIn('scope_revision', command)
+        self.assertNotIn('fast_policy_subscription', command)
+
+        transport = FastReplayTransport(fast_version=1)
+        transport.reset_count = 4
+        player = RealtimeWorker(transport.reset, transport.tick, transport.close,
+                                timeout=2, replay_v2=events)
+        self.addCleanup(player.close)
+        _, replay_reset = player.reset()
+        with patch.object(fast_policy, 'execute_policy', side_effect=AssertionError('no live policy on replay')):
+            replay, _, actions, kind = player.replay_v2_delivery()
+        self.assertEqual(kind, 'fast')
+        self.assertEqual(actions, self._ping)
+        self.assertEqual(player.replay_v2_checkpoint(), len(events))
+        self.assertEqual(replay[1:3], live[1:3])
+        original_epoch = reset_info['realtime']['episode_epoch']
+        replay_epoch = replay_reset['realtime']['episode_epoch']
+        self.assertNotEqual(replay_epoch, original_epoch)
+        self.assertEqual(replay[3]['fast_policy'], {**live[3]['fast_policy'], 'episode_epoch': replay_epoch})
+        self.assertEqual(transport.commands[0]['episode_epoch'], replay_epoch)
 
 
 class RealtimeWorkerTest(unittest.TestCase):

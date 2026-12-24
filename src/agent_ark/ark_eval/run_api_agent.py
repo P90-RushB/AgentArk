@@ -1204,6 +1204,23 @@ def _application_registrar(agent, *, allow_legacy: bool):
     return register_single
 
 
+def _realtime_evidence(sub_env, header, ordinary, fast_end, automatic, steps, *, failed=False):
+    if fast_end is not None:
+        try:
+            tape = sub_env.export_realtime_replay_v2(fast_end)
+        except ValueError as exc:
+            if not (automatic or failed):
+                raise
+            print(f'[run_api_agent] Realtime replay v2 evidence unavailable: {exc}')
+            for step in steps:
+                step.pop('realtime_replay_event_end', None)
+            return {}
+        if automatic:
+            tape['automatic'] = True
+        return {'realtime_replay': tape}
+    return {'realtime_replay': header} if ordinary else {}
+
+
 def _run_case_rollout(
     env: ArkEnv,
     model_runtime: Dict[str, Any],
@@ -1228,17 +1245,29 @@ def _run_case_rollout(
     case_max_attempts = case.get('max_attempts', max_attempts) if isinstance(case, dict) else max_attempts
     sub_env = getattr(env, 'sub_env', None)
     recording_requested = case.get('record_realtime_replay')
+    fast_case = 'fast_policy_eval' in case
+    fast_from_first_attempt = start_attempt_index in (None, 1)
+    record_fast = getattr(sub_env, 'enable_realtime_recording_v2', None)
     if recording_requested is True:
         if _has_history_prefix(history_snapshot):
-            raise ValueError('Realtime replay recording v1 does not support loaded history prefixes')
-        if 'fast_policy_eval' in case:
-            raise ValueError('Realtime replay recording v1 does not support fast policy')
-        if not callable(getattr(sub_env, 'enable_realtime_recording', None)):
+            raise ValueError('Realtime replay recording does not support loaded history prefixes')
+        if fast_case:
+            if not fast_from_first_attempt:
+                raise ValueError('Realtime replay v2 requires a rollout beginning at attempt 1')
+            if not callable(record_fast):
+                raise ValueError('Realtime replay recording requires a compatible fast policy owner')
+            record_fast()
+        elif not callable(getattr(sub_env, 'enable_realtime_recording', None)):
             raise ValueError('Realtime replay recording requires an ArkSubEnv')
-        sub_env.enable_realtime_recording()
+        else:
+            sub_env.enable_realtime_recording()
     elif (getattr(sub_env, 'realtime_recording_enabled', False)
             and not getattr(sub_env, 'realtime_replay_enabled', False)):
         sub_env.enable_realtime_recording(False)
+    if (recording_requested is None and fast_case and callable(record_fast)
+            and fast_from_first_attempt and not model_runtime.get('replay')
+            and not _has_history_prefix(history_snapshot)):
+        record_fast(required=False)
 
     started_at = time.time()
     obs, info = env.reset(
@@ -1261,12 +1290,17 @@ def _run_case_rollout(
     initial_obs = obs[unity_id]
     initial_env_cfg = getattr(env, '_selected_env_cfg', None) or getattr(env.sub_env.env_info_mgr, 'env_config', {}) or {}
     record_realtime = getattr(sub_env, 'realtime_recording_enabled', False) is True
-    if recording_requested is True and not record_realtime:
+    record_realtime_v2 = getattr(sub_env, 'realtime_recording_v2_enabled', False) is True
+    if recording_requested is True and not (record_realtime or record_realtime_v2):
         raise RuntimeError('Realtime replay recording was not activated')
     reset_plan = getattr(env, '_last_reset_plan', None)
     seeded = isinstance(reset_plan, dict) and _has_history_prefix(reset_plan.get('history_snapshot'))
-    if record_realtime and seeded:
-        raise ValueError('Realtime replay recording v1 does not support loaded history prefixes')
+    if seeded:
+        if record_realtime or (record_realtime_v2 and recording_requested is True):
+            raise ValueError('Realtime replay recording does not support loaded history prefixes')
+        if record_realtime_v2:
+            record_fast(False)
+            record_realtime_v2 = False
     automatic = False
     if (recording_requested is None and not record_realtime and not model_runtime.get('replay')
             and execution_mode(initial_env_cfg) == 'realtime' and 'fast_policy_eval' not in case
@@ -1305,6 +1339,13 @@ def _run_case_rollout(
     scoped_fast_policy = fast_policy_enabled and manifest['version'] == 2
     if record_realtime and fast_policy_enabled:
         raise ValueError('Realtime replay recording v1 requires ordinary realtime actions, without fast policy')
+    if record_realtime_v2 and not fast_policy_enabled:
+        if recording_requested is True:
+            raise ValueError('Realtime replay recording v2 requires an active fast policy profile')
+        record_fast(False)
+        record_realtime_v2 = False
+    fast_event_end = sub_env.realtime_replay_v2_checkpoint() if record_realtime_v2 else None
+    automatic_fast = recording_requested is None and record_realtime_v2
     on_demand_transitions = EnvWrapper._on_demand_video_enabled(initial_env_cfg)
     if on_demand_transitions:
         enable_transition_tools = getattr(agent, 'enable_transition_tools', None)
@@ -1454,9 +1495,14 @@ def _run_case_rollout(
 
             reward_total = float(sum(float(v) for v in (reward or {}).values()))
             total_reward += reward_total
+            if record_realtime_v2:
+                latest_checkpoint = sub_env.realtime_replay_v2_checkpoint()
+                if sub_env.realtime_recording_v2_enabled:
+                    fast_event_end = latest_checkpoint
             step_records.append({
                 'turn_index': int(turn_idx),
-                **({'actions': failed_turn['actions']} if record_realtime else {}),
+                **({'actions': failed_turn['actions']} if record_realtime or record_realtime_v2 else {}),
+                **({'realtime_replay_event_end': fast_event_end} if record_realtime_v2 else {}),
                 'action_preview': preview_action(code_act),
                 'assistant_preview': preview_assistant(code_act),
                 'reward_total': reward_total,
@@ -1505,6 +1551,8 @@ def _run_case_rollout(
     except Exception as exc:
         # Attach evidence to the original exception; callers still receive the
         # original type and stop-on-error behavior. No runtime/model retry occurs.
+        replay_evidence = _realtime_evidence(sub_env, replay_header, record_realtime, fast_event_end,
+                                             automatic_fast, step_records, failed=True)
         partial = {
             'version': 1, 'complete': False,
             'failed_turn': failed_turn,
@@ -1518,7 +1566,7 @@ def _run_case_rollout(
             'max_steps_per_attempt': max_steps_per_attempt,
             'rollout_step_budget': rollout_step_budget,
             'start_attempt_index': initial_attempt_index,
-            **({'realtime_replay': replay_header} if record_realtime else {}),
+            **replay_evidence,
             'initial_env_cfg': _to_jsonable(initial_env_cfg),
             'final_env_cfg': _to_jsonable(getattr(env, '_selected_env_cfg', None) or initial_env_cfg),
             'duration_s': round(time.time() - started_at, 4),
@@ -1538,7 +1586,7 @@ def _run_case_rollout(
         try:
             partial['initial_observation'] = _trajectory_io.encode_trajectory_value({unity_id: initial_obs})
             partial['current_observation'] = _trajectory_io.encode_trajectory_value(obs)
-            if isinstance(history_snapshot, dict) and not record_realtime:
+            if isinstance(history_snapshot, dict) and not (record_realtime or record_realtime_v2):
                 partial['reset_history_snapshot'] = _trajectory_io.encode_history_snapshot(history_snapshot)
         except Exception as capture_error:
             partial['observation_capture_error_type'] = type(capture_error).__name__
@@ -1566,9 +1614,9 @@ def _run_case_rollout(
         **({'final_obs': obs} if include_final_obs else {}),
         'reset_info': info or {},
         'loaded_history_attempt_count': count_history_prefix_attempts(history_snapshot),
-        'start_attempt_index': (initial_attempt_index if record_realtime
+        'start_attempt_index': (initial_attempt_index if record_realtime or record_realtime_v2
                                 else getattr(env, 'current_attempt_index', start_attempt_index or 1)),
-        **({'realtime_replay': replay_header} if record_realtime else {}),
+        **_realtime_evidence(sub_env, replay_header, record_realtime, fast_event_end, automatic_fast, step_records),
         'turns': len(step_records),
         'total_reward': total_reward,
         'max_attempts': resolved_max_attempts,
@@ -1589,30 +1637,38 @@ def _run_case_rollout(
     }
 
 
-def _finalize_realtime_record(result, case, *, current_attempt_index=None):
-    """Publish only complete automatic schedules. Explicit recording stays strict."""
-    from agent_ark.ark_env.realtime_replay import validate_realtime_record
+def _validate_realtime_evidence(result):
+    if result['realtime_replay'].get('version') == 2:
+        from .fast_replay import fast_replay_cut_counts
+        fast_replay_cut_counts(result)
+    else:
+        from agent_ark.ark_env.realtime_replay import validate_realtime_record
+        validate_realtime_record(result)
 
+
+def _finalize_realtime_record(result, case, *, current_attempt_index=None):
+    """Publish only confirmed automatic schedules. Explicit recording stays strict."""
     automatic = result['realtime_replay'].get('automatic') is True
     if automatic:
         result['realtime_replay_request'] = realtime_replay_request(case)
     try:
-        validate_realtime_record(result)
+        _validate_realtime_evidence(result)
     except ValueError as exc:
-        if not automatic:
+        if not automatic and 'partial_rollout' not in result:
             result.update(status='error', error_type='RealtimeReplayRecordError', error=str(exc))
             return
-        # A later receipt or attempt may lack v1 counters even on a Player
-        # that supplied all of them at reset. Preserve the live evaluation
-        # and the existing partial-rollout evidence, without claiming replay.
-        print(f'[run_api_agent] Automatic realtime record not replayable: {exc}')
+        # A compatible Player can lose a required receipt later. Preserve the
+        # live evaluation and partial evidence without claiming it can replay.
+        mode = 'Automatic' if automatic else 'Partial'
+        print(f'[run_api_agent] {mode} realtime record not replayable: {exc}')
         result.pop('realtime_replay')
-        result.pop('realtime_replay_request')
+        result.pop('realtime_replay_request', None)
         if current_attempt_index is not None:
             result['start_attempt_index'] = current_attempt_index
         for step in result['steps']:
             if 'partial_rollout' not in result:
                 step.pop('actions', None)
+            step.pop('realtime_replay_event_end', None)
             meta = step['info'].get('sub_env', {}).get('step', {}).get('realtime', {})
             meta.pop('dispatch', None)
 
@@ -1648,6 +1704,9 @@ def evaluate_case(
         sub_env = getattr(env, 'sub_env', None)
         if getattr(sub_env, '_auto_record_realtime', False) is True:
             sub_env.enable_realtime_recording(False)
+        record_fast = getattr(sub_env, 'enable_realtime_recording_v2', None)
+        if 'fast_policy_eval' in case and not model_runtime.get('replay') and callable(record_fast):
+            record_fast(False)
     attempt_summary = summarize_attempt_rewards(rollout['step_records'], rollout['reset_info'])
     seed_summary = summarize_seed_fields(
         rollout.get('initial_env_cfg'),
@@ -1833,7 +1892,7 @@ def build_error_result(model_runtime: Dict[str, Any], case: Dict[str, Any], erro
         result.update(rollout_complete=False, partial_rollout=snapshot)
         if 'realtime_replay' in partial:
             result['realtime_replay'] = deepcopy(partial['realtime_replay'])
-            if result['realtime_replay'].get('automatic'):
+            if result['realtime_replay'].get('automatic') or result['realtime_replay'].get('version') == 2:
                 _finalize_realtime_record(result, case)
         initial_cfg, final_cfg = partial['initial_env_cfg'], partial['final_env_cfg']
         result['actual_task_name'] = final_cfg.get('task_name', initial_cfg.get('task_name'))
@@ -1899,9 +1958,8 @@ def _expected_eval_resume_keys(cases: List[Dict[str, Any]], model_runtimes: List
 def _matching_eval_resume_key(record, key, expected_models, cases):
     match = matching_resume_key(record, key, expected_models)
     if match is not None and record.get('status') == 'ok' and 'realtime_replay' in record:
-        from agent_ark.ark_env.realtime_replay import validate_realtime_record
         try:
-            validate_realtime_record(record)
+            _validate_realtime_evidence(record)
         except ValueError:
             return None
     if key is None or match is not None or 'realtime_replay' in record or 'record_realtime_replay' in record:
@@ -2121,9 +2179,13 @@ def maybe_write_realtime_replay_record(
 ) -> None:
     if writer is None or 'realtime_replay' not in result:
         return
-    from agent_ark.ark_env.realtime_replay import compact_realtime_record
     try:
-        compact = compact_realtime_record(result)
+        if result['realtime_replay'].get('version') == 2:
+            from .fast_replay import compact_fast_replay_record
+            compact = compact_fast_replay_record(result)
+        else:
+            from agent_ark.ark_env.realtime_replay import compact_realtime_record
+            compact = compact_realtime_record(result)
     except ValueError as exc:
         if result.get('status') == 'ok':
             raise

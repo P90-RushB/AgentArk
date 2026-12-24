@@ -172,10 +172,12 @@ def eval_task_resume_name(task_name: str, case_or_result: dict) -> str:
     if not isinstance(request, dict):
         request = (realtime_replay_request(case_or_result) if 'task_name' in case_or_result else {})
     automatic = isinstance(replay, dict) and replay.get('automatic') is True
-    if mode is True or (isinstance(replay, dict) and replay.get('version') == 1 and not automatic):
+    version = replay.get('version') if isinstance(replay, dict) else None
+    if mode is True or (version in (1, 2) and not automatic):
         # A completed legacy result has no dispatch ledger and cannot satisfy
         # an explicitly requested replay recording run.
-        return json.dumps([name, 'realtime_replay', 1, request.get('start_attempt_index'),
+        return json.dumps([name, 'realtime_replay', version or (2 if isinstance(options, dict) else 1),
+                           request.get('start_attempt_index'),
                            request.get('max_attempts')], separators=(',', ':'))
     # Default runs retain the ordinary key. Separate explicit attempt overrides
     # so two schedules sharing a task and seed cannot overwrite one another.

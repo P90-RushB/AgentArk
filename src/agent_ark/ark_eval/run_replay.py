@@ -442,6 +442,38 @@ def _compare_realtime(source, actual, report):
     report['match'] = all(checks.values())
 
 
+def _require_replay_match(case, result, replay_cfg):
+    report = result['replay']
+    if _coerce_bool(replay_cfg.get('require_match', False), default=False) and not report['match']:
+        detail = f", first mismatch={report['first_mismatch']}" if 'first_mismatch' in report else ''
+        raise RuntimeError(f"Replay result mismatch for case_id={case['case_id']}: {report['checks']}{detail}")
+
+
+def _replay_v2(env, record, case, partial, replay_cfg):
+    from .fast_replay import replay_fast_rollout
+
+    result, reset_match, first_mismatch = replay_fast_rollout(env, record, case, partial=partial)
+    report = (compare_partial_replay_result(record, result) if partial
+              else compare_replay_result(record, result))
+    checks = report['checks']
+    checks.update(
+        realtime_transport_match=True,  # The owner validates each exchange and delivery before continuing.
+        realtime_reset_match=reset_match,
+        realtime_outcomes_match=first_mismatch is None,
+        rollout_budget_match=(partial or
+                              record.get('rollout_budget_exhausted', False) == result['rollout_budget_exhausted']),
+    )
+    if not partial:
+        checks['rollout_terminal_match'] = record.get('rollout_terminal') == result['rollout_terminal']
+        checks['attempt_rewards_match'] = record.get('attempt_rewards') == result['attempt_rewards']
+    if first_mismatch is not None:
+        report['first_mismatch'] = first_mismatch
+    report.update(realtime_replay_version=2, match=all(checks.values()))
+    result.update(source_model_name=record.get('model_name'), replay=report)
+    _require_replay_match(case, result, replay_cfg)
+    return result
+
+
 def replay_record(
     *,
     env: Any,
@@ -459,7 +491,10 @@ def replay_record(
         if not _coerce_bool(replay_cfg.get('use_record_max_attempts', True), default=True):
             raise ValueError('Realtime replay requires the recorded attempt budget')
         if case.get('history_snapshot') or record.get('loaded_history_attempt_count'):
-            raise ValueError('Realtime replay v1 does not support a loaded history prefix')
+            raise ValueError('Realtime replay does not support a loaded history prefix')
+        header = record.get('realtime_replay')
+        if isinstance(header, dict) and header.get('version') == 2:
+            return _replay_v2(env, record, case, partial, replay_cfg)
         enable = getattr(getattr(env, 'sub_env', None), 'enable_realtime_replay', None)
         if not callable(enable):
             raise ValueError('Realtime replay requires a compatible ArkEnv owner')
@@ -486,9 +521,7 @@ def replay_record(
     result['replay'] = (compare_partial_replay_result(record, result) if partial else compare_replay_result(record, result))
     if realtime:
         _compare_realtime(record, result, result['replay'])
-    if _coerce_bool(replay_cfg.get('require_match', False), default=False) and not result['replay']['match']:
-        detail = f", first mismatch={result['replay']['first_mismatch']}" if 'first_mismatch' in result['replay'] else ''
-        raise RuntimeError(f"Replay result mismatch for case_id={case['case_id']}: {result['replay']['checks']}{detail}")
+    _require_replay_match(case, result, replay_cfg)
     return result
 
 

@@ -1077,21 +1077,41 @@ regenerated from the runtime instead of stored in the original eval record.
 
 ### Realtime action replay
 
+Use realtime replay to reproduce decisions between model calls, fast-policy
+trigger timing, physical interactions, or scoring, and to inspect a previous
+rollout. Choose the replay option using the effective execution mode.
+
+| Task execution | Saved timing format | Replay configuration |
+| --- | --- | --- |
+| Synchronous (including ordinary animations and observation videos) | Ordinary action sequence | Default replay |
+| Realtime, ordinary actions with fast-policy capability disabled | `realtime_replay.version: 1` | `replay.realtime: true` |
+| Realtime Func with an active fast policy (structured or vision-only) | `realtime_replay.version: 2` | `replay.realtime: true` |
+
 Simulation advances during inference, so the action sequence alone cannot
 reproduce when commands arrived. Both `run_api_agent` and
 `run_parallel_api_eval` **automatically record action timing** for each
 eligible case. The effective mode must be `execution_mode: realtime` with a
-single agent, fast policy disabled, no loaded history prefix and a successful
-Player v1 timing handshake at reset. The recorder skips other cases by
-default. Synchronous tasks keep their usual results and replay behavior, even
-when they use animations or video.
+single agent, no loaded history prefix and a successful Player v1 timing
+handshake at reset. Synchronous tasks keep their usual results and replay
+behavior, even when they use animations or video.
 
-No new setting or file is required. Look for `realtime_replay.version: 1` and
-per-step dispatch data in the JSONL at `eval.output_path`. The record includes
-exact actions, timing, command receipts and rejections, rewards, and reset and
-terminal boundaries. If a later snapshot lacks required timing data, automatic
-recording logs `Automatic realtime record not replayable` and keeps the
-evaluation result without a `realtime_replay` header.
+Check the `realtime_replay` header in the JSONL at `eval.output_path`.
+
+- Version 1 records ordinary realtime actions and per-step dispatches.
+- Version 2 records fast-policy evaluations that begin at attempt 1 with a
+  supported realtime Func profile. Its event sequence includes sensor
+  subscriptions, dispatches anchored to Unity ticks and observation
+  sequences, receipts, and each delivered result. One controller invocation
+  can contain multiple action and observation boundaries.
+
+With `eval.fast_policy: true` and a compatible fast-policy handshake, the
+recorder automatically selects replay version 2. The recorded format version
+is independent of the task's `realtime.fast_policy_version` capability setting.
+
+If a required boundary is missing, automatic recording can keep the
+evaluation result without a replay header. A replayable failed evaluation
+contains only the completed decision prefix and supports
+`replay.allow_partial: true`. A partial replay reports prefix agreement.
 
 | `eval.record_realtime_replay` | Behavior |
 | --- | --- |
@@ -1123,7 +1143,8 @@ strict recording request cannot reuse an ordinary result.
 To replay a recorded schedule, explicitly set `replay.realtime: true`. Select
 the recorded case from the full evaluation JSONL or its compact copy. Use the
 same task parameters, packaged Player, seed, physics step, attempt budget and
-transport interval.
+transport interval. Copy the original evaluation's `env_cfg` into your replay
+configuration and add the replay options.
 
 ```yaml
 replay:
@@ -1131,13 +1152,26 @@ replay:
   realtime: true
   record_index: 0
   require_match: true
+  output_path: tmp/replay_results.jsonl
+```
+
+Start from the [replay configuration example](../config/ark_env/replay.example.yaml),
+save your configured copy to `tmp/replay.yaml`, and run the CLI from the AgentArk
+Python repository.
+
+```bash
+python -m agent_ark.ark_eval.run_replay --config tmp/replay.yaml
 ```
 
 The worker advances heartbeats to the recorded physics tick and observation
 sequence, submits each payload through the standard action path, and verifies
-dispatches, receipts, rejections, rewards and attempt/reset timing. Physics
-runs again and may diverge. Older realtime records without dispatch evidence
-cannot reproduce the schedule.
+dispatches, receipts, rejections, rewards and attempt/reset timing. Version 2
+uses the recorded decisions and needs no model, Python policy, or RGB files.
+Physics and game emulation run again. Agreement on the recorded boundaries
+and outcomes does not establish pixel or emulator-frame equality. Old fast
+policy logs without a v2 transport schedule can support a separate inferred
+reproduction if a sufficiently detailed sidecar exists. It carries no formal
+`replay.match` verdict.
 
 ## Trajectory Save And Load
 
