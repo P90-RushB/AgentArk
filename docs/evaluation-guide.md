@@ -748,6 +748,53 @@ disable list. Current GPT-6-compatible installations should use
 that advertises `ultra` for the selected model. Set `AGENTARK_CODEX_BIN` to the current Codex App/CLI
 executable when the SDK-bundled CLI does not yet support the selected model.
 
+#### Optional native Codex action tools and custom providers
+
+Set `codex_action_transport: native` on a CodexAgent model entry to submit
+ordinary actions and registered application choices (including fast policies)
+through Codex's App Server dynamic function tools. Omit this option or set it
+to `legacy` to retain the original text action protocol. Native execution
+requires a compatible Python SDK and CLI exposing the experimental dynamic
+tool RPC. The SDK 0.179.0 supports the client callback transport, and the
+Codex CLI 0.180.0-alpha.5.1 exposes the required dynamic tool schema.
+
+```yaml
+models:
+  - name: codex-native
+    agent_type: codex
+    provider: codex
+    model: gpt-6.3-astra
+    thread_mode: per_agent
+    codex_action_transport: native
+    # codex_model_provider: openrouter
+```
+
+The optional `codex_model_provider` selects an existing Codex provider ID
+for this thread. If omitted, Codex selects its configured default provider.
+For example, configure OpenRouter in Codex's user configuration and use an
+OpenRouter model slug and `codex_model_provider: openrouter` in the model
+entry. Configure the Responses endpoint, credential source and
+`wire_api = "responses"` under `model_providers.<id>` in Codex's user config.
+Providers without WebSocket support may use HTTP Responses. Visual tasks also
+require a model accepting image inputs. Codex handles provider authentication and requests.
+The provider and selected non-OpenAI model must support the Codex-compatible
+Responses API and function tool calls. Tool-call compatibility varies by
+provider and model. A live smoke test through OpenRouter with
+`deepseek/deepseek-v4.1-flash-1214` on EmbodiedArcade mode 02 verified a native
+`submit_action` and a native `run_fast_policy`, both executed by Unity. The
+test stopped after those two decisions and verified the v2 replay record.
+See the
+[Codex App Server](https://learn.chatgpt.com/docs/app-server#dynamic-tool-calls-experimental),
+[Codex provider configuration](https://learn.chatgpt.com/docs/config-file/config-reference)
+and [OpenRouter function tools](https://openrouter.ai/docs/api_reference/responses/tool-calling).
+
+An ordinary completed action-selection turn must submit exactly one registered
+action. The dynamic tool acknowledges the submission before the evaluator
+dispatches it. Invalid or multiple submissions are rejected before dispatch.
+The evaluation identity, result JSONL and trajectory metadata distinguish
+native transport versions and explicit provider selections. Legacy runs with
+an omitted provider and default transport retain their historical identity.
+
 `thread_mode` defaults to `per_agent`. This is recommended because Codex SDK
 turns include Codex-side runtime, system, and tool context in addition to
 AgentArk's visible `request_messages`. That context is not shown by the

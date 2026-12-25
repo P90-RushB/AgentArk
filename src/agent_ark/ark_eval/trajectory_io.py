@@ -21,6 +21,7 @@ except Exception:  # pragma: no cover
     Image = None
 
 from agent_ark.utils.image_utils import env_arr_to_pil_image, pil_image_to_base64
+from .evaluation_identity import CODEX_ACTION_METADATA_KEYS
 from .model_trace import referenced_image_assets
 
 
@@ -255,6 +256,8 @@ def build_eval_trajectory_record(
                if result.get('agent_type', model_runtime.get('agent_type')) is not None else {}),
             **({'evaluation_identity': deepcopy(result['evaluation_identity'])}
                if isinstance(result.get('evaluation_identity'), dict) else {}),
+            **{key: result.get(key, model_runtime.get(key))
+               for key in CODEX_ACTION_METADATA_KEYS if key in result or key in model_runtime},
         },
         'task': {
             'task_name': result.get('actual_task_name', result.get('requested_task_name', case.get('task_name'))),

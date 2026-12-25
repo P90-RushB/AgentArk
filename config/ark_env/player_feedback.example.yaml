@@ -69,6 +69,10 @@ models:
     # Add every extra MCP server name configured in your personal Codex setup.
     # node_repl and unityMCP are disabled by default even when this list is omitted.
     codex_disabled_mcp_servers: [node_repl, unityMCP]
+    # Optional native function calls during action selection (default: legacy).
+    # codex_action_transport: native
+    # Optional provider ID already configured in Codex.
+    # codex_model_provider: openrouter
     # The same SDK thread plays from observations and emits a structured report
     # after the terminal frame. Its cwd is an automatically created empty temp
     # directory rather than this source repo.

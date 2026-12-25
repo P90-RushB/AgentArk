@@ -57,6 +57,8 @@ class CodexAgentConfig:
     lean_disabled_mcp_servers: Tuple[str, ...] = ("node_repl", "unityMCP")
     black_box_playtest: bool = False
     isolated_cwd: bool = False
+    action_transport: str = "legacy"
+    model_provider: Optional[str] = None
 
 
 @dataclass
@@ -72,12 +74,22 @@ class CodexRunOutput:
     commands: tuple[dict, ...] = ()
     status: str = "completed"
     thread: Any = field(default=None, repr=False, compare=False)
+    native_selection: Any = None
+    native_audit: Optional[dict] = None
+    native_error: Optional[str] = None
 
 
 class CodexAgent(BaseAgent):
     """Run AgentArk actions through the local Codex Python SDK."""
 
     PYTHON_WORKSPACE_TRANSPORT_VERSION = 3
+    NATIVE_ACTION_TRANSPORT_VERSION = 1
+    _NATIVE_CORRECTION = (
+        "The previous decision was rejected. No environment action was dispatched. "
+        "Resubmit the intended action exactly once using a registered native action tool, "
+        "with its declared arguments. Do not repeat any shell work or other tool calls. "
+        "End the turn after receiving the provisional acknowledgement."
+    )
     _PLAYER_FLAGS = ("agents.enabled", "features.multi_agent", "features.multi_agent_v2")
     _APPLICATION_CORRECTION = (
         "Your previous application selection was rejected before submission. No environment action "
@@ -202,6 +214,8 @@ Use an empty task_defects list when no concrete task problem was observed.
         lean_disabled_mcp_servers: Optional[Sequence[str]] = None,
         black_box_playtest: bool = False,
         isolated_cwd: bool = False,
+        action_transport: str = "legacy",
+        model_provider: Optional[str] = None,
     ) -> None:
         super().__init__(name)
         normalized_context_mode = (context_mode or "default").strip().lower() or "default"
@@ -215,6 +229,10 @@ Use an empty task_defects list when no concrete task problem was observed.
         disabled_mcp_servers = self._normalize_disabled_mcp_servers(
             lean_disabled_mcp_servers
         )
+        if action_transport not in ("legacy", "native"):
+            raise ValueError("CodexAgent action_transport must be 'legacy' or 'native'")
+        if model_provider is not None and (not isinstance(model_provider, str) or not model_provider.strip()):
+            raise ValueError("CodexAgent model_provider must be a nonempty provider ID")
         self.config = CodexAgentConfig(
             model=model,
             sandbox=sandbox,
@@ -227,6 +245,8 @@ Use an empty task_defects list when no concrete task problem was observed.
             lean_disabled_mcp_servers=disabled_mcp_servers,
             black_box_playtest=bool(black_box_playtest),
             isolated_cwd=effective_isolated_cwd,
+            action_transport=action_transport,
+            model_provider=model_provider,
         )
         if self.config.thread_mode not in ("per_turn", "per_agent"):
             raise ValueError("CodexAgent thread_mode must be 'per_turn' or 'per_agent'")
@@ -244,9 +264,20 @@ Use an empty task_defects list when no concrete task problem was observed.
         self._application_pythons: tuple[str, ...] = ()
         self._verified_player_flags: dict | None = None
         self._choices: tuple[ApplicationChoice, ...] = ()
+        self._native_unusable = False
+        self._native_worker: Optional[threading.Thread] = None
+        self._native_lifecycle_lock = threading.Lock()
         self.last_trace_by_agent: dict = {}
 
     def reset(self, obs: Any = None) -> None:
+        if self.config.action_transport == "native":
+            self.close()
+            if self._native_worker is not None and self._native_worker.is_alive():
+                self._native_worker.join(timeout=2)
+                if self._native_worker.is_alive():
+                    raise RuntimeError("Cannot reset while a timed-out native Codex turn is still running")
+            self._native_worker = None
+            self._native_unusable = False
         self._threads.clear()
         self._choices = ()
         self.last_trace_by_agent = {}
@@ -303,6 +334,8 @@ Use an empty task_defects list when no concrete task problem was observed.
 
     def _action_messages(self, obs_dict: dict, agent_idx: int) -> List[dict]:
         messages = APIAgent._obs_to_messages(self, obs_dict)
+        if self.config.action_transport == "native":
+            return self._native_action_messages(messages, obs_dict, agent_idx)
         if not self._choices:
             return messages
         if self._application_root is not None:
@@ -344,7 +377,60 @@ Use an empty task_defects list when no concrete task problem was observed.
             lines.append(self._WORKSPACE_TRANSPORT)
         return [*messages, {"role": "user", "content": "\n".join(lines)}] if lines else messages
 
+    def _native_action_messages(self, messages: List[dict], obs_dict: dict, agent_idx: int) -> List[dict]:
+        from .simple_agent.action_submission import AlternateSubmission, native_choice_instructions
+        from .simple_agent.prompt_adapter import adapt_native_environment_pin
+        from .simple_agent.types import Message
+
+        adapted = []
+        for message in messages:
+            content = message.get("content")
+            if (isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict)
+                    and content[0].get("type") == "text"):
+                content = content[0].get("text")
+            if message.get("role") in ("system", "developer") and isinstance(content, str):
+                original = Message.text(message["role"], content)
+                replacement = adapt_native_environment_pin(original, application_tools=bool(self._choices))
+                if replacement != original:
+                    message = {**message, "content": replacement.parts[0].text}
+            adapted.append(message)
+        instruction = (
+            "Finish this decision with exactly one registered native action tool call. Do not output "
+            "an XML action block or a second action in prose. After the provisional tool acknowledgement, "
+            "end the turn. The next environment observation gives the actual execution outcome."
+        )
+        lines = [instruction]
+        if agent_idx not in self._threads:
+            choices = tuple(AlternateSubmission.from_choice(choice) for choice in self._choices)
+            lines.append(native_choice_instructions(choices).replace(
+                "SimpleAgent native action transport protocol", "AgentArk native action transport protocol"))
+            goals = [{"role": "user", "content": choice.objective} for choice in self._choices if choice.objective]
+            adapted = [*goals, *adapted]
+            if self._application_root is not None:
+                permissions = (
+                    "Use only the approved Python variables below to create workspace venvs. Install "
+                    "packages only from the local wheelhouse into your own venv. "
+                    if self._application_pythons else "Use only installed dependencies. "
+                )
+                lines.append(
+                    "This black-box experiment permits local shell and Python work only in the supplied "
+                    "workspace to inspect authorized observations, write and test programs or train models. "
+                    f"{permissions}Do not inspect project source, game files, other directories, processes, "
+                    "credentials, other environment variables, network resources or hidden state. "
+                    "These restrictions also apply to your code."
+                )
+        if obs_dict.get("decision_context"):
+            lines.append(obs_dict["decision_context"])
+        return [*adapted, {"role": "user", "content": "\n".join(lines)}]
+
     def close(self) -> None:
+        if self.config.action_transport == "native":
+            with self._native_lifecycle_lock:
+                self._native_unusable = True
+                transport, self._codex_cm, self._codex = self._codex_cm, None, None
+            if transport is not None:
+                transport.cancel_active()
+                transport.close()
         self._threads.clear()
         self._verified_player_flags = None
         if self._codex_cm is not None:
@@ -579,6 +665,10 @@ Use an empty task_defects list when no concrete task problem was observed.
                         if timeout is not None and float(timeout) > 0 else None)
             messages = self._action_messages(obs_dict, int(agent_idx))
             rendered = self._messages_to_codex_prompt(messages, agent_idx=int(agent_idx))
+            if self.config.action_transport == "native":
+                trace = trace_by_agent[agent_idx] = {"model_requests": [], "agent_events": []}
+                responses[agent_idx] = self._forward_native(rendered, trace, agent_idx=int(agent_idx), deadline=deadline)
+                continue
             run_output = self._run_codex_with_timeout(rendered, agent_idx=int(agent_idx),
                                                       **({"deadline": deadline}
                                                          if self._application_pythons and deadline is not None else {}))
@@ -613,6 +703,76 @@ Use an empty task_defects list when no concrete task problem was observed.
                     trace["usage"] = usage
 
         return responses, trace_by_agent
+
+    def _forward_native(self, rendered: CodexRenderedPrompt, trace: dict, *, agent_idx: int,
+                        deadline: float | None) -> dict:
+        """Return only a verified native selection; rejected turns never reach the evaluator."""
+        thread = None
+        correction_reason = ""
+        for attempt in (1, 2):
+            if attempt == 2:
+                rendered = CodexRenderedPrompt(f"{self._NATIVE_CORRECTION}\nRejection: {correction_reason}", [])
+            try:
+                output = self._run_codex_with_timeout(
+                    rendered, agent_idx=agent_idx, deadline=deadline, existing_thread=thread, native_decision=True,
+                )
+            except Exception as exc:
+                request = self._native_request(rendered, attempt)
+                request.update(status="failed", error_type=type(exc).__name__)
+                trace["model_requests"].append(request)
+                for audit in getattr(exc, "native_audits", ()):
+                    trace["agent_events"].append({"kind": "codex_native_submission", **audit})
+                raise
+            request = self._native_request(rendered, attempt)
+            request.update(status=output.status, completion=output.text, submission_status="rejected")
+            trace["model_requests"].append(request)
+            trace["assistant_raw"] = output.text
+            usage = self._usage_to_dict(output.usage)
+            if usage is not None:
+                request["usage"] = trace["usage"] = usage
+            trace["agent_events"].extend(output.commands)
+            if output.native_audit is not None:
+                trace["agent_events"].append({"kind": "codex_native_submission", **output.native_audit})
+            error = output.native_error
+            if self._ACTION_MARKER.search(output.text):
+                error = "Native decision contained a second action envelope in assistant text"
+            if attempt == 2 and any(event.get("type") not in (
+                    "userMessage", "agentMessage", "reasoning", "contextCompaction", "dynamicToolCall")
+                    for event in output.commands):
+                error = "Native action correction cannot perform other tool work"
+            if deadline is not None:
+                self._remaining_time(deadline)
+            if error is None and output.native_selection is not None and output.status == "completed":
+                request["submission_status"] = "accepted"
+                selection = output.native_selection
+                trace["action_extracted"] = selection.action
+                # Keep the actual choice in Env history even for a fresh thread later.
+                # Unmodified provider prose remains available in assistant_raw.
+                assistant = selection.action
+                if selection.action_selection is not None:
+                    body = json.dumps(selection.action_selection, ensure_ascii=True, separators=(",", ":"))
+                    assistant = "<agentark>" + body.replace("<", "\\u003c").replace(">", "\\u003e") + "</agentark>"
+                if output.text and assistant:
+                    assistant = output.text + "\n" + assistant
+                payload = {"action": selection.action, "assistant": assistant}
+                if selection.action_selection is not None:
+                    payload["action_selection"] = selection.action_selection
+                return payload
+            request["submission_error"] = error or "Missing native action selection"
+            correction_reason = request["submission_error"]
+            if output.status != "completed" or output.thread is None or attempt == 2:
+                raise ValueError(request["submission_error"])
+            thread = output.thread
+        raise RuntimeError("Native action correction did not return a selection")
+
+    def _native_request(self, rendered: CodexRenderedPrompt, attempt: int) -> dict:
+        request = self._workspace_request(rendered)
+        request.update(attempt=attempt, submission_status="not_submitted")
+        request["request_transport"].update(action_transport="native",
+                                            codex_action_transport_version=self.NATIVE_ACTION_TRANSPORT_VERSION)
+        if self.config.model_provider is not None:
+            request["request_transport"]["model_provider"] = self.config.model_provider
+        return request
 
     def forward_with_details(self, obs: Dict[int, dict]) -> Dict[int, Dict[str, Any]]:
         responses, _ = self.forward_with_trace(obs)
@@ -677,9 +837,21 @@ Use an empty task_defects list when no concrete task problem was observed.
             self._image_input_cls = ImageInput
         except ImportError:
             self._image_input_cls = None
-        self._codex_cm = self._create_codex_context(Codex)
-        enter_fn = getattr(self._codex_cm, "__enter__", None)
-        self._codex = enter_fn() if callable(enter_fn) else self._codex_cm
+        if self.config.action_transport == "native":
+            context = self._create_codex_context(Codex)
+            enter_fn = getattr(context, "__enter__", None)
+            codex = enter_fn() if callable(enter_fn) else context
+            with self._native_lifecycle_lock:
+                closed = self._native_unusable
+                if not closed:
+                    self._codex_cm, self._codex = context, codex
+            if closed:
+                codex.close()
+                raise RuntimeError("Native Codex session closed while starting")
+        else:
+            self._codex_cm = self._create_codex_context(Codex)
+            enter_fn = getattr(self._codex_cm, "__enter__", None)
+            self._codex = enter_fn() if callable(enter_fn) else self._codex_cm
         if self._application_pythons:
             try:
                 self._verified_player_flags = self._verify_player_flags(self._codex)
@@ -711,6 +883,17 @@ Use an empty task_defects list when no concrete task problem was observed.
         # Prefer an explicit model configuration, then allow the evaluation
         # environment to select a newer App/CLI runtime than the SDK bundle.
         codex_bin = self.config.codex_bin or os.environ.get("AGENTARK_CODEX_BIN")
+        if self.config.action_transport == "native":
+            from openai_codex import CodexConfig
+            from .codex_native_tools import NativeToolTransport
+
+            config_options = {"codex_bin": codex_bin}
+            if self._application_root is not None:
+                config_options["cwd"] = str(self._application_root)
+            if self._application_pythons:
+                config_options["config_overrides"] = tuple(f"{key}=false" for key in self._PLAYER_FLAGS)
+            transport = NativeToolTransport(self._choices)
+            return transport.create_client(CodexConfig(**config_options))
         if not codex_bin and self._application_root is None:
             return codex_cls()
 
@@ -738,15 +921,18 @@ Use an empty task_defects list when no concrete task problem was observed.
 
     def _run_codex_with_timeout(
         self, rendered: CodexRenderedPrompt, *, agent_idx: int, deadline: float | None = None,
-        existing_thread: Any = None,
+        existing_thread: Any = None, native_decision: bool = False,
     ) -> CodexRunOutput:
         def run() -> CodexRunOutput:
+            native = {"native_decision": True} if native_decision else {}
             if existing_thread is not None:
                 if self.config.thread_mode == "per_agent" and self._threads.get(agent_idx) is not existing_thread:
                     raise RuntimeError("The application decision thread is no longer active")
-                return self._run_on_thread(existing_thread, rendered, correction=True)
-            return self._run_codex(rendered, agent_idx=agent_idx)
+                return self._run_on_thread(existing_thread, rendered, correction=True, **native)
+            return self._run_codex(rendered, agent_idx=agent_idx, **native)
 
+        if native_decision and self._native_unusable:
+            raise RuntimeError("Native Codex session must be reset after a timed-out decision")
         timeout_s = self._remaining_time(deadline) if deadline is not None else self.config.timeout_s
         if timeout_s is None or float(timeout_s) <= 0:
             return run()
@@ -760,25 +946,44 @@ Use an empty task_defects list when no concrete task problem was observed.
                 result_queue.put(("error", exc))
 
         thread = threading.Thread(target=_target, name=f"{self.name}-codex-request", daemon=True)
+        if native_decision:
+            self._native_worker = thread
         thread.start()
         try:
             status, payload = result_queue.get(timeout=float(timeout_s))
         except queue.Empty as exc:
-            raise TimeoutError(
+            error = TimeoutError(
                 f"Codex SDK request exceeded timeout_s={float(timeout_s):g} "
                 f"for model={self.config.model!r}"
-            ) from exc
+            )
+            if native_decision:
+                with self._native_lifecycle_lock:
+                    self._native_unusable = True
+                    transport = self._codex
+                if transport is not None:
+                    error.native_audits = transport.cancel_active()
+            raise error from exc
 
         if status == "error":
+            if native_decision:
+                thread.join()
+                self._native_worker = None
             raise payload
+        if native_decision:
+            thread.join()
+            self._native_worker = None
         if isinstance(payload, CodexRunOutput):
             return payload
         return CodexRunOutput(text=str(payload or ""))
 
-    def _run_codex(self, rendered: CodexRenderedPrompt, *, agent_idx: int) -> CodexRunOutput:
-        return self._run_on_thread(self._get_thread(agent_idx), rendered)
+    def _run_codex(self, rendered: CodexRenderedPrompt, *, agent_idx: int, native_decision: bool = False) -> CodexRunOutput:
+        thread = self._get_thread(agent_idx)
+        return self._run_on_thread(thread, rendered, **({"native_decision": True} if native_decision else {}))
 
-    def _run_on_thread(self, thread: Any, rendered: CodexRenderedPrompt, *, correction: bool = False) -> CodexRunOutput:
+    def _run_on_thread(self, thread: Any, rendered: CodexRenderedPrompt, *, correction: bool = False,
+                       native_decision: bool = False) -> CodexRunOutput:
+        if native_decision:
+            return self._run_native_on_thread(thread, rendered, correction=correction)
         kwargs: Dict[str, Any] = {}
         if self.config.reasoning_effort is not None:
             kwargs["effort"] = self.config.reasoning_effort
@@ -802,6 +1007,47 @@ Use an empty task_defects list when no concrete task problem was observed.
             status=getattr(status, "value", status),
             thread=thread,
         )
+
+    def _run_native_on_thread(self, thread: Any, rendered: CodexRenderedPrompt, *, correction: bool) -> CodexRunOutput:
+        from .codex_native_tools import NativeSubmissionError
+
+        if self._native_unusable:
+            raise RuntimeError("Native Codex session is no longer usable")
+        transport = self._codex
+        if rendered.image_urls and (self._text_input_cls is None or self._image_input_cls is None):
+            raise RuntimeError("Native Codex transport cannot deliver observation images with this SDK")
+        slot = transport.begin(thread.id)
+        kwargs = {"effort": self.config.reasoning_effort} if self.config.reasoning_effort is not None else {}
+        try:
+            result = thread.run(self._to_sdk_input(rendered), **kwargs)
+        except Exception as exc:
+            audit = transport.cancel(slot)
+            # Provider exceptions can contain endpoint credentials or raw HTTP payloads.
+            error_type = TimeoutError if isinstance(exc, TimeoutError) else RuntimeError
+            error = error_type(f"Native Codex SDK turn failed ({type(exc).__name__})")
+            error.native_audits = [audit]
+            raise error from None
+        except BaseException:
+            transport.cancel(slot)
+            raise
+        status = getattr(result, "status", None)
+        text = getattr(result, "final_response", None)
+        output = CodexRunOutput(
+            text=text if isinstance(text, str) else "", usage=getattr(result, "usage", None),
+            commands=self._command_events(result) if self._application_root is not None or correction else (),
+            status=getattr(status, "value", status), thread=thread,
+        )
+        try:
+            output.native_selection = transport.finish(slot, result)
+            output.native_audit = output.native_selection.audit
+        except NativeSubmissionError as exc:
+            output.native_error, output.native_audit = str(exc), exc.audit
+        for wrapper in getattr(result, "items", ()) or ():
+            item = getattr(wrapper, "root", wrapper)
+            if getattr(item, "type", None) == "agentMessage" and self._ACTION_MARKER.search(getattr(item, "text", "") or ""):
+                output.native_error = "Native decision contained a second action envelope in assistant text"
+                break
+        return output
 
     def _record_workspace_output(
         self, trace: dict, request: dict, output: CodexRunOutput, *, require_completed: bool = False,
@@ -931,9 +1177,13 @@ Use an empty task_defects list when no concrete task problem was observed.
             "model": self.config.model,
             "cwd": self._resolve_cwd(),
         }
+        if self.config.model_provider is not None:
+            kwargs["model_provider"] = self.config.model_provider
         sandbox = self._sandbox_value(self.config.sandbox)
         if self._application_root is not None and sandbox is None:
             raise RuntimeError("This Codex SDK lacks workspace_write support")
+        if sandbox is None and self.config.action_transport == "native":
+            raise RuntimeError("This Codex SDK lacks the requested sandbox support")
         if sandbox is not None:
             kwargs["sandbox"] = sandbox
         if self.config.context_mode == "lean" or self._application_root is not None:
@@ -955,10 +1205,39 @@ Use an empty task_defects list when no concrete task problem was observed.
                 "config": (self._workspace_thread_config() if self._application_root is not None
                            else self._lean_thread_config()),
             })
+            if self.config.action_transport == "native":
+                self._filter_native_mcp_overrides(codex, kwargs["cwd"], kwargs["config"])
         thread = codex.thread_start(**kwargs)
-        if self.config.thread_mode == "per_agent":
+        if self.config.action_transport == "native":
+            with self._native_lifecycle_lock:
+                if self._native_unusable:
+                    raise RuntimeError("Native Codex session closed while creating a thread")
+                if self.config.thread_mode == "per_agent":
+                    self._threads[agent_idx] = thread
+        elif self.config.thread_mode == "per_agent":
             self._threads[agent_idx] = thread
         return thread
+
+    @staticmethod
+    def _filter_native_mcp_overrides(codex: Any, cwd: str, config: dict) -> None:
+        """Do not synthesize transportless MCP entries on a clean Codex installation."""
+        overrides = config.get("mcp_servers", {})
+        if not overrides:
+            return
+        from pydantic import BaseModel
+
+        class Settings(BaseModel):
+            config: dict
+
+        try:
+            result = codex._client.request("config/read", {"includeLayers": False, "cwd": cwd},
+                                          response_model=Settings)
+            configured = result.config.get("mcp_servers") or {}
+            if not isinstance(configured, dict):
+                raise ValueError("Invalid MCP configuration shape")
+        except Exception:
+            raise RuntimeError("Cannot verify native Codex MCP configuration") from None
+        config["mcp_servers"] = {name: settings for name, settings in overrides.items() if name in configured}
 
     def _resolve_cwd(self) -> str:
         if self._application_root is not None:

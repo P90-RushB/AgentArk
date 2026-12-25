@@ -45,7 +45,7 @@ from agent_ark.ark_eval.run_api_agent import (
 from .trajectory_io import TrajectoryJsonlWriter
 from .fast_policy import case_with_transport, eval_task_resume_name
 from .evaluation_identity import (
-    build_evaluation_identity, identity_suffix, resolved_agent_name,
+    build_evaluation_identity, codex_action_metadata, identity_suffix, resolved_agent_name,
 )
 
 
@@ -137,6 +137,7 @@ def _model_stub(model_cfg: Dict[str, Any], model_index: int) -> Dict[str, Any]:
                 'thread_mode': normalized(_normalize_codex_thread_mode, model_cfg.get('thread_mode')),
                 'codex_context_mode': context_mode,
                 'codex_disabled_mcp_servers': disabled if context_mode == 'lean' else [],
+                **codex_action_metadata(model_cfg),
             })
     return out
 

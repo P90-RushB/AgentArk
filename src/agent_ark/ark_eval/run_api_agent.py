@@ -34,7 +34,8 @@ from .fast_policy import (build_application_choices, case_with_transport, eval_f
                           step_fast_policy, vision_workspace)
 from .model_trace import capture_image_reference, referenced_image_assets
 from .evaluation_identity import (
-    build_evaluation_identity, identity_suffix, matching_resume_key, resolved_agent_name,
+    CODEX_ACTION_METADATA_KEYS, build_evaluation_identity, codex_action_metadata,
+    identity_suffix, matching_resume_key, resolved_agent_name,
 )
 
 
@@ -748,6 +749,7 @@ def build_model_runtimes(
 
         provider = str(model_cfg.get('provider', 'auto')).strip().lower() or 'auto'
         agent_spec = resolve_agent_type(model_cfg)
+        codex_metadata = codex_action_metadata(model_cfg)
         if agent_spec.backend == 'codex':
             provider = 'codex'
         model_name = str(model_cfg.get('name', f'model-{idx:02d}')).strip()
@@ -818,6 +820,11 @@ def build_model_runtimes(
                     "remove the explicit model cwd"
                 )
             agent_class = CodexAgent if agent_spec.name == 'codex' else agent_spec.load_class()
+            codex_kwargs = {}
+            if 'codex_action_transport' in codex_metadata:
+                codex_kwargs['action_transport'] = codex_metadata['codex_action_transport']
+            if 'codex_model_provider' in codex_metadata:
+                codex_kwargs['model_provider'] = codex_metadata['codex_model_provider']
             agent = agent_class(
                 name=model_name,
                 model=model_id,
@@ -831,6 +838,7 @@ def build_model_runtimes(
                 lean_disabled_mcp_servers=disabled_mcp_servers,
                 black_box_playtest=player_feedback_enabled,
                 isolated_cwd=(player_feedback_enabled or context_mode == 'lean'),
+                **codex_kwargs,
                 **agent_constructor_options(agent_spec, model_cfg),
             )
             runtimes.append({
@@ -848,6 +856,7 @@ def build_model_runtimes(
                 'codex_disabled_mcp_servers': (
                     list(disabled_mcp_servers) if context_mode == 'lean' else []
                 ),
+                **codex_metadata,
                 'player_feedback': player_feedback_cfg,
                 'agent': agent,
                 **({'agent_type': agent_spec.name} if 'agent_type' in model_cfg else {}),
@@ -1780,6 +1789,7 @@ def evaluate_case(
         'reasoning_effort': model_runtime.get('reasoning_effort'),
         'codex_context_mode': model_runtime.get('codex_context_mode'),
         'codex_disabled_mcp_servers': model_runtime.get('codex_disabled_mcp_servers'),
+        **{key: model_runtime[key] for key in CODEX_ACTION_METADATA_KEYS if key in model_runtime},
         'max_completion_tokens': model_runtime.get('max_completion_tokens'),
         'requested_task_name': rollout['requested_task_name'],
         'requested_group_seed': rollout['requested_group_seed'],
@@ -1865,6 +1875,7 @@ def build_error_result(model_runtime: Dict[str, Any], case: Dict[str, Any], erro
         'reasoning_effort': model_runtime.get('reasoning_effort'),
         'codex_context_mode': model_runtime.get('codex_context_mode'),
         'codex_disabled_mcp_servers': model_runtime.get('codex_disabled_mcp_servers'),
+        **{key: model_runtime[key] for key in CODEX_ACTION_METADATA_KEYS if key in model_runtime},
         'max_completion_tokens': model_runtime.get('max_completion_tokens'),
         'requested_task_name': case['task_name'],
         'requested_group_seed': int(case['group_seed']),

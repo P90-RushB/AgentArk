@@ -569,6 +569,44 @@ Codex 配置中的 MCP map 会按名称合并，无法用一个空 map 覆盖所
 `openai-codex` 0.179.0 与明确支持所选模型 ultra 强度的 CLI 配合使用。如果 SDK 自带 CLI
 尚不支持所选模型，请设置 `AGENTARK_CODEX_BIN` 指向当前 Codex App/CLI 可执行文件。
 
+#### 可选的 Codex 原生动作工具和自定义模型提供商
+
+在 CodexAgent 的模型配置中设置 `codex_action_transport: native`，即可通过
+Codex App Server 的动态原生函数工具提交普通动作和已注册的应用选择（包括快策略）。
+省略此项或设为 `legacy` 时沿用原有文本动作协议。原生模式需要支持实验性动态工具
+RPC 的 Python SDK 和 CLI。SDK 0.179.0 支持客户端回调，CLI 0.180.0-alpha.5.1
+已提供所需的动态工具协议定义。
+
+```yaml
+models:
+  - name: codex-native
+    agent_type: codex
+    provider: codex
+    model: gpt-6.3-astra
+    thread_mode: per_agent
+    codex_action_transport: native
+    # codex_model_provider: openrouter
+```
+
+可选项 `codex_model_provider` 指定已经配置在 Codex 中的 provider ID。
+省略时采用 Codex 配置的默认提供商。例如，在 Codex 的用户配置中设置 OpenRouter 后，
+即可在该模型条目中填写 OpenRouter 模型标识和 `codex_model_provider: openrouter`。
+自定义提供商应在 Codex 用户配置的 `model_providers.<id>` 中配置 Responses API
+端点、凭据来源和 `wire_api = "responses"`。服务没有 WebSocket 支持时可使用
+HTTP Responses 传输。使用视觉任务时，所选模型还需要支持图像输入。
+认证与模型请求由 Codex 负责。非 OpenAI 的提供商和所选模型须支持 Codex 兼容的
+Responses API 及原生函数调用，各提供商和模型的兼容程度可能不同。已使用 OpenRouter 的
+`deepseek/deepseek-v4.1-flash-1214` 在 EmbodiedArcade 02 号装置实测，普通动作和快策略
+均通过原生工具提交并由 Unity 执行。短测在两次决策后停止，v2 回放记录校验通过。参见
+[Codex App Server](https://learn.chatgpt.com/docs/app-server#dynamic-tool-calls-experimental)、
+[Codex 提供商配置](https://learn.chatgpt.com/docs/config-file/config-reference)、
+[OpenRouter 函数调用](https://openrouter.ai/docs/api_reference/responses/tool-calling)。
+
+一次正常完成的动作决策须提交且仅提交一个已注册的动作。动态工具确认收到提交，
+随后由评测器统一执行。无效或多次提交都会在执行前被拒绝。评测身份、结果 JSONL 和
+轨迹元数据会区分原生传输版本及显式指定的提供商。使用默认传输且省略提供商的旧评测
+身份保持原样。
+
 `thread_mode` 默认为 `per_agent`，推荐使用该设置。除了 AgentArk 可见的
 `request_messages`，Codex SDK turn 还包含 Codex 侧运行时、系统和工具上下文；这些
 内容不会由环境显示，但会计入 Codex token 用量。本地 MarbleStop 检查显示，即使首个

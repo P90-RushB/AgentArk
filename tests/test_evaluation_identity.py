@@ -497,6 +497,106 @@ def test_parallel_metadata_matches_production_serial_effective_values(config):
         assert serial.get(key) == parallel.get(key), key
 
 
+CODEX = {**API, 'provider': 'codex'}
+
+
+def test_codex_native_opt_in_preserves_legacy_hash_and_distinguishes_provider():
+    legacy = build_evaluation_identity(CODEX)
+    assert legacy['config_sha256'] == '8f20c71d319b90985faa931acc59536c58de838aa8e447f1458ced1f3fa23d23'
+    assert build_evaluation_identity({
+        **CODEX, 'codex_action_transport': 'legacy', 'codex_model_provider': None,
+    }) == legacy
+
+    configs = [
+        {**CODEX, 'codex_action_transport': 'native'},
+        {**CODEX, 'codex_model_provider': 'openrouter'},
+        {**CODEX, 'codex_action_transport': 'native', 'codex_model_provider': 'openrouter'},
+        {**CODEX, 'codex_action_transport': 'native', 'codex_model_provider': 'another-provider'},
+    ]
+    fingerprints = {build_evaluation_identity(config)['config_sha256'] for config in configs}
+    assert len(fingerprints) == len(configs)
+    assert legacy['config_sha256'] not in fingerprints
+
+
+@pytest.mark.parametrize('options,kwargs,metadata', [
+    ({}, {}, {}),
+    ({'codex_action_transport': 'legacy', 'codex_model_provider': None}, {}, {}),
+    ({'codex_action_transport': 'native'}, {'action_transport': 'native'},
+     {'codex_action_transport': 'native', 'codex_action_transport_version': 1}),
+    ({'codex_model_provider': 'openrouter'}, {'model_provider': 'openrouter'},
+     {'codex_model_provider': 'openrouter'}),
+    ({'codex_action_transport': 'native', 'codex_model_provider': 'openrouter'},
+     {'action_transport': 'native', 'model_provider': 'openrouter'},
+     {'codex_action_transport': 'native', 'codex_action_transport_version': 1,
+      'codex_model_provider': 'openrouter'}),
+    ({'agent_type': 'codex', 'provider': 'auto', 'codex_action_transport': 'native',
+      'codex_model_provider': ' openrouter '},
+     {'action_transport': 'native', 'model_provider': 'openrouter'},
+     {'codex_action_transport': 'native', 'codex_action_transport_version': 1,
+      'codex_model_provider': 'openrouter'}),
+])
+def test_codex_transport_constructor_serial_parallel_and_trajectory_metadata(options, kwargs, metadata):
+    from agent_ark.ark_eval.evaluation_identity import CODEX_ACTION_METADATA_KEYS
+    from agent_ark.ark_eval.trajectory_io import build_eval_trajectory_record
+
+    class FakeCodexAgent:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    cfg = {**CODEX, **options}
+    with patch('agent_ark.ark_eval.run_api_agent.CodexAgent', FakeCodexAgent):
+        serial, = build_model_runtimes([cfg])
+    parallel = runtime(cfg)
+    actual_kwargs = serial['agent'].kwargs
+    assert {key: actual_kwargs[key] for key in ('action_transport', 'model_provider')
+            if key in actual_kwargs} == kwargs
+    assert serial['evaluation_identity'] == parallel['evaluation_identity']
+
+    error = build_error_result(serial, CASE, ValueError('test'))
+    trajectory = build_eval_trajectory_record(
+        result=error, case=CASE, model_runtime=serial, history_snapshot={}, prefix_attempts=None,
+    )
+    for data in (serial, parallel, error, trajectory['source']):
+        assert {key: data[key] for key in CODEX_ACTION_METADATA_KEYS if key in data} == metadata
+
+
+@pytest.mark.parametrize('parallel', [False, True])
+@pytest.mark.parametrize('options', [
+    {'codex_action_transport': 'native'},
+    {'codex_model_provider': 'openrouter'},
+    {'codex_model_provider': 'openrouter', 'codex_action_transport': 'native'},
+])
+def test_native_or_provider_selected_codex_never_resumes_unknown_legacy_result(tmp_path, parallel, options):
+    path = tmp_path / 'results.jsonl'
+    new = {**CODEX, **options}
+    for old, expected in [
+        ({**row(), 'provider': 'codex', 'model': CODEX['model']}, False),
+        (row(CODEX), False),
+        (row(new), True),
+    ]:
+        save(path, [old])
+        if parallel:
+            pending, existing = filter_existing_parallel_jobs(build_parallel_eval_jobs([CASE], [new]), str(path))
+            assert bool(pending) is not expected
+        else:
+            existing = load_existing_eval_results(str(path), [CASE], [runtime(new)])
+        assert bool(existing) is expected
+
+
+@pytest.mark.parametrize('cfg', [
+    {**CODEX, 'codex_action_transport': 'invalid'},
+    {**CODEX, 'codex_model_provider': ''},
+    {**API, 'codex_action_transport': 'native'},
+    {**SIMPLE, 'codex_model_provider': 'openrouter'},
+    {**SIMPLE, 'provider': 'codex', 'codex_action_transport': 'native'},
+])
+def test_codex_transport_rejects_invalid_or_wrong_harness_configuration(cfg):
+    with pytest.raises(ValueError, match='codex_action_transport|codex_model_provider'):
+        build_evaluation_identity(cfg)
+    with pytest.raises(ValueError, match='codex_action_transport|codex_model_provider'):
+        build_model_runtimes([cfg])
+
+
 @pytest.mark.parametrize('old,new,expected', [
     ({'provider': 'codex'}, {'provider': 'codex'}, True),
     ({'provider': 'codex', 'codex_context_mode': 'default'},

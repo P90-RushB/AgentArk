@@ -220,6 +220,12 @@ models:
   #   codex_context_mode: lean
   #   # Add any additional personal MCP server names that must be disabled.
   #   codex_disabled_mcp_servers: [node_repl, unityMCP]
+  #   # Optional CodexAgent-only native function calls for action submission.
+  #   # Omitted/legacy retains the existing text action protocol.
+  #   codex_action_transport: native
+  #   # Optional provider ID already configured in Codex (including non-OpenAI
+  #   # Responses-compatible providers with function tools). Omit to inherit it.
+  #   # codex_model_provider: openrouter
   #
   # Fresh-thread compatibility mode. Pair with messages.return_mode: full above.
   # This restarts the Codex-side context every turn, so it is usually more expensive.

@@ -57,6 +57,41 @@ def resolved_agent_name(config: Mapping[str, Any]) -> str:
     return 'codex' if provider == 'codex' else 'api'
 
 
+CODEX_ACTION_METADATA_KEYS = (
+    'codex_action_transport', 'codex_action_transport_version', 'codex_model_provider',
+)
+
+
+def codex_action_metadata(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize the optional CodexAgent settings shared by both evaluators.
+
+    Leave legacy/default fields absent so existing identities and result rows
+    retain their original shape.
+    """
+    transport = config.get('codex_action_transport')
+    if transport is None:
+        transport = 'legacy'
+    if transport not in ('legacy', 'native'):
+        raise ValueError("codex_action_transport must be 'legacy' or 'native'")
+    model_provider = config.get('codex_model_provider')
+    if model_provider is not None:
+        if not isinstance(model_provider, str) or not model_provider.strip():
+            raise ValueError("codex_model_provider must be a nonempty Codex provider ID")
+        model_provider = model_provider.strip()
+    if transport == 'native' or model_provider is not None:
+        if resolved_agent_name(config) != 'codex':
+            raise ValueError('codex_action_transport and codex_model_provider require agent_type: codex')
+    metadata = {}
+    if transport == 'native':
+        from agent_ark.agent.codex_agent import CodexAgent
+
+        metadata['codex_action_transport'] = transport
+        metadata['codex_action_transport_version'] = CodexAgent.NATIVE_ACTION_TRANSPORT_VERSION
+    if model_provider is not None:
+        metadata['codex_model_provider'] = model_provider
+    return metadata
+
+
 def build_evaluation_identity(config: Mapping[str, Any]) -> dict[str, Any]:
     """Hash behavior settings, excluding credentials and local storage paths.
 
@@ -65,6 +100,7 @@ def build_evaluation_identity(config: Mapping[str, Any]) -> dict[str, Any]:
     """
     agent_type = resolved_agent_name(config)
     provider = str(config.get('provider', 'auto') or 'auto').strip().lower()
+    codex_metadata = codex_action_metadata(config)
     options = config.get('simple_agent', {})
     if agent_type != 'simple' and isinstance(options, Mapping):
         tools = options.get('tools')
@@ -186,6 +222,7 @@ def build_evaluation_identity(config: Mapping[str, Any]) -> dict[str, Any]:
         })
         feedback = config.get('player_feedback', False)
         fields['player_feedback_enabled'] = feedback.get('enabled', False) if isinstance(feedback, Mapping) else bool(feedback)
+        fields.update(codex_metadata)
     material = json.dumps(fields, sort_keys=True, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
     return {'version': 1, 'agent_type': agent_type,
             'config_sha256': sha256(material.encode('utf-8')).hexdigest()}
@@ -218,6 +255,15 @@ def legacy_result_matches(record: Mapping[str, Any], runtime: Mapping[str, Any])
         actual = 'human'
     if actual != expected or expected not in ('api', 'codex', 'human'):
         return False
+    if expected == 'codex':
+        # No pre-fingerprint row proves that it used a selected provider or
+        # native action transport. Those opt-in evaluations always require a
+        # matching fingerprint.
+        try:
+            if codex_action_metadata(runtime) or codex_action_metadata(record):
+                return False
+        except (TypeError, ValueError):
+            return False
     if record.get('model') is not None and runtime.get('model') is not None:
         if str(record['model']) != str(runtime['model']):
             return False
