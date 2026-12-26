@@ -218,6 +218,8 @@ def build_evaluation_identity(config: Mapping[str, Any]) -> dict[str, Any]:
             endpoint = str(config.get('base_url') or '').strip()
             fields['endpoint'] = canonical_endpoint(endpoint) if endpoint else None
     elif agent_type == 'codex':
+        if str(config.get('codex_context_mode', '')).strip().lower() == 'auto':
+            raise ValueError('Codex codex_context_mode=auto requires planned evaluation cases')
         fields.update({
             'thread_mode': config.get('thread_mode') or 'per_agent',
             'codex_context_mode': config.get('codex_context_mode') or 'lean',

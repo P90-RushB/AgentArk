@@ -38,6 +38,7 @@ from agent_ark.ark_eval.run_api_agent import (
     maybe_save_eval_trajectory,
     preserve_realtime_result_on_save_failure,
     print_summary,
+    resolve_eval_model_contexts,
     validate_command_workspaces,
     validate_player_feedback_eval_contract,
     write_result_with_realtime_evidence,
@@ -148,6 +149,7 @@ def build_parallel_eval_jobs(cases: List[Dict[str, Any]], model_cfgs: List[Dict[
     if not model_cfgs:
         raise ValueError('Parallel eval requires at least one model under models')
 
+    model_cfgs = resolve_eval_model_contexts(model_cfgs, cases)
     profiled = validate_command_workspaces(cases, model_cfgs)
     # Profile inputs can change on disk while other jobs run. Retain the
     # planned identity for resume keys and even for failed worker startup.

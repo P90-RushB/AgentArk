@@ -748,6 +748,17 @@ disable list. Current GPT-6-compatible installations should use
 that advertises `ultra` for the selected model. Set `AGENTARK_CODEX_BIN` to the current Codex App/CLI
 executable when the SDK-bundled CLI does not yet support the selected model.
 
+For a task with mode-dependent program defaults, the evaluation YAML can set
+`codex_context_mode: auto` and omit `sandbox`, `codex_sandbox` and `cwd`.
+After planning the effective cases, both runners select the existing
+`default`/`workspace_write` profile for an authorized
+`local_experimental` vision program and the existing
+`lean`/`read_only` profile otherwise. Program cases use a per-agent thread
+and a private application workspace. Every planned case in the run must have
+the same program enablement. The recorded harness identity equals the
+corresponding explicit profile, so historical explicit-profile results remain
+compatible.
+
 #### Native Codex action tools and custom providers
 
 CodexAgent defaults to `codex_action_transport: native` and submits
@@ -1162,6 +1173,22 @@ fast policy requires effective `realtime.fast_policy_version` 1 or 2. To
 disable an authored vision-only profile, set `eval.fast_policy: false` in the
 evaluation YAML and override `realtime.fast_policy_version: 0` and
 `task_params.fast_policy_input: structured` under `env_cfg.env_config_overrides`.
+
+An opted-in task may also declare portable `eval.vision_program` defaults in
+its `task_config.yaml` (`enabled`, `mode`, `max_sim_seconds`, and
+`max_actions_per_delegation`). A matching vision-only v2 case inherits these
+fields, with explicit evaluator values taking precedence field by field.
+The evaluation YAML must authorize local execution with
+`eval.execution_profile: local_experimental`; a task cannot supply this
+authorization or interpreter paths. Set `eval.vision_program.enabled: false`
+to use only the restricted fast-policy rules. Disabling fast policy or
+selecting structured input also suppresses the inherited program, while an
+explicit incompatible program request still fails validation.
+
+Unless the evaluation YAML supplies `eval.vision_program.python_executable`
+or `eval.vision_program.python_environment`, program execution uses AgentArk's
+existing host Python interpreter. These two interpreter-selection options are
+mutually exclusive.
 
 With fast policy enabled and a compatible handshake, the recorder
 automatically selects replay version 2. The recorded format version is

@@ -161,6 +161,36 @@ def task_fast_policy_options(eval_cfg: dict, task_eval: dict, runtime: dict, *, 
             f'Task {task_name!r}: eval.fast_policy=false requires realtime.fast_policy_version=0; '
             'when disabling a vision-only profile, also set task_params.fast_policy_input=structured'
         )
+    if 'vision_program' in task_eval:
+        task_program = task_eval['vision_program']
+        if type(task_program) is not dict or type(task_program.get('enabled', False)) is not bool:
+            raise ValueError(f'Task {task_name!r}: eval.vision_program requires a mapping with a boolean enabled field')
+        if set(task_program) - {'enabled', 'mode', 'max_sim_seconds', 'max_actions_per_delegation'}:
+            raise ValueError(
+                f'Task {task_name!r}: eval.vision_program may only declare portable program defaults; '
+                'set Python environments and execution permissions in the evaluation YAML'
+            )
+        operator_program = eval_cfg.get('vision_program', {})
+        if type(operator_program) is not dict:
+            raise ValueError('eval.vision_program requires a mapping with a boolean enabled field')
+
+        # Explicit environment overrides may select ordinary actions or
+        # structured data instead of the task's default vision-only profile.
+        # Suppress just the inherited enable flag; an explicit incompatible
+        # operator request still fails the ordinary program validation.
+        params = runtime.get('task_params')
+        program_defaults = dict(task_program)
+        if (not enabled or version != 2 or not isinstance(params, dict)
+                or params.get('fast_policy_input') != 'vision_only'):
+            program_defaults.pop('enabled', None)
+        program = {**program_defaults, **operator_program}
+        if (program.get('enabled') is True and 'enabled' not in operator_program
+                and effective_eval.get('execution_profile') != 'local_experimental'):
+            raise ValueError(
+                f'Task {task_name!r} defaults to vision_program; set eval.execution_profile=local_experimental '
+                'in the evaluation YAML to authorize local execution, or set eval.vision_program.enabled=false'
+            )
+        effective_eval['vision_program'] = program
     return eval_fast_policy_options(effective_eval, {'env_config_overrides': runtime})
 
 

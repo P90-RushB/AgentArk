@@ -569,6 +569,14 @@ Codex 配置中的 MCP map 会按名称合并，无法用一个空 map 覆盖所
 `openai-codex` 0.179.0 与明确支持所选模型 ultra 强度的 CLI 配合使用。如果 SDK 自带 CLI
 尚不支持所选模型，请设置 `AGENTARK_CODEX_BIN` 指向当前 Codex App/CLI 可执行文件。
 
+对于使用不同模式快策略预设的任务，可在评测 YAML 中设置
+`codex_context_mode: auto`，并省略 `sandbox`、`codex_sandbox` 和 `cwd`。
+两个评测入口会在解析实际 case 后选择相应配置。已授权
+`local_experimental` 视觉程序的 case 使用 `default`/`workspace_write`，
+其他 case 使用 `lean`/`read_only`。视觉程序使用 per-agent thread 和独立
+应用工作区，同一批 case 的视觉程序启用状态应一致。结果中的身份指纹与相同的
+显式配置一致，兼容此前使用显式配置的评测结果。
+
 #### Codex 原生动作工具和自定义模型提供商
 
 CodexAgent 默认采用 `codex_action_transport: native`，通过 Codex App Server 的动态
@@ -927,6 +935,19 @@ replay:
 `realtime.fast_policy_version` 为 1 或 2。要关闭任务预设的纯视觉快策略，在评测 YAML 中
 设置 `eval.fast_policy: false`，并在 `env_cfg.env_config_overrides` 下设置
 `realtime.fast_policy_version: 0` 和 `task_params.fast_policy_input: structured`。
+
+声明了 `eval.fast_policy` 的任务也可在 `task_config.yaml` 中用
+`eval.vision_program` 设置可移植的视觉程序默认配置（`enabled`、`mode`、
+`max_sim_seconds` 和 `max_actions_per_delegation`）。适用的纯视觉 v2 case
+继承这些字段，评测 YAML 中的显式设置逐字段覆盖任务默认值。必须由评测 YAML
+通过 `eval.execution_profile: local_experimental` 授权本地程序执行，任务配置
+不能提供该授权或解释器路径。设置 `eval.vision_program.enabled: false` 可使用
+受限规则快策略。关闭快策略或选择结构化输入也会关闭继承的视觉程序；显式启用
+与实际环境配置不兼容的视觉程序仍会报错。
+
+评测 YAML 省略 `eval.vision_program.python_executable` 和
+`eval.vision_program.python_environment` 时，视觉程序沿用 AgentArk 所在的
+Python 解释器。这两个解释器选择选项互斥。
 
 评测开启快策略且收到受支持的快策略能力握手后，录制器自动选择回放 v2。
 回放记录格式的版本与任务的 `realtime.fast_policy_version` 是两个独立字段，前者由录制器写入。

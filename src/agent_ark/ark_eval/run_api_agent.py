@@ -88,9 +88,49 @@ def _normalize_codex_context_mode(value: Any) -> str:
         return 'lean'
     normalized = str(value).strip().lower()
     allowed = {'default', 'lean'}
+    if normalized == 'auto':
+        raise ValueError('Codex codex_context_mode=auto requires planned evaluation cases')
     if normalized not in allowed:
         raise ValueError("Codex codex_context_mode must be 'default' or 'lean'")
     return normalized
+
+
+def resolve_eval_model_contexts(
+    model_cfgs: List[Dict[str, Any]], cases: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Resolve an explicitly automatic Codex context before runtime and resume planning."""
+    resolved = []
+    for model_cfg in model_cfgs:
+        if (not isinstance(model_cfg, dict)
+                or str(model_cfg.get('codex_context_mode', '')).strip().lower() != 'auto'):
+            resolved.append(model_cfg)
+            continue
+        if resolved_agent_name(model_cfg) != 'codex':
+            raise ValueError('codex_context_mode=auto requires CodexAgent')
+        if any(key in model_cfg for key in ('sandbox', 'codex_sandbox', 'cwd')):
+            raise ValueError('codex_context_mode=auto selects the sandbox and workspace; omit sandbox, codex_sandbox and cwd')
+        programs = []
+        for case in cases:
+            policy = case.get('fast_policy_eval', {})
+            if not isinstance(policy, dict):
+                raise ValueError('codex_context_mode=auto requires planned fast_policy_eval mappings')
+            program = policy.get('vision_program')
+            if program is not None and not isinstance(program, dict):
+                raise ValueError('codex_context_mode=auto requires planned vision_program mappings')
+            programs.append(program)
+        program_flags = {bool(program) for program in programs}
+        if len(program_flags) != 1:
+            raise ValueError('codex_context_mode=auto requires planned cases with the same vision_program enablement')
+        program = program_flags.pop()
+        if program:
+            if any(config.get('execution_profile') != 'local_experimental' for config in programs):
+                raise ValueError('codex_context_mode=auto requires authorized local_experimental vision_program cases')
+            if (_normalize_codex_thread_mode(model_cfg.get('thread_mode')) != 'per_agent'
+                    or _normalize_player_feedback_cfg(model_cfg.get('player_feedback'))['enabled']):
+                raise ValueError('codex_context_mode=auto with vision_program requires thread_mode=per_agent and no player_feedback')
+        resolved.append(dict(model_cfg, codex_context_mode='default' if program else 'lean',
+                             sandbox='workspace_write' if program else 'read_only'))
+    return resolved
 
 
 def _normalize_codex_disabled_mcp_servers(value: Any) -> List[str]:
@@ -2512,6 +2552,7 @@ def main(args):
     model_cfgs = list(cfg.get('models', []) or [])
     validate_player_feedback_eval_contract(model_cfgs, eval_cfg, hooks_cfg)
     cases = apply_trajectory_load_to_cases(build_eval_cases(env_cfg, eval_cfg), eval_cfg)
+    model_cfgs = resolve_eval_model_contexts(model_cfgs, cases)
     validate_command_workspaces(cases, model_cfgs)
     hook_manager, action_broker = build_eval_hook_manager(hooks_cfg)
     model_runtimes = build_model_runtimes(
