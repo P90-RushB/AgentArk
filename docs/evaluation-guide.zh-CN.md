@@ -947,8 +947,9 @@ replay:
 
 `mode: controller` 下，`exercise_program: true` 要求模型采图、编写并测试 Python
 控制器，发布后用它连续选择动作。评测 YAML 中设为 `false` 时，模型自行决定是否
-使用控制器。将这类任务默认值覆盖为 `mode: trigger` 时，会取消继承的策略目标，
-程序只为一个预选动作判断执行时机。
+使用控制器。任务控制器显式声明了 `exercise_program`（无论真假）时，覆盖为
+`mode: trigger` 会取消继承的策略目标和动作上限，程序只为一个预选动作判断执行时机。
+旧控制器没有该字段时，切换为触发模式还需显式设置 `max_actions_per_delegation: 1`。
 
 评测 YAML 省略 `eval.vision_program.python_executable` 和
 `eval.vision_program.python_environment` 时，视觉程序沿用 AgentArk 所在的

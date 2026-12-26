@@ -1188,8 +1188,10 @@ explicit incompatible program request still fails validation.
 With `mode: controller`, `exercise_program: true` asks the model to capture frames,
 write and test a Python controller, publish it and use it to select successive actions.
 Set `exercise_program: false` in the evaluation YAML to leave that choice to the model.
-Overriding a task's exercise controller with `mode: trigger` drops the inherited
-exercise objective and limits the program to timing one preselected action.
+For a task controller that explicitly declares `exercise_program` (true or false),
+`mode: trigger` drops the inherited objective and action limit, so the program
+times one preselected action. For older controllers without this field, also
+set `max_actions_per_delegation: 1` when switching to trigger mode.
 
 Unless the evaluation YAML supplies `eval.vision_program.python_executable`
 or `eval.vision_program.python_environment`, program execution uses AgentArk's

@@ -245,6 +245,13 @@ def test_task_program_exercise_is_portable_and_has_its_own_resume_key(tmp_path):
     assert not build_application_choices(manifest, no_exercise['fast_policy_eval']['vision_program'])[-1].objective
     assert eval_task_resume_name('OldArena', no_exercise) != eval_task_resume_name('OldArena', case)
 
+
+@pytest.mark.parametrize('exercise', [True, False])
+def test_task_controller_with_exercise_field_can_switch_to_trigger(tmp_path, exercise):
+    env = _program_task(tmp_path, dict(EXERCISE_DEFAULTS, exercise_program=exercise))
+    program = _cases(env, LOCAL_EXECUTION)[0]['fast_policy_eval']['vision_program']
+    assert program['max_actions'] == 32
+    assert program.get('exercise_program', False) is exercise
     fixed = _cases(env, {**LOCAL_EXECUTION, 'vision_program': {'mode': 'trigger'}})[0]
     assert fixed['fast_policy_eval']['vision_program'] == {
         'version': 1, 'execution_profile': 'local_experimental', 'mode': 'trigger',
@@ -253,6 +260,12 @@ def test_task_program_exercise_is_portable_and_has_its_own_resume_key(tmp_path):
     for conflict in ({'exercise_program': True}, {'max_actions_per_delegation': 2}):
         with pytest.raises(ValueError, match='requires controller|must be 1 for trigger'):
             _cases(env, {**LOCAL_EXECUTION, 'vision_program': {'mode': 'trigger', **conflict}})
+
+
+def test_legacy_controller_still_requires_explicit_trigger_action_limit(tmp_path):
+    env = _program_task(tmp_path, dict(PROGRAM_DEFAULTS, mode='controller', max_actions_per_delegation=10))
+    with pytest.raises(ValueError, match='must be 1 for trigger'):
+        _cases(env, {**LOCAL_EXECUTION, 'vision_program': {'mode': 'trigger'}})
 
 
 @pytest.mark.parametrize('override', [{'exercise_program': 'true'}, {'mode': 'trigger'}])

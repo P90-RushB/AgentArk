@@ -196,7 +196,8 @@ def task_fast_policy_options(eval_cfg: dict, task_eval: dict, runtime: dict, *, 
         if (not enabled or version != 2 or not isinstance(params, dict)
                 or params.get('fast_policy_input') != 'vision_only'):
             program_defaults.pop('enabled', None)
-        if task_exercise and operator_program.get('mode') == 'trigger':
+        if ('exercise_program' in task_program and task_program.get('mode') == 'controller'
+                and operator_program.get('mode') == 'trigger'):
             # The evaluator selected a fixed action. Drop only the inherited
             # controller settings, so explicit conflicts still fail validation.
             program_defaults.pop('exercise_program')
