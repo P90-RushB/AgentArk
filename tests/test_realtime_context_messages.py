@@ -100,6 +100,24 @@ def test_realtime_preserves_nested_feedback_and_removes_static_prompt():
     assert '<custom_feedback>Extra information</custom_feedback>' in text
 
 
+@pytest.mark.parametrize('limit, expect_goal', [(None, True), (6000, False), (12000, False), (24000, True)])
+def test_long_task_prompt_leaves_room_for_reset_context_by_default(limit, expect_goal):
+    cfg = {'enabled': True}
+    if limit is not None:
+        cfg['text_max_chars'] = limit
+    context = MessageContext(cfg)
+    prompt = 'Tool description. ' * 750
+    obs = {
+        'realtime': REALTIME,
+        'task_prompt': prompt,
+        'reset_context': 'Goal: blue=2',
+        'step_msg': prompt + '\n<reset_context>Goal: blue=2</reset_context>',
+    }
+    text = _user_text(context.build_chat_messages(obs, history_episodes=[], current_episode_steps=[]))
+    assert ('Goal: blue=2' in text) is expect_goal
+    assert ('...[truncated]' in text) is not expect_goal
+
+
 def test_realtime_reset_context_mirror_keeps_existing_order():
     obs = {
         'realtime': REALTIME,

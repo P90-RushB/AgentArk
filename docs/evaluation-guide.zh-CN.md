@@ -648,6 +648,12 @@ base message，之后 step/attempt 更新才返回新增消息。为保证批量
 上例一样显式写出 `append_only: true`、`return_mode: delta` 和
 `thread_mode: per_agent`。
 
+`env_cfg.env_config_overrides.env_wrapper_cfg.context_manager.messages.text_max_chars`
+限制环境消息的文本字符数，默认为 16,000。开局的工具说明和当前状态共用这项预算。
+SDK 从旧版 `config.yaml.bak` 读取到原默认值 6,000 时，会在内存中将继承值更新为
+16,000，随后应用任务和评测配置中的显式设置。复现历史评测的模型输入时，
+请在评测配置中指定原上限。可视化日志的 `hooks.visualization.text_max_chars` 单独设置。
+
 运行：
 
 ```bash

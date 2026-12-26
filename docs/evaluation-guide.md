@@ -846,6 +846,14 @@ later step/attempt updates return only new messages. Keep `append_only: true`,
 `return_mode: delta`, and `thread_mode: per_agent` explicit in batch eval
 configs for reproducibility.
 
+`env_cfg.env_config_overrides.env_wrapper_cfg.context_manager.messages.text_max_chars`
+limits text in environment messages to 16,000 characters by default. At reset,
+tool descriptions and the initial state share the budget. The SDK upgrades the
+former 6,000-character default in older `config.yaml.bak` files in memory before
+applying explicit task and evaluation settings. Set the original limit in the
+evaluation config when reproducing historical model inputs.
+`hooks.visualization.text_max_chars` controls the visualization separately.
+
 Then run:
 
 ```bash

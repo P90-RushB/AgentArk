@@ -449,6 +449,9 @@ class HistoryContext:
         return out
 
 
+DEFAULT_MESSAGE_TEXT_MAX_CHARS = 16000
+
+
 class MessageContext:
     """Build LLM-ready messages from obs + history.
 
@@ -503,7 +506,7 @@ class MessageContext:
         self.max_history_steps_per_episode = self.max_history_steps_per_attempt
         self.include_images = bool(cfg.get('include_images', True))
         self.max_images_per_section = int(cfg.get('max_images_per_section', 2))
-        self.text_max_chars = int(cfg.get('text_max_chars', 6000))
+        self.text_max_chars = int(cfg.get('text_max_chars', DEFAULT_MESSAGE_TEXT_MAX_CHARS))
 
         # RL-friendly message modes:
         # - append_only: do not rebuild history each step; keep messages stable and append deltas.

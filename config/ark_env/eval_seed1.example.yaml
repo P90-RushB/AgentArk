@@ -35,6 +35,8 @@ env_cfg:
     #     messages:
     #       enabled: true
     #       only_return_messages: true
+    #       # Optional text budget per environment message. The default is 16000.
+    #       text_max_chars: 16000
     #       append_only: true
     #       # Use return_mode: delta with Codex thread_mode: per_agent.
     #       # Use return_mode: full with stateless API models or Codex thread_mode: per_turn.

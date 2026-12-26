@@ -34,7 +34,7 @@ from .attempt_limits import normalize_max_steps_per_attempt, require_rollout_ste
 from .realtime import (
     execution_mode, validate_realtime_config, materialize_realtime_config, with_vision_transport_default,
 )
-from agent_ark.ark_env.context_manager import ContextManager
+from agent_ark.ark_env.context_manager import ContextManager, DEFAULT_MESSAGE_TEXT_MAX_CHARS
 
 from mlagents_envs.side_channel.environment_parameters_channel import EnvironmentParametersChannel
 from mlagents_envs.side_channel.engine_configuration_channel import EngineConfigurationChannel
@@ -402,6 +402,14 @@ class EnvInfoManager(object):
             if isinstance(active_env_config, dict):
                 return deepcopy(active_env_config)
             return self._read_base_env_config()
+
+        # Older starter packages store the former default in their immutable
+        # baseline. Upgrade it before task and evaluation overrides are applied.
+        wrapper = clean.get('env_wrapper_cfg')
+        context = wrapper.get('context_manager') if isinstance(wrapper, dict) else None
+        messages = context.get('messages') if isinstance(context, dict) else None
+        if isinstance(messages, dict) and messages.get('text_max_chars') == 6000:
+            messages['text_max_chars'] = DEFAULT_MESSAGE_TEXT_MAX_CHARS
 
         active = active_env_config if isinstance(active_env_config, dict) else self._read_base_env_config()
         # These values describe the current runtime/operator rather than a task.

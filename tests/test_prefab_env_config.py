@@ -59,6 +59,23 @@ class PrefabEnvConfigTest(unittest.TestCase):
             }
         }
 
+    def test_old_message_default_is_upgraded_before_task_and_eval_overrides(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            mods = Path(temp_dir)
+            def settings(limit):
+                return {'env_wrapper_cfg': {'context_manager': {'messages': {'text_max_chars': limit}}}}
+
+            baseline = mods / 'config.yaml.bak'
+            baseline.write_text(yaml.safe_dump(settings(6000)), encoding='utf-8')
+            manager = self._manager_for_mods(mods)
+            clean = manager._read_clean_base_env_config(settings(4000))
+            self.assertEqual(clean, settings(16000))
+            self.assertEqual(yaml.safe_load(baseline.read_bytes()), settings(6000))
+            for limit in (0, 6000, 24000):
+                task = settings(limit)
+                self.assertEqual(manager._overlay_env_with_task_config(clean, task), task)
+                self.assertEqual(manager._apply_env_config_overrides(clean, task), task)
+
     def test_override_false_skips_all_tasks_lookup(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             mods_path = Path(temp_dir)
