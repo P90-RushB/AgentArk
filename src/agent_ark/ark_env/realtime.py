@@ -471,6 +471,9 @@ class RealtimeWorker:
                     receipt = {'version': lease.version, 'episode_epoch': lease.epoch,
                                'status': rejection or 'invalid_action', 'samples': 0,
                                'remaining_delegations': lease.remaining}
+                    if vision is not None and vision.dynamic:
+                        # A rejected controller still delivers a replay cut without entering execute_policy.
+                        receipt['started_sim_time'] = lease.start_meta['simulation_time']
                     if rejection is None:
                         receipt['detail'] = request_error
                 elif vision is not None:

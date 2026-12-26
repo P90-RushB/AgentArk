@@ -14,6 +14,7 @@ import pytest
 from agent_ark.ark_env.fast_policy import FastPolicyInterrupted
 from agent_ark.ark_env.fast_policy_rules import FastPolicyError, FastPolicyRgbFrame
 from agent_ark.ark_env.realtime import RealtimeWorker
+from agent_ark.ark_env.realtime_replay_v2 import validate_replay_v2
 from agent_ark.ark_env.vision_program import VisionWorkspace
 from test_ark_env_rollout_semantics import make_env
 from test_fast_policy_bridge import FakePlayer, make_ark_env
@@ -172,6 +173,7 @@ class ScopedCamera(FakePlayer):
         self.subscription = None
         self.subscriptions = []
         self.revision = 1
+        self.scope = {}
         self.contract_change = {}
         self.rescope = self.end_on_complete = False
 
@@ -201,12 +203,15 @@ class ScopedCamera(FakePlayer):
 
     def _result(self, index, reward):
         obs, rewards, done, info = super()._result(index, reward)
+        if self.accepted is None:
+            info['realtime']['last_applied_command_tick'] = 0
         extension = info['realtime']['fast_policy']
         sub = self.subscription or {}
         extension.update(version=2, scope_id='camera', scope_revision=self.revision,
                          ready=True, actions=['Ping', 'Tap'], fields={}, values={},
                          sample_valid=bool(sub), camera_id=sub.get('camera_id'),
                          subscription_id=sub.get('subscription_id'))
+        extension.update(self.scope)
         if sub:
             extension.update(self.contract_change)
         obs[1]['realtime'] = deepcopy(info['realtime'])
@@ -234,6 +239,34 @@ def rig(tmp_path):
 def control(rig, program, *, max_actions=2, revision=1):
     return rig.env.run_controller(program=program, camera_id=0, max_actions=max_actions,
                                   max_sim_ms=18000, info=dict(fast_policy_scope_revision=revision))
+
+
+@pytest.mark.parametrize('scope,camera_id,status', [
+    (dict(scope_id=None, ready=False, camera_ids=[], actions=[]), 0, 'rejected_scope'),
+    (dict(ready=False), 0, 'rejected_not_ready'),
+    ({}, 1, 'rejected_subscription'),
+])
+def test_controller_preflight_rejection_records_replayable_cut(rig, scope, camera_id, status):
+    rig.player.scope = scope
+    rig.owner.configure_recording_v2(True)
+    rig.env.sub_env.reset()
+    (rig.work.root / 'policy.py').write_text(_DYNAMIC, encoding='utf-8')
+    _, _, _, published = rig.env.publish_policy(workspace=rig.work, entrypoint='policy.py', info=_INFO)
+    program = rig.work.resolve(published['publish_policy']['policy_id'])
+    _, _, _, output = rig.env.run_controller(
+        program=program, camera_id=camera_id, max_actions=32, max_sim_ms=30000, info=_INFO)
+    controller = output['controller']
+    assert controller['status'] == status
+    assert controller['sent'] == controller['logical_actions_delta'] == rig.env._attempt_step == 0
+    assert not rig.player.commands and not rig.player.subscriptions
+    tape = rig.owner.export_replay_v2(rig.owner.replay_v2_checkpoint())
+    reset, publish, cut = validate_replay_v2(tape)
+    assert 'started_sim_time' not in publish['fast_policy']
+    assert cut['sent_actions'] == {} and cut['fast_policy']['status'] == status
+    start = reset['state']['realtime']['simulation_time']
+    assert cut['fast_policy']['started_sim_time'] == controller['started_sim_time'] == start
+    assert controller['steps'][0]['started_sim_time'] == start
+    assert cut['fast_policy']['ended_sim_time'] == controller['ended_sim_time']
 
 
 @pytest.mark.parametrize('delta', [True, False])
