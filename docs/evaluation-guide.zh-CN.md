@@ -889,6 +889,9 @@ replay:
 常用 selector 包括 `record_index`、`record_indices`、`record_lines`、`case_id`、
 `model_name`、`task_name`、`group_seed`、`env_id` 和 `limit`。
 
+回放完整的非实时记录时，`action_extracted` 中显式保存的 `null` 和空字符串会原样提交。
+缺少该字段的旧记录仍可使用保存的动作、助手文本或动作预览。
+
 默认只回放 `status: ok`。调试新格式的异常记录时，显式设置：
 
 ```yaml

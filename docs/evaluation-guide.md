@@ -1114,6 +1114,10 @@ replay:
 Common selectors include `record_index`, `record_indices`, `record_lines`,
 `case_id`, `model_name`, `task_name`, `group_seed`, `env_id`, and `limit`.
 
+For complete, non-realtime records, an explicit `null` or empty string in
+`action_extracted` replays as recorded. Older records without that field can
+still use the saved action, assistant text or action preview.
+
 Replay selects `status: ok` by default. To debug a new partial error record,
 explicitly configure:
 
