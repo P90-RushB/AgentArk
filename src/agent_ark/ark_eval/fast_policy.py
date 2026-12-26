@@ -63,7 +63,14 @@ def _python_environment(files: dict, *, root: Path | None = None) -> dict:
             'wheelhouse_sha256': hashlib.sha256(json.dumps(wheels).encode()).hexdigest()}
 
 
-def _program_options(eval_cfg: dict) -> dict | None:
+def _program_exercise(cfg: dict) -> bool:
+    exercise = cfg.get('exercise_program', False)
+    if type(exercise) is not bool or (exercise and cfg.get('mode') != 'controller'):
+        raise ValueError('vision_program.exercise_program must be boolean and requires controller mode if true')
+    return exercise
+
+
+def _program_options(eval_cfg: dict, *, task_exercise: bool = False) -> dict | None:
     cfg = eval_cfg.get('vision_program', {})
     if type(cfg) is not dict or type(cfg.get('enabled', False)) is not bool:
         raise ValueError('eval.vision_program requires a mapping with a boolean enabled field')
@@ -79,9 +86,7 @@ def _program_options(eval_cfg: dict) -> dict | None:
     mode = cfg.get('mode', 'trigger')
     if mode not in ('trigger', 'controller'):
         raise ValueError('vision_program.mode must be trigger or controller')
-    exercise = cfg.get('exercise_program', False)
-    if type(exercise) is not bool or (exercise and mode != 'controller'):
-        raise ValueError('vision_program.exercise_program must be boolean and requires controller mode if true')
+    exercise = _program_exercise(cfg)
     seconds = cfg.get('max_sim_seconds', 20)
     actions = cfg.get('max_actions_per_delegation', 20 if mode == 'controller' else 1)
     if type(seconds) not in (int, float) or not 0.001 <= seconds <= 30:
@@ -93,18 +98,23 @@ def _program_options(eval_cfg: dict) -> dict | None:
     if 'python_environment' in cfg:
         program['python_environment'] = _python_environment(cfg['python_environment'])
     if exercise:
-        program.update(exercise_program=True, exercise_prompt_version=4 if 'python_environment' in cfg else 3)
+        # Keep old evaluator-only prompts and their resume keys stable. Task defaults
+        # must also work in games that have no menu or setup phase.
+        prompt_version = 5 if task_exercise else 3
+        if 'python_environment' in cfg:
+            prompt_version = 4
+        program.update(exercise_program=True, exercise_prompt_version=prompt_version)
     return program
 
 
-def eval_fast_policy_options(eval_cfg: dict, env_cfg: dict | None = None) -> dict:
+def eval_fast_policy_options(eval_cfg: dict, env_cfg: dict | None = None, *, task_exercise: bool = False) -> dict:
     enabled = eval_cfg.get('fast_policy', False)
     budget = eval_cfg.get('fast_policy_tool_turn_budget')
     if type(enabled) is not bool:
         raise ValueError('eval.fast_policy must be boolean')
     if budget is not None and (not enabled or type(budget) is not int or budget <= 0):
         raise ValueError('eval.fast_policy_tool_turn_budget requires eval.fast_policy=true and a positive integer')
-    program = _program_options(eval_cfg)
+    program = _program_options(eval_cfg, task_exercise=task_exercise)
     if not enabled:
         return {}
     options = {'tool_turn_budget': budget}
@@ -161,15 +171,18 @@ def task_fast_policy_options(eval_cfg: dict, task_eval: dict, runtime: dict, *, 
             f'Task {task_name!r}: eval.fast_policy=false requires realtime.fast_policy_version=0; '
             'when disabling a vision-only profile, also set task_params.fast_policy_input=structured'
         )
+    task_exercise = False
     if 'vision_program' in task_eval:
         task_program = task_eval['vision_program']
         if type(task_program) is not dict or type(task_program.get('enabled', False)) is not bool:
             raise ValueError(f'Task {task_name!r}: eval.vision_program requires a mapping with a boolean enabled field')
-        if set(task_program) - {'enabled', 'mode', 'max_sim_seconds', 'max_actions_per_delegation'}:
+        if set(task_program) - {'enabled', 'mode', 'max_sim_seconds', 'max_actions_per_delegation',
+                                'exercise_program'}:
             raise ValueError(
                 f'Task {task_name!r}: eval.vision_program may only declare portable program defaults; '
                 'set Python environments and execution permissions in the evaluation YAML'
             )
+        task_exercise = _program_exercise(task_program)
         operator_program = eval_cfg.get('vision_program', {})
         if type(operator_program) is not dict:
             raise ValueError('eval.vision_program requires a mapping with a boolean enabled field')
@@ -183,6 +196,11 @@ def task_fast_policy_options(eval_cfg: dict, task_eval: dict, runtime: dict, *, 
         if (not enabled or version != 2 or not isinstance(params, dict)
                 or params.get('fast_policy_input') != 'vision_only'):
             program_defaults.pop('enabled', None)
+        if task_exercise and operator_program.get('mode') == 'trigger':
+            # The evaluator selected a fixed action. Drop only the inherited
+            # controller settings, so explicit conflicts still fail validation.
+            program_defaults.pop('exercise_program')
+            program_defaults.pop('max_actions_per_delegation', None)
         program = {**program_defaults, **operator_program}
         if (program.get('enabled') is True and 'enabled' not in operator_program
                 and effective_eval.get('execution_profile') != 'local_experimental'):
@@ -191,7 +209,7 @@ def task_fast_policy_options(eval_cfg: dict, task_eval: dict, runtime: dict, *, 
                 'in the evaluation YAML to authorize local execution, or set eval.vision_program.enabled=false'
             )
         effective_eval['vision_program'] = program
-    return eval_fast_policy_options(effective_eval, {'env_config_overrides': runtime})
+    return eval_fast_policy_options(effective_eval, {'env_config_overrides': runtime}, task_exercise=task_exercise)
 
 
 def case_with_transport(case: dict, model: dict) -> dict:
@@ -515,6 +533,15 @@ def build_application_choices(manifest: dict, program: dict | None) -> tuple[App
             'sequences of individual commands. No blind timed macros. Submit one brief block per turn.'
             if program.get('exercise_program') else ''
         )
+        if objective and program.get('exercise_prompt_version') == 5:
+            objective = (
+                'Play the task with your own live visual controller. First decision only: submit capture_frames '
+                'for a short sample from an authorized camera as soon as it is ready. On the next decision, '
+                'use the workspace shell to write and test your own Python controller on those frames, '
+                'then submit publish_policy. Handle any necessary setup and use run_controller with its '
+                'policy_id to choose successive authorized actions from live task pixels. Use captures '
+                'and receipts to adjust and retry. No blind timed macros. Submit one choice per turn.'
+            )
         if objective and environment:
             objective = (
                 'Play the task with your own live visual controller. First decision only: submit capture_frames '

@@ -7,7 +7,7 @@ import yaml
 
 from agent_ark.ark_env.direct_env import EnvInfoManager
 from agent_ark.ark_eval.evaluation_identity import build_evaluation_identity
-from agent_ark.ark_eval.fast_policy import eval_fast_policy_options, eval_task_resume_name
+from agent_ark.ark_eval.fast_policy import build_application_choices, eval_fast_policy_options, eval_task_resume_name
 from agent_ark.ark_eval.run_api_agent import build_eval_cases, build_model_runtimes, resolve_eval_model_contexts
 from agent_ark.ark_eval.run_parallel_api_eval import build_parallel_eval_jobs
 
@@ -188,6 +188,7 @@ def test_unopted_task_preserves_explicit_legacy_fast_policy_identity(tmp_path):
 PROGRAM_DEFAULTS = {
     'enabled': True, 'mode': 'trigger', 'max_sim_seconds': 20, 'max_actions_per_delegation': 1,
 }
+EXERCISE_DEFAULTS = dict(PROGRAM_DEFAULTS, mode='controller', max_actions_per_delegation=32, exercise_program=True)
 LOCAL_EXECUTION = {'execution_profile': 'local_experimental'}
 
 
@@ -227,8 +228,43 @@ def test_task_program_defaults_match_old_explicit_profile(tmp_path, mode, second
         assert key != eval_task_resume_name('OldArena', restricted)
 
 
-def test_task_program_defaults_respect_eval_authorization_and_explicit_opt_out(tmp_path):
-    env = _program_task(tmp_path, PROGRAM_DEFAULTS, task_eval_extra=LOCAL_EXECUTION)
+def test_task_program_exercise_is_portable_and_has_its_own_resume_key(tmp_path):
+    env = _program_task(tmp_path, EXERCISE_DEFAULTS)
+    case = _cases(env, LOCAL_EXECUTION)[0]
+    program = case['fast_policy_eval']['vision_program']
+    assert program['exercise_program'] is True and program['exercise_prompt_version'] == 5
+    assert program['max_actions'] == 32 and program['max_sim_ms'] == 20000
+    manifest = dict(version=2, input_mode='vision_only', scope_id='play', scope_revision=1,
+                    ready=True, cameras=[0], fields={}, actions=['Tap'])
+    objective = build_application_choices(manifest, program)[-1].objective
+    assert 'menu' not in objective and 'workspace shell' in objective
+    assert objective.index('capture_frames') < objective.index('publish_policy') < objective.index('run_controller')
+
+    no_exercise = _cases(env, {**LOCAL_EXECUTION, 'vision_program': {'exercise_program': False}})[0]
+    assert 'exercise_program' not in no_exercise['fast_policy_eval']['vision_program']
+    assert not build_application_choices(manifest, no_exercise['fast_policy_eval']['vision_program'])[-1].objective
+    assert eval_task_resume_name('OldArena', no_exercise) != eval_task_resume_name('OldArena', case)
+
+    fixed = _cases(env, {**LOCAL_EXECUTION, 'vision_program': {'mode': 'trigger'}})[0]
+    assert fixed['fast_policy_eval']['vision_program'] == {
+        'version': 1, 'execution_profile': 'local_experimental', 'mode': 'trigger',
+        'max_sim_ms': 20000, 'max_actions': 1,
+    }
+    for conflict in ({'exercise_program': True}, {'max_actions_per_delegation': 2}):
+        with pytest.raises(ValueError, match='requires controller|must be 1 for trigger'):
+            _cases(env, {**LOCAL_EXECUTION, 'vision_program': {'mode': 'trigger', **conflict}})
+
+
+@pytest.mark.parametrize('override', [{'exercise_program': 'true'}, {'mode': 'trigger'}])
+def test_task_program_exercise_requires_boolean_and_controller(tmp_path, override):
+    env = _program_task(tmp_path, {**EXERCISE_DEFAULTS, **override})
+    with pytest.raises(ValueError, match='exercise_program must be boolean and requires controller'):
+        _cases(env, {'vision_program': {'enabled': False}})
+
+
+@pytest.mark.parametrize('defaults', [PROGRAM_DEFAULTS, EXERCISE_DEFAULTS])
+def test_task_program_defaults_respect_eval_authorization_and_explicit_opt_out(tmp_path, defaults):
+    env = _program_task(tmp_path, defaults, task_eval_extra=LOCAL_EXECUTION)
     # A task's own execution_profile may not authorize local execution.
     with pytest.raises(ValueError, match='defaults to vision_program.*local_experimental.*enabled=false'):
         _cases(env)
@@ -264,7 +300,6 @@ def test_task_program_default_disabled_does_not_enable_ordinary_mode(tmp_path):
     {'python_executable': '/untrusted/task/path'},
     {'python_environment': {'base_executables': ['/untrusted/task/path'], 'wheelhouse': '/untrusted/wheels'}},
     {'execution_profile': 'local_experimental'},
-    {'exercise_program': True},
 ])
 def test_task_program_rejects_nonportable_defaults_even_with_operator_opt_out(tmp_path, extra):
     env = _program_task(tmp_path, dict(PROGRAM_DEFAULTS, **extra))

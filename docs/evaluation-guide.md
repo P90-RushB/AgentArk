@@ -1175,8 +1175,8 @@ evaluation YAML and override `realtime.fast_policy_version: 0` and
 `task_params.fast_policy_input: structured` under `env_cfg.env_config_overrides`.
 
 An opted-in task may also declare portable `eval.vision_program` defaults in
-its `task_config.yaml` (`enabled`, `mode`, `max_sim_seconds`, and
-`max_actions_per_delegation`). A matching vision-only v2 case inherits these
+its `task_config.yaml` (`enabled`, `mode`, `max_sim_seconds`,
+`max_actions_per_delegation`, and `exercise_program`). A matching vision-only v2 case inherits these
 fields, with explicit evaluator values taking precedence field by field.
 The evaluation YAML must authorize local execution with
 `eval.execution_profile: local_experimental`; a task cannot supply this
@@ -1184,6 +1184,12 @@ authorization or interpreter paths. Set `eval.vision_program.enabled: false`
 to use only the restricted fast-policy rules. Disabling fast policy or
 selecting structured input also suppresses the inherited program, while an
 explicit incompatible program request still fails validation.
+
+With `mode: controller`, `exercise_program: true` asks the model to capture frames,
+write and test a Python controller, publish it and use it to select successive actions.
+Set `exercise_program: false` in the evaluation YAML to leave that choice to the model.
+Overriding a task's exercise controller with `mode: trigger` drops the inherited
+exercise objective and limits the program to timing one preselected action.
 
 Unless the evaluation YAML supplies `eval.vision_program.python_executable`
 or `eval.vision_program.python_environment`, program execution uses AgentArk's

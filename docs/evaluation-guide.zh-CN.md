@@ -938,12 +938,17 @@ replay:
 
 声明了 `eval.fast_policy` 的任务也可在 `task_config.yaml` 中用
 `eval.vision_program` 设置可移植的视觉程序默认配置（`enabled`、`mode`、
-`max_sim_seconds` 和 `max_actions_per_delegation`）。适用的纯视觉 v2 case
+`max_sim_seconds`、`max_actions_per_delegation` 和 `exercise_program`）。适用的纯视觉 v2 case
 继承这些字段，评测 YAML 中的显式设置逐字段覆盖任务默认值。必须由评测 YAML
 通过 `eval.execution_profile: local_experimental` 授权本地程序执行，任务配置
 不能提供该授权或解释器路径。设置 `eval.vision_program.enabled: false` 可使用
 受限规则快策略。关闭快策略或选择结构化输入也会关闭继承的视觉程序；显式启用
 与实际环境配置不兼容的视觉程序仍会报错。
+
+`mode: controller` 下，`exercise_program: true` 要求模型采图、编写并测试 Python
+控制器，发布后用它连续选择动作。评测 YAML 中设为 `false` 时，模型自行决定是否
+使用控制器。将这类任务默认值覆盖为 `mode: trigger` 时，会取消继承的策略目标，
+程序只为一个预选动作判断执行时机。
 
 评测 YAML 省略 `eval.vision_program.python_executable` 和
 `eval.vision_program.python_environment` 时，视觉程序沿用 AgentArk 所在的
