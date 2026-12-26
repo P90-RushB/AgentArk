@@ -58,7 +58,7 @@ def test_equivalent_native_and_codex_application_decisions(manifest):
         native = simple.forward_with_details(OBS)[1]
     finally:
         simple.close()
-    codex = CodexAgent()
+    codex = CodexAgent(action_transport="legacy")
     prompts = []
     ordinary = '<tool_call>{"name":"Tap","arguments":{}}</tool_call>'
     responses = iter([envelope("run_fast_policy", **RULE), ordinary, ordinary])
@@ -89,7 +89,7 @@ def test_equivalent_native_and_codex_application_decisions(manifest):
     envelope("run_fast_policy", **dict(RULE, camera_ids=[False])),
 ])
 def test_invalid_application_selection_never_becomes_a_func(text):
-    agent = CodexAgent()
+    agent = CodexAgent(action_transport="legacy")
     agent.enable_application_choices(build_application_choices(MANIFEST, None))
     agent._run_codex_with_timeout = lambda *a, **k: CodexRunOutput(text)
     with pytest.raises(ValueError):
@@ -102,7 +102,7 @@ def test_invalid_application_selection_never_becomes_a_func(text):
     "é" * 128,
 ])
 def test_opted_in_codex_preserves_completed_response_and_marks_short_suffix(tmp_path, suffix):
-    agent = CodexAgent(sandbox="workspace_write")
+    agent = CodexAgent(action_transport="legacy", sandbox="workspace_write")
     choices = build_application_choices(MANIFEST, options()["fast_policy_eval"]["vision_program"])
     agent.enable_application_choices(choices)
     args = dict(camera_id=0, max_frames=1, max_sim_ms=500)
@@ -128,7 +128,7 @@ def test_opted_in_codex_preserves_completed_response_and_marks_short_suffix(tmp_
     envelope("publish_policy", entrypoint="<params>.py").replace("<params>", r"\u003cparams>") + " tail",
 ])
 def test_codex_suffix_recovery_fails_closed(tmp_path, response):
-    agent = CodexAgent(sandbox="workspace_write")
+    agent = CodexAgent(action_transport="legacy", sandbox="workspace_write")
     agent.enable_application_choices(build_application_choices(MANIFEST, options()["fast_policy_eval"]["vision_program"]))
     text = response.replace("BLOCK", envelope("run_fast_policy", **RULE))
     agent._run_codex_with_timeout = lambda *a, **k: CodexRunOutput(text)
@@ -138,7 +138,7 @@ def test_codex_suffix_recovery_fails_closed(tmp_path, response):
 
 
 def test_codex_suffix_recovery_never_handles_timeout_ordinary_or_legacy(tmp_path):
-    agent = CodexAgent(sandbox="workspace_write", timeout_s=2)
+    agent = CodexAgent(action_transport="legacy", sandbox="workspace_write", timeout_s=2)
     choices = build_application_choices(MANIFEST, None)
     block = envelope("run_fast_policy", **RULE)
     agent._run_codex = lambda *a, **k: CodexRunOutput(block + " cover?")
@@ -164,7 +164,7 @@ def test_codex_suffix_recovery_never_handles_timeout_ordinary_or_legacy(tmp_path
 
 
 def _offline_workspace_sdk(run, *, timeout_s=None):
-    agent = CodexAgent(sandbox="workspace_write", timeout_s=timeout_s)
+    agent = CodexAgent(action_transport="legacy", sandbox="workspace_write", timeout_s=timeout_s)
     agent._sandbox_cls = SimpleNamespace(workspace_write="workspace_write")
     agent._approval_mode_cls = SimpleNamespace(deny_all="deny_all")
     agent._ensure_codex = lambda: SimpleNamespace(thread_start=lambda **kwargs: SimpleNamespace(run=run))
@@ -241,8 +241,8 @@ def test_codex_mixed_reply_dispatches_only_the_resubmitted_selection(approved_fi
         return SimpleNamespace(final_response=mixed if len(calls) == 1 else accepted,
                                usage={"total": {"total_tokens": 30 + len(calls)}})
 
-    model = build_model_runtimes([{"name": "planner", "provider": "codex", "sandbox": "workspace_write",
-                                  "timeout_s": None}])[0]
+    model = build_model_runtimes([{"name": "planner", "provider": "codex", "codex_action_transport": "legacy",
+                                  "sandbox": "workspace_write", "timeout_s": None}])[0]
     model["agent"] = _offline_workspace_sdk(run)
     case = dict(case_id="test", task_name="Game", group_seed=1, **python_case(approved_files))
 
@@ -286,7 +286,7 @@ def test_codex_mixed_legacy_reply_resubmits_on_its_own_thread(mode):
 
         return SimpleNamespace(run=run)
 
-    agent = CodexAgent(thread_mode=mode, timeout_s=None)
+    agent = CodexAgent(action_transport="legacy", thread_mode=mode, timeout_s=None)
     agent._ensure_codex = lambda: SimpleNamespace(thread_start=start)
     answer, trace = agent.forward_with_trace(OBS)
     assert [len(prompts) for prompts in launches] == [2]
@@ -313,7 +313,7 @@ def test_codex_passes_a_literal_func_in_legacy_params_as_data():
     def run(prompt, **kwargs):
         return SimpleNamespace(final_response=original)
 
-    agent = CodexAgent(timeout_s=None)
+    agent = CodexAgent(action_transport="legacy", timeout_s=None)
     agent._ensure_codex = lambda: SimpleNamespace(thread_start=lambda **kwargs: SimpleNamespace(run=run))
     payload = agent.forward_with_details(OBS)[1]
     assert payload["assistant"] == original
@@ -331,7 +331,7 @@ def test_codex_preserves_legacy_code_with_unpaired_action_markers():
         prompts.append(prompt)
         return SimpleNamespace(final_response=original)
 
-    agent = CodexAgent(timeout_s=None)
+    agent = CodexAgent(action_transport="legacy", timeout_s=None)
     agent._ensure_codex = lambda: SimpleNamespace(thread_start=lambda **kwargs: SimpleNamespace(run=run))
     assert agent.forward_with_details(OBS)[1] == {"action": source, "assistant": original}
     assert len(prompts) == 1
@@ -349,7 +349,7 @@ def test_codex_does_not_execute_an_alternate_action_nested_in_a_legacy_envelope(
         prompts.append(prompt)
         return SimpleNamespace(final_response=next(outputs))
 
-    agent = CodexAgent(timeout_s=None)
+    agent = CodexAgent(action_transport="legacy", timeout_s=None)
     agent._ensure_codex = lambda: SimpleNamespace(thread_start=lambda **kwargs: SimpleNamespace(run=run))
     answer = agent.forward_with_details(OBS)
     assert len(prompts) == 2 and answer[1]["action"] == corrected
@@ -371,7 +371,7 @@ def test_codex_mixed_legacy_reply_keeps_remote_image_transport_compatible(sdk_ac
         prompts.append(prompt)
         return SimpleNamespace(final_response=next(outputs))
 
-    agent = CodexAgent(timeout_s=None)
+    agent = CodexAgent(action_transport="legacy", timeout_s=None)
     agent._ensure_codex = lambda: SimpleNamespace(thread_start=lambda **kwargs: SimpleNamespace(run=run))
     if sdk_accepts_images:
         agent._text_input_cls = agent._image_input_cls = SimpleNamespace
@@ -401,7 +401,7 @@ def test_codex_legacy_correction_requires_completed_final_response_without_tools
         calls.append(prompt)
         return next(replies)
 
-    agent = CodexAgent(timeout_s=None, thread_mode="per_turn")
+    agent = CodexAgent(action_transport="legacy", timeout_s=None, thread_mode="per_turn")
     agent._ensure_codex = lambda: SimpleNamespace(thread_start=lambda **kwargs: SimpleNamespace(run=run))
     with pytest.raises(error):
         agent.forward_with_trace(OBS)
@@ -459,8 +459,8 @@ def test_codex_workspace_one_corrective_turn_no_fallback_or_tool_replay(approved
         items = [SimpleNamespace(type="fileChange", changes=[], status="completed")] if tool else []
         return SimpleNamespace(final_response=correction, items=items)
 
-    model = build_model_runtimes([{"name": "planner", "provider": "codex", "codex_context_mode": "default",
-                                  "sandbox": "workspace_write", "timeout_s": None}])[0]
+    model = build_model_runtimes([{"name": "planner", "provider": "codex", "codex_action_transport": "legacy",
+                                  "codex_context_mode": "default", "sandbox": "workspace_write", "timeout_s": None}])[0]
     model["agent"] = agent = _offline_workspace_sdk(run)
     case = dict(case_id="test", task_name="Game", group_seed=1, **python_case(approved_files))
     with pytest.raises(TimeoutError if isinstance(correction, Exception) else ValueError) as caught:
@@ -537,7 +537,7 @@ def test_codex_workspace_configuration_must_be_verified_before_first_thread(tmp_
     monkeypatch.setitem(sys.modules, "openai_codex", SimpleNamespace(
         Codex=FakeSDK, CodexConfig=SimpleNamespace, ApprovalMode=SimpleNamespace(deny_all="deny_all"),
         Sandbox=SimpleNamespace(workspace_write="workspace_write")))
-    agent = CodexAgent(sandbox="workspace_write", timeout_s=None)
+    agent = CodexAgent(action_transport="legacy", sandbox="workspace_write", timeout_s=None)
     agent.enable_application_choices(build_application_choices(MANIFEST, None))
     with agent.application_workspace(tmp_path, base_executables=(sys.executable,)), pytest.raises(
             RuntimeError, match="single-player") as error:
@@ -952,8 +952,8 @@ def test_simple_command_poll_cannot_outlive_decision_limit(timeout_s, context_ti
 
 
 def test_sdk_workspace_offline_venv_is_case_local(approved_files, tmp_path, monkeypatch):
-    model = build_model_runtimes([{"name": "planner", "provider": "codex", "codex_context_mode": "default",
-                                  "sandbox": "workspace_write", "timeout_s": None}])[0]
+    model = build_model_runtimes([{"name": "planner", "provider": "codex", "codex_action_transport": "legacy",
+                                  "codex_context_mode": "default", "sandbox": "workspace_write", "timeout_s": None}])[0]
     case = dict(case_id="test", task_name="Game", group_seed=1, **python_case(approved_files, exercise=True))
     assert case["fast_policy_eval"]["vision_program"]["exercise_prompt_version"] == 4
     relative = ".venv/Scripts/python.exe" if os.name == "nt" else ".venv/bin/python"
@@ -1006,8 +1006,8 @@ def test_sdk_workspace_offline_venv_is_case_local(approved_files, tmp_path, monk
     key = _eval_case_model_resume_key(case, model)
     assert _eval_result_resume_key(result) == key
     assert _eval_result_resume_key(build_error_result(model, case, TimeoutError())) == key
-    job, = build_parallel_eval_jobs([case], [{"name": "planner", "provider": "codex", "codex_context_mode": "default",
-                                             "sandbox": "workspace_write", "timeout_s": None}])
+    job, = build_parallel_eval_jobs([case], [{"name": "planner", "provider": "codex", "codex_action_transport": "legacy",
+                                             "codex_context_mode": "default", "sandbox": "workspace_write", "timeout_s": None}])
     assert _parallel_job_resume_key(job) == key
     assert result["fast_policy_eval"]["vision_program"]["codex_transport_version"] == 3
     old = eval_task_resume_name("Game", case)
@@ -1018,8 +1018,8 @@ def test_sdk_workspace_offline_venv_is_case_local(approved_files, tmp_path, monk
 
 def test_codex_resubmits_rejected_application_once_before_dispatch(approved_files, monkeypatch):
     """Offline replay of a completed SDK response with U+0019 after a publication."""
-    model = build_model_runtimes([{"name": "planner", "provider": "codex", "codex_context_mode": "default",
-                                  "sandbox": "workspace_write", "timeout_s": 30}])[0]
+    model = build_model_runtimes([{"name": "planner", "provider": "codex", "codex_action_transport": "legacy",
+                                  "codex_context_mode": "default", "sandbox": "workspace_write", "timeout_s": 30}])[0]
     agent = model["agent"]
     case = dict(case_id="test", task_name="Game", group_seed=1, **python_case(approved_files))
     relative = ".venv/Scripts/python.exe" if os.name == "nt" else ".venv/bin/python"
@@ -1096,8 +1096,8 @@ def test_codex_resubmits_rejected_application_once_before_dispatch(approved_file
 
 
 def test_sdk_workspace_program_rollout_and_logical_action_accounting(monkeypatch):
-    model = build_model_runtimes([{"name": "planner", "provider": "codex", "codex_context_mode": "default",
-                                  "sandbox": "workspace_write", "timeout_s": None}])[0]
+    model = build_model_runtimes([{"name": "planner", "provider": "codex", "codex_action_transport": "legacy",
+                                  "codex_context_mode": "default", "sandbox": "workspace_write", "timeout_s": None}])[0]
     case = dict(case_id="test", task_name="Game", group_seed=1, **options())
     program = "def on_sample(rgb, sample, state):\n    return 'wait'\n"
     starts, prompts = [], []
@@ -1161,7 +1161,7 @@ def test_exercise_objective_is_case_local_and_has_separate_resume_key():
     assert eval_task_resume_name("Game", exercise) != eval_task_resume_name("Game", previous)
     for case, enabled in ((exercise, True), (default, False)):
         choices = build_application_choices(MANIFEST, case["fast_policy_eval"]["vision_program"])
-        agent = CodexAgent()
+        agent = CodexAgent(action_transport="legacy")
         agent.enable_application_choices(choices)
         messages = agent.build_request_messages(OBS)[1]
         prompt = agent._messages_to_prompt(messages, agent_idx=1)
@@ -1190,8 +1190,8 @@ def test_program_never_promotes_other_shell_settings(tmp_path, kwargs):
 
 
 def test_program_workspace_reclaimed_on_bad_selection():
-    model = build_model_runtimes([{"name": "planner", "provider": "codex", "codex_context_mode": "default",
-                                  "sandbox": "workspace_write", "timeout_s": None}])[0]
+    model = build_model_runtimes([{"name": "planner", "provider": "codex", "codex_action_transport": "legacy",
+                                  "codex_context_mode": "default", "sandbox": "workspace_write", "timeout_s": None}])[0]
     case = dict(case_id="test", task_name="Game", group_seed=1, **options())
     agent = model["agent"]
     roots = []
@@ -1258,7 +1258,7 @@ def test_legacy_single_func_adapter_receives_native_type_without_program_fallbac
 
 
 def test_program_sdk_image_audit_records_only_sent_bytes_and_preserves_input_order(tmp_path):
-    agent = CodexAgent(sandbox="workspace_write", timeout_s=None)
+    agent = CodexAgent(action_transport="legacy", sandbox="workspace_write", timeout_s=None)
     agent._text_input_cls = lambda text: {"type": "text", "text": text}
     agent._image_input_cls = lambda url: {"type": "image", "url": url}
     sent, assets = [], {}
@@ -1306,11 +1306,11 @@ def test_program_sdk_replaces_only_known_func_output_format(tmp_path, filename):
         sent.append(inputs)
         return SimpleNamespace(final_response='<tool_call>{"name":"Tap","arguments":{}}</tool_call>', items=[])
 
-    agent = CodexAgent(sandbox="workspace_write", timeout_s=None)
+    agent = CodexAgent(action_transport="legacy", sandbox="workspace_write", timeout_s=None)
     agent._sandbox_cls = SimpleNamespace(workspace_write="workspace_write")
     agent._approval_mode_cls = SimpleNamespace(deny_all="deny_all")
     agent._ensure_codex = lambda: SimpleNamespace(thread_start=lambda **kw: SimpleNamespace(run=run))
-    expected = CodexAgent()._messages_to_prompt(messages, agent_idx=1)
+    expected = CodexAgent(action_transport="legacy")._messages_to_prompt(messages, agent_idx=1)
     agent.forward_with_details(obs)
     assert sent.pop() == expected
     agent.reset()

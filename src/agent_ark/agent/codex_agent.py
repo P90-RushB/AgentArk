@@ -57,7 +57,7 @@ class CodexAgentConfig:
     lean_disabled_mcp_servers: Tuple[str, ...] = ("node_repl", "unityMCP")
     black_box_playtest: bool = False
     isolated_cwd: bool = False
-    action_transport: str = "legacy"
+    action_transport: str = "native"
     model_provider: Optional[str] = None
 
 
@@ -214,7 +214,7 @@ Use an empty task_defects list when no concrete task problem was observed.
         lean_disabled_mcp_servers: Optional[Sequence[str]] = None,
         black_box_playtest: bool = False,
         isolated_cwd: bool = False,
-        action_transport: str = "legacy",
+        action_transport: str = "native",
         model_provider: Optional[str] = None,
     ) -> None:
         super().__init__(name)

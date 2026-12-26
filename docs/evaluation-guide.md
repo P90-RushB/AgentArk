@@ -748,15 +748,15 @@ disable list. Current GPT-6-compatible installations should use
 that advertises `ultra` for the selected model. Set `AGENTARK_CODEX_BIN` to the current Codex App/CLI
 executable when the SDK-bundled CLI does not yet support the selected model.
 
-#### Optional native Codex action tools and custom providers
+#### Native Codex action tools and custom providers
 
-Set `codex_action_transport: native` on a CodexAgent model entry to submit
+CodexAgent defaults to `codex_action_transport: native` and submits
 ordinary actions and registered application choices (including fast policies)
-through Codex's App Server dynamic function tools. Omit this option or set it
-to `legacy` to retain the original text action protocol. Native execution
-requires a compatible Python SDK and CLI exposing the experimental dynamic
-tool RPC. The SDK 0.179.0 supports the client callback transport, and the
-Codex CLI 0.180.0-alpha.5.1 exposes the required dynamic tool schema.
+through Codex's App Server dynamic function tools. Native execution requires
+a compatible Python SDK and CLI exposing the experimental dynamic tool RPC.
+The SDK 0.179.0 and Codex CLI 0.180.0-alpha.5.1 have been verified together.
+Explicitly select `codex_action_transport: legacy` to use the original text
+action protocol with earlier SDK/CLI installations.
 
 ```yaml
 models:
@@ -792,8 +792,11 @@ An ordinary completed action-selection turn must submit exactly one registered
 action. The dynamic tool acknowledges the submission before the evaluator
 dispatches it. Invalid or multiple submissions are rejected before dispatch.
 The evaluation identity, result JSONL and trajectory metadata distinguish
-native transport versions and explicit provider selections. Legacy runs with
-an omitted provider and default transport retain their historical identity.
+native transport versions and explicit provider selections. Historical rows
+without transport metadata represent legacy actions. To resume or reproduce
+them with the original action protocol, explicitly configure `legacy`; its
+historical identity is preserved. The new native default uses the same
+identity as explicitly selecting `native` in earlier versions.
 
 `thread_mode` defaults to `per_agent`. This is recommended because Codex SDK
 turns include Codex-side runtime, system, and tool context in addition to
@@ -1151,9 +1154,18 @@ Check the `realtime_replay` header in the JSONL at `eval.output_path`.
   sequences, receipts, and each delivered result. One controller invocation
   can contain multiple action and observation boundaries.
 
-With `eval.fast_policy: true` and a compatible fast-policy handshake, the
-recorder automatically selects replay version 2. The recorded format version
-is independent of the task's `realtime.fast_policy_version` capability setting.
+The selected task can declare a boolean `eval.fast_policy` in its
+`task_config.yaml`. Both evaluation runners inherit it when the evaluation YAML
+omits that field. Tasks without the declaration keep the existing default of
+disabled. The evaluation YAML takes precedence. For opted-in tasks, enabling
+fast policy requires effective `realtime.fast_policy_version` 1 or 2. To
+disable an authored vision-only profile, set `eval.fast_policy: false` in the
+evaluation YAML and override `realtime.fast_policy_version: 0` and
+`task_params.fast_policy_input: structured` under `env_cfg.env_config_overrides`.
+
+With fast policy enabled and a compatible handshake, the recorder
+automatically selects replay version 2. The recorded format version is
+independent of the task's `realtime.fast_policy_version` capability setting.
 
 If a required boundary is missing, automatic recording can keep the
 evaluation result without a replay header. A replayable failed evaluation

@@ -139,6 +139,31 @@ def eval_fast_policy_options(eval_cfg: dict, env_cfg: dict | None = None) -> dic
     return case
 
 
+def task_fast_policy_options(eval_cfg: dict, task_eval: dict, runtime: dict, *, task_name: str) -> dict:
+    """Apply the selected task's opt-in default to the runner's tool policy."""
+    from agent_ark.ark_env.realtime import validate_realtime_config
+
+    default = task_eval['fast_policy']
+    if type(default) is not bool:
+        raise ValueError(f'Task {task_name!r}: eval.fast_policy must be boolean')
+    effective_eval = dict(eval_cfg)
+    effective_eval.setdefault('fast_policy', default)
+    enabled = effective_eval['fast_policy']
+    if type(enabled) is not bool:
+        raise ValueError('eval.fast_policy must be boolean')
+
+    settings = validate_realtime_config(runtime)
+    version = runtime['realtime'].get('fast_policy_version', 0) if settings is not None else 0
+    if enabled and version not in (1, 2):
+        raise ValueError(f'Task {task_name!r}: eval.fast_policy=true requires realtime.fast_policy_version 1 or 2')
+    if not enabled and version != 0:
+        raise ValueError(
+            f'Task {task_name!r}: eval.fast_policy=false requires realtime.fast_policy_version=0; '
+            'when disabling a vision-only profile, also set task_params.fast_policy_input=structured'
+        )
+    return eval_fast_policy_options(effective_eval, {'env_config_overrides': runtime})
+
+
 def case_with_transport(case: dict, model: dict) -> dict:
     """Version live requests only. Historical records retain their original transport."""
     options = case.get('fast_policy_eval')

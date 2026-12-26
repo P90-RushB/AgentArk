@@ -220,8 +220,8 @@ models:
   #   codex_context_mode: lean
   #   # Add any additional personal MCP server names that must be disabled.
   #   codex_disabled_mcp_servers: [node_repl, unityMCP]
-  #   # Optional CodexAgent-only native function calls for action submission.
-  #   # Omitted/legacy retains the existing text action protocol.
+  #   # CodexAgent defaults to native action tools (compatible SDK/CLI required).
+  #   # Select legacy explicitly to resume the historical text action protocol.
   #   codex_action_transport: native
   #   # Optional provider ID already configured in Codex (including non-OpenAI
   #   # Responses-compatible providers with function tools). Omit to inherit it.

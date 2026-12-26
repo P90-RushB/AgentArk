@@ -314,10 +314,11 @@ def _agent_worker(cli):
 
     runtime, = build_model_runtimes([{
         "name": "synthetic-model", "model": MODEL, "provider": "codex", "codex_bin": cli,
-        "codex_model_provider": PROVIDER, "codex_action_transport": "native",
+        "codex_model_provider": PROVIDER,
         "thread_mode": "per_agent", "sandbox": "read_only", "timeout_s": 30,
         "reasoning_effort": "medium"}])
     agent = runtime["agent"]
+    assert agent.config.action_transport == "native"
     manifest = {"version": 2, "input_mode": "vision_only", "scope_id": "synthetic", "scope_revision": 1,
                 "ready": True, "cameras": [0], "fields": {}, "actions": ["Tap"], "values": {}}
     agent.enable_application_choices(build_application_choices(manifest, None))

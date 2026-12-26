@@ -1,8 +1,9 @@
 """Stable, credential-free harness identities for evaluation resumption.
 
 Old API/Codex records have no fingerprint. They may resume the same legacy
-harness, but cannot satisfy a new SimpleAgent evaluation. A fingerprinted
-record always requires the same fingerprint; never downgrade that comparison.
+harness, but cannot satisfy an evaluation using native Codex tools or
+SimpleAgent. A fingerprinted record always requires the same fingerprint;
+never downgrade that comparison.
 """
 from __future__ import annotations
 
@@ -62,15 +63,18 @@ CODEX_ACTION_METADATA_KEYS = (
 )
 
 
-def codex_action_metadata(config: Mapping[str, Any]) -> dict[str, Any]:
+def codex_action_metadata(config: Mapping[str, Any], *, materialized: bool = False) -> dict[str, Any]:
     """Normalize the optional CodexAgent settings shared by both evaluators.
 
-    Leave legacy/default fields absent so existing identities and result rows
-    retain their original shape.
+    A live CodexAgent config defaults to native tools. A materialized runtime
+    or result already declares its native transport when enabled, so an
+    omitted transport there still denotes legacy. Leave legacy fields absent
+    to preserve their historical fingerprints and record shape.
     """
+    agent_type = resolved_agent_name(config)
     transport = config.get('codex_action_transport')
     if transport is None:
-        transport = 'legacy'
+        transport = 'native' if agent_type == 'codex' and not materialized else 'legacy'
     if transport not in ('legacy', 'native'):
         raise ValueError("codex_action_transport must be 'legacy' or 'native'")
     model_provider = config.get('codex_model_provider')
@@ -79,7 +83,7 @@ def codex_action_metadata(config: Mapping[str, Any]) -> dict[str, Any]:
             raise ValueError("codex_model_provider must be a nonempty Codex provider ID")
         model_provider = model_provider.strip()
     if transport == 'native' or model_provider is not None:
-        if resolved_agent_name(config) != 'codex':
+        if agent_type != 'codex':
             raise ValueError('codex_action_transport and codex_model_provider require agent_type: codex')
     metadata = {}
     if transport == 'native':
@@ -256,11 +260,10 @@ def legacy_result_matches(record: Mapping[str, Any], runtime: Mapping[str, Any])
     if actual != expected or expected not in ('api', 'codex', 'human'):
         return False
     if expected == 'codex':
-        # No pre-fingerprint row proves that it used a selected provider or
-        # native action transport. Those opt-in evaluations always require a
-        # matching fingerprint.
+        # A pre-fingerprint row cannot establish native transport or an
+        # explicit provider selection. Both require a matching fingerprint.
         try:
-            if codex_action_metadata(runtime) or codex_action_metadata(record):
+            if codex_action_metadata(runtime, materialized=True) or codex_action_metadata(record, materialized=True):
                 return False
         except (TypeError, ValueError):
             return False

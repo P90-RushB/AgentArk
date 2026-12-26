@@ -190,7 +190,8 @@ def test_delayed_initial_event_is_rendered_in_step_even_with_no_camera_budget(le
 def test_raw_fallback_trace_and_actual_request_include_extras_without_state(agent_kind):
     obs = {7: _obs(extras=True)}
     captured = []
-    agent = object.__new__(APIAgent) if agent_kind == "api" else CodexAgent(timeout_s=None)
+    agent = (object.__new__(APIAgent) if agent_kind == "api"
+             else CodexAgent(timeout_s=None, action_transport="legacy"))
     first = agent.build_request_messages(obs)
     second = agent.build_request_messages(obs)
     assert first == second

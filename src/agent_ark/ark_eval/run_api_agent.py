@@ -31,7 +31,7 @@ from agent_ark.interaction import HookManager, HumanActionBroker, HumanInteracti
 from agent_ark.interaction.serialization import observation_event_metadata, serialize_action_details, serialize_obs_map
 from .fast_policy import (build_application_choices, case_with_transport, eval_fast_policy_options, eval_task_resume_name,
                           fast_policy_scope_context, program_step_audit, realtime_replay_request,
-                          step_fast_policy, vision_workspace)
+                          step_fast_policy, task_fast_policy_options, vision_workspace)
 from .model_trace import capture_image_reference, referenced_image_assets
 from .evaluation_identity import (
     CODEX_ACTION_METADATA_KEYS, build_evaluation_identity, codex_action_metadata,
@@ -540,14 +540,56 @@ def _task_info_available_names(task_infos: List[Dict[str, Any]]) -> List[str]:
     return sorted(set(names))
 
 
+def _selected_task_fast_policy_options(
+    env_cfg: Dict[str, Any], eval_cfg: Dict[str, Any], task_name: str,
+    task_infos: List[Dict[str, Any]], *, uses_task_store: bool,
+) -> Dict[str, Any]:
+    """Resolve an opt-in task default without resetting or writing the environment."""
+    sandbox = env_cfg.get('runtime_sandbox') or {}
+    sandbox_has_template = (
+        isinstance(sandbox, dict)
+        and _coerce_bool(sandbox.get('enabled', False), default=False)
+        and (env_cfg.get('env_path') or sandbox.get('template_root') or sandbox.get('template_env_path'))
+    )
+    if not env_cfg.get('mod_path') and not sandbox_has_template:
+        return eval_fast_policy_options(eval_cfg, env_cfg)
+
+    manager = EnvInfoManager(dict(env_cfg))
+    if uses_task_store:
+        manager.task_list = task_infos
+        folder = manager._resolve_task_info(task_name)['folder_name']
+        task_path = os.path.join(manager.task_store_path, folder, 'cfg')
+        task_config = manager._read_yaml(task_path, 'task_config.yaml')
+        if task_config is None:
+            task_config = manager._read_config(task_path, 'task_config.json') or {}
+    else:
+        _, task_config = manager._find_prefab_task_config(task_name)
+
+    task_eval = task_config.get('eval') if isinstance(task_config, dict) else None
+    if not isinstance(task_eval, dict) or 'fast_policy' not in task_eval:
+        # Tasks without a declaration keep their existing options and identity.
+        return eval_fast_policy_options(eval_cfg, env_cfg)
+
+    active = manager._read_base_env_config()
+    runtime = manager._read_clean_base_env_config(active)
+    if not uses_task_store or runtime.get('override_by_task', True):
+        runtime = manager._overlay_env_with_task_config(runtime, task_config)
+    runtime = manager._merge_python_only_task_config(runtime, task_config)
+    overrides = env_cfg.get('env_config_overrides')
+    if isinstance(overrides, dict):
+        runtime = manager._apply_env_config_overrides(runtime, overrides)
+
+    return task_fast_policy_options(eval_cfg, task_eval, runtime, task_name=task_name)
+
+
 def build_eval_cases(env_cfg: Dict[str, Any], eval_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
-    fast_policy_options = eval_fast_policy_options(eval_cfg, env_cfg)
     replay_options = {}
     if 'record_realtime_replay' in eval_cfg:
         if not isinstance(eval_cfg['record_realtime_replay'], bool):
             raise ValueError('eval.record_realtime_replay must be boolean')
         replay_options['record_realtime_replay'] = eval_cfg['record_realtime_replay']
     uses_task_store = _eval_env_uses_task_store(env_cfg)
+    task_infos = []
     available_task_names: List[str] = []
     if uses_task_store:
         task_infos = EnvInfoManager.get_task_list(env_cfg['mod_path'])
@@ -586,7 +628,6 @@ def build_eval_cases(env_cfg: Dict[str, Any], eval_cfg: Dict[str, Any]) -> List[
                 'case_id': case_id,
                 'task_name': task_name,
                 'group_seed': group_seed,
-                **fast_policy_options,
                 **replay_options,
             }
             if env_id is not None:
@@ -615,7 +656,10 @@ def build_eval_cases(env_cfg: Dict[str, Any], eval_cfg: Dict[str, Any]) -> List[
                 'Evaluation now expects exactly one task per run. '
                 f'Got multiple task_names in eval.cases: {sorted(task_names_in_cases)}'
             )
-        return cases
+        fast_policy_options = _selected_task_fast_policy_options(
+            env_cfg, eval_cfg, cases[0]['task_name'], task_infos, uses_task_store=uses_task_store,
+        )
+        return [dict(case, **fast_policy_options) for case in cases]
 
     requested_task_names = [str(t).strip() for t in (eval_cfg.get('task_names', []) or []) if str(t).strip()]
     if not requested_task_names:
@@ -638,6 +682,9 @@ def build_eval_cases(env_cfg: Dict[str, Any], eval_cfg: Dict[str, Any]) -> List[
         )
 
     task_name = candidate_task_names[0]
+    fast_policy_options = _selected_task_fast_policy_options(
+        env_cfg, eval_cfg, task_name, task_infos, uses_task_store=uses_task_store,
+    )
     group_seeds = expand_eval_group_seeds(eval_cfg)
     if group_seeds:
         task_slug = _case_id_task_slug(task_name)
@@ -820,9 +867,11 @@ def build_model_runtimes(
                     "remove the explicit model cwd"
                 )
             agent_class = CodexAgent if agent_spec.name == 'codex' else agent_spec.load_class()
+            # The live default is materialized as native metadata; explicit
+            # legacy remains metadata-absent to preserve its historical hash.
             codex_kwargs = {}
-            if 'codex_action_transport' in codex_metadata:
-                codex_kwargs['action_transport'] = codex_metadata['codex_action_transport']
+            if agent_spec.name == 'codex':
+                codex_kwargs['action_transport'] = codex_metadata.get('codex_action_transport', 'legacy')
             if 'codex_model_provider' in codex_metadata:
                 codex_kwargs['model_provider'] = codex_metadata['codex_model_provider']
             agent = agent_class(

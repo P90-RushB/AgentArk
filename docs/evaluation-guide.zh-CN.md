@@ -569,13 +569,13 @@ Codex 配置中的 MCP map 会按名称合并，无法用一个空 map 覆盖所
 `openai-codex` 0.179.0 与明确支持所选模型 ultra 强度的 CLI 配合使用。如果 SDK 自带 CLI
 尚不支持所选模型，请设置 `AGENTARK_CODEX_BIN` 指向当前 Codex App/CLI 可执行文件。
 
-#### 可选的 Codex 原生动作工具和自定义模型提供商
+#### Codex 原生动作工具和自定义模型提供商
 
-在 CodexAgent 的模型配置中设置 `codex_action_transport: native`，即可通过
-Codex App Server 的动态原生函数工具提交普通动作和已注册的应用选择（包括快策略）。
-省略此项或设为 `legacy` 时沿用原有文本动作协议。原生模式需要支持实验性动态工具
-RPC 的 Python SDK 和 CLI。SDK 0.179.0 支持客户端回调，CLI 0.180.0-alpha.5.1
-已提供所需的动态工具协议定义。
+CodexAgent 默认采用 `codex_action_transport: native`，通过 Codex App Server 的动态
+原生函数工具提交普通动作和已注册的应用选择（包括快策略）。原生模式需要支持实验性
+动态工具 RPC 的 Python SDK 和 CLI，已验证 SDK 0.179.0 与 CLI 0.180.0-alpha.5.1
+的组合。使用较早的 SDK 或 CLI 时，可以显式设置 `codex_action_transport: legacy`
+沿用原有文本动作协议。
 
 ```yaml
 models:
@@ -604,8 +604,9 @@ Responses API 及原生函数调用，各提供商和模型的兼容程度可能
 
 一次正常完成的动作决策须提交且仅提交一个已注册的动作。动态工具确认收到提交，
 随后由评测器统一执行。无效或多次提交都会在执行前被拒绝。评测身份、结果 JSONL 和
-轨迹元数据会区分原生传输版本及显式指定的提供商。使用默认传输且省略提供商的旧评测
-身份保持原样。
+轨迹元数据会区分原生传输版本及显式指定的提供商。缺少传输元数据的历史记录对应旧版
+文本动作协议。如需按照原协议继续或复现旧评测，请显式设置 `legacy`，其历史评测身份
+保持原样。新的原生默认值与此前显式设置 `native` 的评测身份一致。
 
 `thread_mode` 默认为 `per_agent`，推荐使用该设置。除了 AgentArk 可见的
 `request_messages`，Codex SDK turn 还包含 Codex 侧运行时、系统和工具上下文；这些
@@ -920,7 +921,14 @@ replay:
 - v2 用于从第 1 局开始并启用受支持的实时 Func 快策略的评测。它按实际发生顺序记录传感器
   订阅、Unity 派发 tick、观测序号、回执与每次结算。一次控制器调用可包含多组动作和观测。
 
-评测开启 `eval.fast_policy: true` 且收到受支持的快策略能力握手后，录制器自动选择回放 v2。
+任务可以在 `task_config.yaml` 中用布尔字段 `eval.fast_policy` 声明默认值。评测 YAML
+省略该字段时，两个评测入口均继承所选任务的默认值。未声明的任务继续默认关闭，评测 YAML
+显式设置优先。对声明默认值的任务，开启快策略要求实际生效的
+`realtime.fast_policy_version` 为 1 或 2。要关闭任务预设的纯视觉快策略，在评测 YAML 中
+设置 `eval.fast_policy: false`，并在 `env_cfg.env_config_overrides` 下设置
+`realtime.fast_policy_version: 0` 和 `task_params.fast_policy_input: structured`。
+
+评测开启快策略且收到受支持的快策略能力握手后，录制器自动选择回放 v2。
 回放记录格式的版本与任务的 `realtime.fast_policy_version` 是两个独立字段，前者由录制器写入。
 
 如果缺少必要的时序边界，自动录制会保留评测结果并移除回放标记。中断评测若保有完整的已结算

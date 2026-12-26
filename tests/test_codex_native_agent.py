@@ -12,8 +12,9 @@ OBS = {1: {"messages": [{"role": "user", "content": "Choose a visible action."}]
 ACTION = {"format": "tool_call", "content": '{"name":"Tap","arguments":{}}'}
 
 
-def fake_agent(turns, *, timeout_s=None):
-    agent = CodexAgent(action_transport="native", timeout_s=timeout_s)
+def fake_agent(turns, *, timeout_s=None, black_box_playtest=False):
+    agent = CodexAgent(timeout_s=timeout_s, black_box_playtest=black_box_playtest)
+    assert agent.config.action_transport == "native"
     transport = NativeToolTransport(())
     prompts = []
 
@@ -50,6 +51,44 @@ def test_native_accepts_no_text_and_reports_same_canonical_action():
     assert traces[1]["assistant_raw"] == ""
     assert traces[1]["model_requests"][0]["submission_status"] == "accepted"
     assert len(prompts) == 1
+
+
+@pytest.mark.parametrize("format_name,content,action", [
+    ("code", "public sealed class AgentAction : CodeAction {}", "public sealed class AgentAction : CodeAction {}"),
+    ("params", "left, 0.25", "<params>left, 0.25</params>"),
+    ("raw", "wait", "wait"),
+])
+def test_default_native_agent_preserves_non_func_action_abi(format_name, content, action):
+    agent, prompts = fake_agent(lambda i, t: submit(i, t, {"format": format_name, "content": content}))
+    response, trace = agent.forward_with_trace(OBS)
+    assert response[1]["action"] == action
+    assert response[1]["assistant"] == action
+    assert trace[1]["model_requests"][0]["submission_status"] == "accepted"
+    assert len(prompts) == 1
+
+
+def test_default_native_player_collects_feedback_without_an_active_selection_slot():
+    report = ('<player_feedback>{"summary":"Solved",'
+              '"information_reveal_assessment":{"classification":"complete_initially",'
+              '"evidence":"Controls visible","attempts_considered":[1]},'
+              '"task_defects":[],"non_defect_observations":[],"uncertainties":[]}</player_feedback>')
+
+    def run(index, transport):
+        if index == 1:
+            return submit(index, transport)
+        # The feedback turn is a report, not a selectable environment action.
+        late = transport.handle_request("item/tool/call", {
+            "threadId": "thread-1", "turnId": "turn-2", "callId": "unexpected",
+            "tool": "submit_action", "arguments": ACTION,
+        })
+        assert late["success"] is False
+        return SimpleNamespace(final_response=report, status="completed", items=[], usage=None)
+
+    agent, prompts = fake_agent(run, black_box_playtest=True)
+    assert agent.forward_with_trace(OBS)[0][1]["action"].startswith("<tool_call>")
+    feedback = agent.collect_player_feedback(OBS[1], agent_idx=1)
+    assert feedback["status"] == "ok" and feedback["report"]["summary"] == "Solved"
+    assert len(prompts) == 2 and "Do not output another action" in prompts[-1]
 
 
 @pytest.mark.parametrize("first", [

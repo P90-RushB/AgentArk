@@ -82,6 +82,8 @@ def test_same_simple_identity_resumes_but_different_budget_does_not(tmp_path, pa
 def test_legacy_harness_can_resume_own_historical_rows(tmp_path, parallel, provider):
     path = tmp_path / 'results.jsonl'
     cfg = {**API, 'provider': provider}
+    if provider == 'codex':
+        cfg['codex_action_transport'] = 'legacy'
     legacy = {**row(), 'provider': provider, 'model': cfg['model']}
     save(path, [legacy])
     if parallel:
@@ -498,10 +500,11 @@ def test_parallel_metadata_matches_production_serial_effective_values(config):
 
 
 CODEX = {**API, 'provider': 'codex'}
+LEGACY_CODEX = {**CODEX, 'codex_action_transport': 'legacy'}
 
 
-def test_codex_native_opt_in_preserves_legacy_hash_and_distinguishes_provider():
-    legacy = build_evaluation_identity(CODEX)
+def test_codex_native_default_preserves_explicit_legacy_hash_and_distinguishes_provider():
+    legacy = build_evaluation_identity(LEGACY_CODEX)
     assert legacy['config_sha256'] == '8f20c71d319b90985faa931acc59536c58de838aa8e447f1458ced1f3fa23d23'
     assert build_evaluation_identity({
         **CODEX, 'codex_action_transport': 'legacy', 'codex_model_provider': None,
@@ -509,21 +512,32 @@ def test_codex_native_opt_in_preserves_legacy_hash_and_distinguishes_provider():
 
     configs = [
         {**CODEX, 'codex_action_transport': 'native'},
-        {**CODEX, 'codex_model_provider': 'openrouter'},
+        {**LEGACY_CODEX, 'codex_model_provider': 'openrouter'},
         {**CODEX, 'codex_action_transport': 'native', 'codex_model_provider': 'openrouter'},
         {**CODEX, 'codex_action_transport': 'native', 'codex_model_provider': 'another-provider'},
     ]
+    assert build_evaluation_identity(CODEX) == build_evaluation_identity(configs[0])
+    assert build_evaluation_identity({**CODEX, 'codex_model_provider': 'openrouter'}) == build_evaluation_identity(configs[2])
+    # Fingerprints emitted by the old explicit-native and provider configurations.
+    assert build_evaluation_identity(CODEX)['config_sha256'] == 'b9bda89f1f14478dcd02b668b2382b8182cc0a6c7c99fdad0c88aa48ece1b208'
+    assert build_evaluation_identity(configs[1])['config_sha256'] == '958e003e21003017ef238401943b28abda6d73ca14b773f2eafc0b96788b436c'
+    assert build_evaluation_identity(configs[2])['config_sha256'] == '4f8953141d0cc29b4f084dc888a48ff8d0e03bbd14f6078a0cc36d7487b9ba13'
     fingerprints = {build_evaluation_identity(config)['config_sha256'] for config in configs}
     assert len(fingerprints) == len(configs)
     assert legacy['config_sha256'] not in fingerprints
 
 
 @pytest.mark.parametrize('options,kwargs,metadata', [
-    ({}, {}, {}),
-    ({'codex_action_transport': 'legacy', 'codex_model_provider': None}, {}, {}),
+    ({}, {'action_transport': 'native'},
+     {'codex_action_transport': 'native', 'codex_action_transport_version': 1}),
+    ({'codex_action_transport': 'legacy', 'codex_model_provider': None}, {'action_transport': 'legacy'}, {}),
     ({'codex_action_transport': 'native'}, {'action_transport': 'native'},
      {'codex_action_transport': 'native', 'codex_action_transport_version': 1}),
-    ({'codex_model_provider': 'openrouter'}, {'model_provider': 'openrouter'},
+    ({'codex_model_provider': 'openrouter'}, {'action_transport': 'native', 'model_provider': 'openrouter'},
+     {'codex_action_transport': 'native', 'codex_action_transport_version': 1,
+      'codex_model_provider': 'openrouter'}),
+    ({'codex_action_transport': 'legacy', 'codex_model_provider': 'openrouter'},
+     {'action_transport': 'legacy', 'model_provider': 'openrouter'},
      {'codex_model_provider': 'openrouter'}),
     ({'codex_action_transport': 'native', 'codex_model_provider': 'openrouter'},
      {'action_transport': 'native', 'model_provider': 'openrouter'},
@@ -562,6 +576,7 @@ def test_codex_transport_constructor_serial_parallel_and_trajectory_metadata(opt
 
 @pytest.mark.parametrize('parallel', [False, True])
 @pytest.mark.parametrize('options', [
+    {},
     {'codex_action_transport': 'native'},
     {'codex_model_provider': 'openrouter'},
     {'codex_model_provider': 'openrouter', 'codex_action_transport': 'native'},
@@ -571,7 +586,7 @@ def test_native_or_provider_selected_codex_never_resumes_unknown_legacy_result(t
     new = {**CODEX, **options}
     for old, expected in [
         ({**row(), 'provider': 'codex', 'model': CODEX['model']}, False),
-        (row(CODEX), False),
+        (row(LEGACY_CODEX), False),
         (row(new), True),
     ]:
         save(path, [old])
@@ -581,6 +596,19 @@ def test_native_or_provider_selected_codex_never_resumes_unknown_legacy_result(t
         else:
             existing = load_existing_eval_results(str(path), [CASE], [runtime(new)])
         assert bool(existing) is expected
+
+
+@pytest.mark.parametrize('parallel', [False, True])
+def test_codex_native_default_compaction_keeps_historical_legacy_records(tmp_path, parallel):
+    path = tmp_path / 'results.jsonl'
+    historic = [{**row(), 'provider': 'codex', 'model': CODEX['model']}, row(LEGACY_CODEX)]
+    save(path, historic + [row(CODEX, status='error'), row(CODEX)])
+    if parallel:
+        removed = compact_parallel_results_file(str(path), build_parallel_eval_jobs([CASE], [CODEX]))
+    else:
+        removed = compact_eval_results_file(str(path), [CASE], [runtime(CODEX)])
+    assert removed == 1
+    assert read(path) == historic + [row(CODEX)]
 
 
 @pytest.mark.parametrize('cfg', [
@@ -621,6 +649,8 @@ def test_real_legacy_rows_have_serial_parallel_resume_parity(tmp_path, old, new,
     new_cfg = {'name': API['name'], **new}
     if old_cfg.get('provider') != 'codex':
         old_cfg['model'] = new_cfg['model'] = 'test-model'
+    else:
+        old_cfg['codex_action_transport'] = new_cfg['codex_action_transport'] = 'legacy'
     old_runtime = normalized_serial_runtime(old_cfg)
     # These are precisely the known fields written by historical result rows,
     # including null values for unsupported legacy Codex output/sampling caps.
@@ -669,7 +699,7 @@ def test_missing_historical_endpoint_remains_unknown_and_codex_ignores_url(tmp_p
     path = tmp_path / 'results.jsonl'
     for cfg, legacy in [
         ({**API, 'base_url': 'https://different-proxy.example/v1'}, row()),
-        ({'name': API['name'], 'provider': 'codex'},
+        ({'name': API['name'], 'provider': 'codex', 'codex_action_transport': 'legacy'},
          {**row(), 'provider': 'codex', 'base_url': 'https://ignored.example/v1'}),
     ]:
         save(path, [legacy])

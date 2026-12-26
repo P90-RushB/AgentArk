@@ -33,6 +33,17 @@ def test_old_api_and_codex_configs_keep_selection_and_constructor_defaults():
     assert 'agent_type' not in runtime
     assert runtime['agent'].kwargs['thread_mode'] == 'per_agent'
     assert runtime['agent'].kwargs['context_mode'] == 'lean'
+    assert runtime['agent'].kwargs['action_transport'] == 'native'
+
+
+def test_native_codex_default_does_not_extend_custom_backend_constructor(monkeypatch):
+    from agent_ark.agent import agent_registry
+
+    spec = AgentType('custom', __name__, 'FakeAgent', backend='codex')
+    monkeypatch.setitem(agent_registry._AGENT_TYPES, spec.name, spec)
+    runtime, = build_model_runtimes([{'agent_type': spec.name, 'provider': 'codex'}])
+    assert 'action_transport' not in runtime['agent'].kwargs
+    assert 'codex_action_transport' not in runtime
 
 
 def test_simple_selection_is_separate_from_provider():

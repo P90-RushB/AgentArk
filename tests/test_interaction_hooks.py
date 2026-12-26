@@ -499,7 +499,7 @@ class InteractionHookTest(unittest.TestCase):
             }
         }
         api_agent = object.__new__(APIAgent)
-        codex_agent = CodexAgent(name='codex-test')
+        codex_agent = CodexAgent(name='codex-test', action_transport='legacy')
 
         self.assertEqual(
             APIAgent.build_request_messages(api_agent, obs),
@@ -519,7 +519,7 @@ class InteractionHookTest(unittest.TestCase):
                 )
 
         fake_thread = FakeThread()
-        agent = CodexAgent(name='codex-test', timeout_s=None)
+        agent = CodexAgent(name='codex-test', timeout_s=None, action_transport='legacy')
         agent._get_thread = lambda _agent_idx: fake_thread
         agent._text_input_cls = None
 
@@ -579,6 +579,7 @@ class InteractionHookTest(unittest.TestCase):
             timeout_s=None,
             thread_mode='per_agent',
             black_box_playtest=True,
+            action_transport='legacy',
         )
         agent._codex = fake_codex
         agent._text_input_cls = None
@@ -625,6 +626,7 @@ class InteractionHookTest(unittest.TestCase):
             name='codex-lean',
             context_mode='lean',
             lean_disabled_mcp_servers=['node_repl', 'unityMCP', 'customMcp'],
+            action_transport='legacy',
         )
         agent._codex = fake_codex
         agent._sandbox_cls = SimpleNamespace(read_only='read-only')
@@ -768,7 +770,8 @@ class InteractionHookTest(unittest.TestCase):
         for effort in ('LOW', 'MAX', 'ULTRA'):
             with self.subTest(effort=effort):
                 fake_thread = FakeThread()
-                agent = CodexAgent(name='codex-test', timeout_s=None, reasoning_effort=effort)
+                agent = CodexAgent(name='codex-test', timeout_s=None, reasoning_effort=effort,
+                                   action_transport='legacy')
                 agent._get_thread = lambda _agent_idx: fake_thread
                 agent._text_input_cls = None
 
