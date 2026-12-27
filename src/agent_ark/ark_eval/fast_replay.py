@@ -11,6 +11,24 @@ def _fields(value, keys):
     return {key: value[key] for key in keys if key in value}
 
 
+def _budgeted_turns(record, steps, profile):
+    """Distinguish model decisions from settlement groups only for persistent control."""
+    if 'background_model_turns_version' not in record:
+        return len(steps)
+    version = record['background_model_turns_version']
+    program = profile.get('vision_program')
+    if (type(version) is not int or version != 1 or not isinstance(program, dict)
+            or not isinstance(program.get('background_controller'), dict)):
+        raise ValueError('Realtime replay v2 has invalid persistent background turn metadata')
+    count = record.get('model_turn_count')
+    if type(count) is not int or count < 0 or (steps and count == 0):
+        raise ValueError('Realtime replay v2 has an invalid background model turn count')
+    audit = record.get('model_turns')
+    if 'model_turns' in record and (not isinstance(audit, list) or len(audit) != count):
+        raise ValueError('Realtime replay v2 background model turn audit does not match its count')
+    return count
+
+
 def fast_replay_cut_counts(record):
     """Validate the turn boundaries before a replay can start the Player."""
     events = validate_replay_v2(record['realtime_replay'])
@@ -31,6 +49,7 @@ def fast_replay_cut_counts(record):
     profile = record.get('fast_policy_eval')
     if not isinstance(profile, dict):
         raise ValueError('Realtime replay v2 requires the recorded fast policy evaluation profile')
+    budgeted_turns = _budgeted_turns(record, steps, profile)
     partial_info = record.get('partial_rollout')
     if partial_info is not None and not isinstance(partial_info, dict):
         raise ValueError('Realtime replay v2 has invalid partial rollout evidence')
@@ -39,8 +58,8 @@ def fast_replay_cut_counts(record):
         budget = profile.get('effective_tool_turn_budget')
         if type(budget) is not int or budget < 1:
             raise ValueError('Realtime replay v2 requires the recorded tool turn budget')
-        if (not steps or len(steps) > budget
-                or (record.get('rollout_budget_exhausted') and len(steps) != budget)):
+        if (not steps or budgeted_turns > budget
+                or (record.get('rollout_budget_exhausted') and budgeted_turns != budget)):
             raise ValueError('Realtime replay v2 has an invalid number of complete turns')
 
     cursor = 1  # The first event is the initial reset.
@@ -123,6 +142,8 @@ def compact_fast_replay_record(record):
         'attempt_rewards', 'rollout_success', 'rollout_truncated', 'rollout_terminal', 'rollout_complete',
         'done_all', 'truncated_all',
     ))
+    if 'background_model_turns_version' in record:
+        payload.update(_fields(record, ('background_model_turns_version', 'model_turn_count')))
     payload['reset_info'] = transport_outcome(record['reset_info'])
     if 'partial_rollout' in record:
         payload['partial_rollout'] = _fields(record['partial_rollout'], ('version', 'complete'))
@@ -221,8 +242,9 @@ def replay_fast_rollout(env, record, case, *, partial):
     rollout = (steps[-1]['info'].get('rollout') if steps else reset_info.get('rollout')) or {}
     success = bool(rollout.get('success'))
     truncated = bool(rollout.get('truncated'))
+    profile = record['fast_policy_eval']
     exhausted = (not partial and not (success or truncated)
-                 and len(steps) == record['fast_policy_eval']['effective_tool_turn_budget'])
+                 and _budgeted_turns(record, steps, profile) == profile['effective_tool_turn_budget'])
     if not partial and not (success or truncated or exhausted):
         raise RuntimeError('Realtime replay v2 did not reach a terminal outcome or exhaust its tool budget')
     truncated = truncated or exhausted
@@ -263,4 +285,6 @@ def replay_fast_rollout(env, record, case, *, partial):
         result.update(rollout_complete=False, partial_rollout={'version': 1, 'complete': False},
                       error_type='PartialRolloutReplay',
                       error='Replay of an incomplete rollout; no complete evaluation score')
+    if 'background_model_turns_version' in record:
+        result.update(_fields(record, ('background_model_turns_version', 'model_turn_count')))
     return result, reset_match, first_mismatch

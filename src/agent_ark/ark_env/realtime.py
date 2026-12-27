@@ -407,7 +407,8 @@ class RealtimeWorker:
     def run_fast_policy(self, actions, *, source, fields, camera_ids, wait_seconds, tail_seconds, info,
                         request_error=None, action_name=None, vision=None):
         from agent_ark.ark_env.fast_policy import (
-            FastPolicyInterrupted, FastPolicyLease, MAX_DELEGATIONS, execute_policy, validate_policy_request,
+            FastPolicyInterrupted, FastPolicyLease, MAX_DELEGATIONS, MAX_WAIT_SECONDS, execute_policy,
+            validate_policy_request,
         )
         if self._v2_playback is not None:
             raise RuntimeError('Realtime replay v2 cannot run a live policy')
@@ -427,7 +428,8 @@ class RealtimeWorker:
                 rejection = None
                 if vision is not None and (version != 2 or not self._vision_only):
                     raise ValueError('Vision programs require a scoped vision_only episode')
-                if vision is not None and vision.notice is not None:
+                if (vision is not None and vision.notice is not None
+                        and getattr(vision, 'operation', None) != 'background_controller'):
                     # Publication and request errors consume pending feedback only.
                     rejection = vision.notice['status']
                 elif version == 2:
@@ -437,13 +439,19 @@ class RealtimeWorker:
                         rejection = 'rejected_scope'
                     elif not manifest['ready']:
                         rejection = 'rejected_not_ready'
+                    elif vision is not None and vision.notice is not None:
+                        # Arming is tied to the scope the foreground model saw.
+                        rejection = ('rejected_busy' if self._fast_snapshot.get('action_open')
+                                     else vision.notice['status'])
                     elif (request_error is None and action_name not in manifest['actions']
                           and (vision is None or vision.fixed_action)):
                         rejection = 'rejected_action'
                 requested = None
                 if rejection is None:
                     try:
-                        requested = validate_policy_request(manifest, fields, camera_ids, wait_seconds, tail_seconds)
+                        max_wait_seconds = getattr(vision, 'max_wait_seconds', MAX_WAIT_SECONDS)
+                        requested = validate_policy_request(
+                            manifest, fields, camera_ids, wait_seconds, tail_seconds, max_wait_seconds=max_wait_seconds)
                     except ValueError:
                         if version == 1:
                             raise
@@ -455,6 +463,7 @@ class RealtimeWorker:
                                         vision_only=self._vision_only)
                 if vision is not None:
                     lease.on_interrupt = vision.cancel
+                    lease.stop_requested = getattr(vision, 'stop_requested', None)
                 if version == 2:
                     lease.scope_revision = manifest['scope_revision']
                     if (rejection is None and request_error is None and lease.remaining >= 0
@@ -536,6 +545,10 @@ class RealtimeWorker:
                 return 'terminal' if self._terminal else 'rejected_epoch'
             if lease.command is not None:
                 raise RuntimeError('fast policy submitted more than one action')
+            # Once a command is reserved, drain its correlated outcome. A
+            # cooperative handoff can only prevent a *new* reservation.
+            if lease.stop_requested is not None and lease.stop_requested.is_set():
+                return 'background_stopped'
             if self._fast_snapshot is None or self._fast_snapshot.get('action_open'):
                 return 'rejected_busy'
             rejection = self._fast_scope_rejection(lease)

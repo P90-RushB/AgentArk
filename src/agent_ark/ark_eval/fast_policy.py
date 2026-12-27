@@ -16,6 +16,10 @@ from agent_ark.interaction.application import ApplicationChoice, ApplicationSpec
 
 
 TOOL_NAME = 'run_fast_policy'
+START_BACKGROUND = 'start_background_controller'
+STOP_BACKGROUND = 'stop_background_controller'
+STATUS_BACKGROUND = 'background_controller_status'
+REPLACE_BACKGROUND = 'replace_background_controller'
 
 
 def _python_environment(files: dict, *, root: Path | None = None) -> dict:
@@ -70,20 +74,41 @@ def _program_exercise(cfg: dict) -> bool:
     return exercise
 
 
+def _background_options(cfg: dict, mode: str) -> dict | None:
+    options = cfg.get('background_controller', {})
+    if (type(options) is not dict or type(options.get('enabled', False)) is not bool
+            or set(options) - {'enabled', 'max_sim_seconds', 'max_wall_seconds', 'max_actions'}):
+        raise ValueError('Invalid eval.vision_program.background_controller mapping')
+    if not options.get('enabled'):
+        return None
+    if not cfg.get('enabled') or mode != 'controller':
+        raise ValueError('Background control requires an enabled vision program in controller mode')
+    limits = {}
+    for key, default, maximum in (('max_sim_seconds', 120, 300), ('max_wall_seconds', 180, 600),
+                                  ('max_actions', 128, 512)):
+        value = options.get(key, default)
+        if type(value) is not int or not 1 <= value <= maximum:
+            raise ValueError(f'background_controller.{key} must be an integer in [1, {maximum}]')
+        limits[key] = value
+    limits['max_sim_ms'] = 1000 * limits.pop('max_sim_seconds')
+    return limits
+
+
 def _program_options(eval_cfg: dict, *, task_exercise: bool = False) -> dict | None:
     cfg = eval_cfg.get('vision_program', {})
     if type(cfg) is not dict or type(cfg.get('enabled', False)) is not bool:
         raise ValueError('eval.vision_program requires a mapping with a boolean enabled field')
+    mode = cfg.get('mode', 'trigger')
+    background = _background_options(cfg, mode)
     if not cfg.get('enabled'):
         return None
     if not eval_cfg.get('fast_policy') or eval_cfg.get('execution_profile') != 'local_experimental':
         raise ValueError('vision_program requires fast_policy=true and execution_profile=local_experimental')
     if set(cfg) - {'enabled', 'mode', 'max_sim_seconds', 'max_actions_per_delegation', 'exercise_program',
-                   'python_environment', 'python_executable'}:
+                   'python_environment', 'python_executable', 'background_controller'}:
         raise ValueError('Unexpected eval.vision_program option')
     if 'python_environment' in cfg and 'python_executable' in cfg:
         raise ValueError('Choose either vision_program.python_executable or vision_program.python_environment')
-    mode = cfg.get('mode', 'trigger')
     if mode not in ('trigger', 'controller'):
         raise ValueError('vision_program.mode must be trigger or controller')
     exercise = _program_exercise(cfg)
@@ -95,6 +120,9 @@ def _program_options(eval_cfg: dict, *, task_exercise: bool = False) -> dict | N
         raise ValueError('vision_program.max_actions_per_delegation must be 1 for trigger or 1..32 for controller')
     program = {'version': 1, 'execution_profile': 'local_experimental', 'mode': mode,
                'max_sim_ms': int(seconds * 1000), 'max_actions': actions}
+    if background is not None:
+        program['background_controller'] = background
+        program['background_model_turns_version'] = 1
     if 'python_environment' in cfg:
         program['python_environment'] = _python_environment(cfg['python_environment'])
     if exercise:
@@ -177,7 +205,7 @@ def task_fast_policy_options(eval_cfg: dict, task_eval: dict, runtime: dict, *, 
         if type(task_program) is not dict or type(task_program.get('enabled', False)) is not bool:
             raise ValueError(f'Task {task_name!r}: eval.vision_program requires a mapping with a boolean enabled field')
         if set(task_program) - {'enabled', 'mode', 'max_sim_seconds', 'max_actions_per_delegation',
-                                'exercise_program'}:
+                                'exercise_program', 'background_controller'}:
             raise ValueError(
                 f'Task {task_name!r}: eval.vision_program may only declare portable program defaults; '
                 'set Python environments and execution permissions in the evaluation YAML'
@@ -196,12 +224,20 @@ def task_fast_policy_options(eval_cfg: dict, task_eval: dict, runtime: dict, *, 
         if (not enabled or version != 2 or not isinstance(params, dict)
                 or params.get('fast_policy_input') != 'vision_only'):
             program_defaults.pop('enabled', None)
+            program_defaults.pop('background_controller', None)
         if ('exercise_program' in task_program and task_program.get('mode') == 'controller'
                 and operator_program.get('mode') == 'trigger'):
             # The evaluator selected a fixed action. Drop only the inherited
             # controller settings, so explicit conflicts still fail validation.
             program_defaults.pop('exercise_program')
             program_defaults.pop('max_actions_per_delegation', None)
+        if operator_program.get('enabled') is False or operator_program.get('mode') == 'trigger':
+            program_defaults.pop('background_controller', None)
+        operator_background = operator_program.get('background_controller')
+        task_background = program_defaults.get('background_controller')
+        if isinstance(task_background, dict) and isinstance(operator_background, dict):
+            operator_program = {**operator_program,
+                                'background_controller': {**task_background, **operator_background}}
         program = {**program_defaults, **operator_program}
         if (program.get('enabled') is True and 'enabled' not in operator_program
                 and effective_eval.get('execution_profile') != 'local_experimental'):
@@ -555,12 +591,37 @@ def build_application_choices(manifest: dict, program: dict | None) -> tuple[App
                 'Submit one brief block per turn.'
             )
         control = {**window, 'max_actions': integer(1, program['max_actions']), 'policy_id': {'type': 'string'}}
+        if objective and program.get('background_controller'):
+            objective += (' Once ready for ongoing control, use start_background_controller. '
+                          'Use background_controller_status or publish_policy while it continues to run. '
+                          'Request stop_background_controller for ordinary actions or '
+                          'replace_background_controller to switch to a published policy.')
         declare('run_controller', 'Run a published policy on one current camera for bounded ordinary actions.',
                 'In this mode return {"name":"FuncName","arguments":{...}} instead of "trigger" to select '
                 'one permitted Func per sample. Use only actions in the current ready scope. Each dispatched '
                 'action consumes the ordinary step budget. The delegation stops on scope or attempt changes, '
                 'termination or either limit. Use actual simulation times since frames can be skipped.',
                 control, list(control), bounded_window(control), objective=objective)
+        if program.get('background_controller'):
+            start = {'camera_id': window['camera_id'], 'policy_id': {'type': 'string'}}
+            declare(START_BACKGROUND, 'Start ongoing background control with a published policy.',
+                    'Use one published policy and an authorized camera. The policy keeps running across '
+                    'model decisions until you request a handoff, its limits expire, or the scope or attempt ends. '
+                    'Every dispatched physical action spends the ordinary task action budget. '
+                    'Use status or publish_policy while it runs. Request stop before direct actions.',
+                    start, list(start), bounded_window(start))
+            declare(STATUS_BACKGROUND, 'Read the latest settled observation while the policy continues.',
+                    'This read does not consume a physical action or stop a live policy.',
+                    {}, [], bounded_window({}))
+            declare(REPLACE_BACKGROUND, 'Replace the live controller with another published policy.',
+                    'Prepare and publish the new policy while the old one runs. Request this switch '
+                    'explicitly. The old policy finishes its reserved action, and the new one uses fresh frames.',
+                    start, list(start), bounded_window(start))
+            declare(STOP_BACKGROUND, 'Regain control and receive a fresh observation.',
+                    'When the background policy is active, request a stop, then inspect the resulting '
+                    'observation before issuing a new action. The confirmed current physical action is '
+                    'allowed to finish. Use task actions to release held controls when needed.',
+                    {}, [], bounded_window({}))
     return tuple(choices)
 
 
@@ -643,6 +704,8 @@ def step_fast_policy(env: Any, code_act: dict, info: dict, *, choices=(), worksp
         return env.capture_frames(workspace=workspace, **request, info=info), selection
     if name == 'publish_policy':
         return env.publish_policy(workspace=workspace, **request, info=info), selection
+    if name in (STOP_BACKGROUND, STATUS_BACKGROUND, REPLACE_BACKGROUND):
+        return env.reject_vision_program(status='invalid_request', info=info), selection
     program = None
     if 'policy_id' in request:
         if workspace is None:
@@ -651,6 +714,13 @@ def step_fast_policy(env: Any, code_act: dict, info: dict, *, choices=(), worksp
             program = workspace.resolve(request['policy_id'])
         except ValueError:
             return env.reject_vision_program(status='unknown_policy', info=info), selection
+    if name == START_BACKGROUND:
+        manifest = env.fast_policy_manifest()
+        if (not manifest or not manifest.get('ready')
+                or manifest.get('scope_revision') != info.get('fast_policy_scope_revision')
+                or request['camera_id'] not in manifest['cameras']):
+            return env.reject_vision_program(status='invalid_request', info=info), selection
+        return env.arm_background_controller(workspace=workspace, info=info), selection
     if name == 'run_controller':
         return env.run_controller(
             program=program, camera_id=request['camera_id'], max_sim_ms=request['max_sim_ms'],

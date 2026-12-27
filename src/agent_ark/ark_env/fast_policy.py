@@ -1,6 +1,7 @@
 """Host-side contract for one bounded, opt-in realtime Func delegation."""
 
 from dataclasses import dataclass
+from threading import Event
 from typing import Callable
 import math
 import time
@@ -33,6 +34,7 @@ class FastPolicyLease:
     vision_only: bool = False
     program_camera: int | None = None
     on_interrupt: Callable[[], None] | None = None
+    stop_requested: Event | None = None
 
     @property
     def version(self):
@@ -58,7 +60,8 @@ def _duration(value, minimum, maximum, *, inclusive=True):
     return float(value)
 
 
-def validate_policy_request(manifest, fields, camera_ids, wait_seconds, tail_seconds):
+def validate_policy_request(manifest, fields, camera_ids, wait_seconds, tail_seconds, *,
+                            max_wait_seconds=MAX_WAIT_SECONDS):
     if not isinstance(fields, (list, tuple)) or len(fields) > len(manifest['fields']):
         raise ValueError('fast policy fields must be a list of advertised sensor names')
     if any(type(field) is not str or field not in manifest['fields'] for field in fields) or len(set(fields)) != len(fields):
@@ -70,7 +73,7 @@ def validate_policy_request(manifest, fields, camera_ids, wait_seconds, tail_sec
         raise ValueError('vision_only requires exactly one camera and no fields')
     return (
         tuple(fields), camera_ids[0] if camera_ids else None,
-        _duration(wait_seconds, 0, MAX_WAIT_SECONDS, inclusive=False),
+        _duration(wait_seconds, 0, max_wait_seconds, inclusive=False),
         _duration(tail_seconds, 0, MAX_TAIL_SECONDS),
     )
 
@@ -183,6 +186,8 @@ def execute_policy(owner, lease, actions, source, fields, camera, wait_seconds, 
         return dict(receipt, status='delegation_budget')
     if lease.start_extension.get('action_open'):
         return dict(receipt, status='rejected_busy')
+    if lease.stop_requested is not None and lease.stop_requested.is_set():
+        return dict(receipt, status='background_stopped')
 
     cutoff = start['simulation_time'] + wait_seconds
     if wall_deadline is None:
@@ -195,9 +200,13 @@ def execute_policy(owner, lease, actions, source, fields, camera, wait_seconds, 
     try:
         with worker_type(source, **options) as rule:
             while True:
+                if lease.stop_requested is not None and lease.stop_requested.is_set():
+                    return dict(receipt, status='background_stopped')
                 if time.monotonic() >= wall_deadline:
                     return dict(receipt, status='wall_timeout')
                 read = owner.read_fast_snapshot(lease, sequence, min(wall_deadline, time.monotonic() + STALL_SECONDS))
+                if lease.stop_requested is not None and lease.stop_requested.is_set():
+                    return dict(receipt, status='background_stopped')
                 if read is None:
                     return dict(receipt, status='observation_stalled')
                 observations, meta, extension = read

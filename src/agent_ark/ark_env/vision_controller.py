@@ -4,7 +4,8 @@ import json
 from threading import Event
 import time
 
-from .fast_policy import execute_policy, validate_policy_action
+from .background_controller import BACKGROUND_MAX_SIM_MS
+from .fast_policy import MAX_WAIT_SECONDS, execute_policy, validate_policy_action
 from .fast_policy_rules import FastPolicyError
 from .vision_program import VisionProgram, VisionWorkspace
 
@@ -17,7 +18,8 @@ def check_budget(value, maximum):
 class VisionDelegation:
     """Share one worker and subscription, never a command or an action receipt."""
 
-    def __init__(self, env, operation, *, program=None, workspace=None, limit=1):
+    def __init__(self, env, operation, *, program=None, workspace=None, limit=1,
+                 stop_requested=None, max_wall_seconds=None, background_observations=None):
         manifest = env.fast_policy_manifest()
         if not manifest or manifest['version'] != 2 or manifest.get('input_mode') != 'vision_only':
             raise ValueError('Vision programs require an active v2 vision_only episode')
@@ -32,6 +34,10 @@ class VisionDelegation:
         if operation != 'reject_vision_program' and not isinstance(workspace, VisionWorkspace):
             raise ValueError('An active vision workspace is required')
         self.program, self.workspace, self.limit = program, workspace, limit
+        self.stop_requested = stop_requested
+        self.max_wait_seconds = BACKGROUND_MAX_SIM_MS / 1000 if stop_requested is not None else MAX_WAIT_SECONDS
+        self.max_wall_seconds = max_wall_seconds
+        self.background_observations = background_observations
         self.notice = self.cutoff = self.worker = self.last_seq = None
         self.stack = ExitStack()
         self.cancelled = Event()
@@ -57,6 +63,8 @@ class VisionDelegation:
 
     def run(self, camera_ids, wait_seconds, info, *, code_act=None, tail_seconds=0):
         self.unity_actions, self.actions = self.env._build_subenv_action(code_act or {})
+        if self.max_wall_seconds is not None:
+            self.wall_deadline = time.monotonic() + self.max_wall_seconds
         with self.stack:
             result = self.env.sub_env.run_fast_policy(
                 self.actions, source=None, fields=(), camera_ids=camera_ids,
@@ -65,7 +73,9 @@ class VisionDelegation:
             obs, reward, done, output = self._settle(result)
         receipt = output['fast_policy']
         if self.notice is not None:
-            output[self.operation] = self.notice
+            output[self.operation] = (
+                {**self.notice, 'status': receipt['status']}
+                if self.operation == 'background_controller' else self.notice)
         elif self.frames or self.operation == 'capture_frames':
             output['capture_frames'] = dict(status=receipt['status'], frames=self.frames)
         elif self.dynamic:
@@ -85,7 +95,8 @@ class VisionDelegation:
         start = lease.start_meta['simulation_time']
         if self.cutoff is None:
             self.cutoff = start + wait_seconds
-            self.wall_deadline = time.monotonic() + (wait_seconds + tail_seconds + 10.0) * 3.0
+            if self.max_wall_seconds is None:
+                self.wall_deadline = time.monotonic() + (wait_seconds + tail_seconds + 10.0) * 3.0
             self.first_seq = lease.start_meta['observation_seq']
             lease.program_camera = camera
         self.allowed = lease.start_extension['actions']
@@ -165,6 +176,8 @@ class VisionDelegation:
                     receipt[key] = self.notice[key]
         if receipt['sent_to_unity']:
             self.sent += 1
+        if self.stop_requested is not None and self.stop_requested.is_set() and receipt['status'] == 'completed':
+            receipt.update(status='background_stopped', action_status='completed')
         return (self.dynamic and receipt['status'] == 'completed' and receipt['sent_to_unity']
                 and self.sent < self.limit and receipt['ended_sim_time'] < self.cutoff)
 
@@ -183,6 +196,9 @@ class VisionDelegation:
             for uid, value in reward.items():
                 self.total[uid] = self.total.get(uid, 0.0) + value
             ctx = getattr(self.env.rollout_ctx, 'msg_ctx', None)
-            if getattr(ctx, 'append_only', False) and ctx.return_mode == 'delta':
+            delta = getattr(ctx, 'append_only', False) and ctx.return_mode == 'delta'
+            if self.background_observations is not None:
+                self.background_observations.publish(transition, delta_seat=self.uid if delta else None)
+            elif delta:
                 self.messages.extend(obs[self.uid].get('messages') or ())
         return transition

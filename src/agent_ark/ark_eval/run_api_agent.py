@@ -29,7 +29,9 @@ from agent_ark.ark_env.direct_env import EnvInfoManager, EnvWrapper
 from agent_ark.ark_env.realtime import execution_mode
 from agent_ark.interaction import HookManager, HumanActionBroker, HumanInteractiveAgent, LocalViewerHook
 from agent_ark.interaction.serialization import observation_event_metadata, serialize_action_details, serialize_obs_map
-from .fast_policy import (build_application_choices, case_with_transport, eval_fast_policy_options, eval_task_resume_name,
+from .background_control import PersistentBackground
+from .fast_policy import (START_BACKGROUND, build_application_choices, case_with_transport,
+                          eval_fast_policy_options, eval_task_resume_name,
                           fast_policy_scope_context, program_step_audit, realtime_replay_request,
                           step_fast_policy, task_fast_policy_options, vision_workspace)
 from .model_trace import capture_image_reference, referenced_image_assets
@@ -1319,6 +1321,21 @@ def _realtime_evidence(sub_env, header, ordinary, fast_end, automatic, steps, *,
     return {'realtime_replay': header} if ordinary else {}
 
 
+def _decision_action_info(obs, previous, turn_index, manifest, program):
+    action_info = {'turn_index': int(turn_index)}
+    realtime = next((value['realtime'] for value in obs.values()
+                     if isinstance(value, dict) and isinstance(value.get('realtime'), dict)), None)
+    if program and realtime is None:
+        # Messages-only delta delivery omits the transport metadata.
+        delivered = (previous or {}).get('sub_env', {})
+        realtime = (delivered.get('reset') or delivered.get('step') or {}).get('realtime')
+    if realtime is not None:
+        action_info.update(expected_epoch=realtime['episode_epoch'], observation_seq=realtime['observation_seq'])
+    if manifest is not None:
+        action_info['fast_policy_scope_revision'] = manifest['scope_revision']
+    return action_info, realtime
+
+
 def _run_case_rollout(
     env: ArkEnv,
     model_runtime: Dict[str, Any],
@@ -1378,6 +1395,7 @@ def _run_case_rollout(
     )
     fast_policy_cfg = case_with_transport(case, model_runtime).get('fast_policy_eval')
     program = fast_policy_cfg.get('vision_program') if isinstance(fast_policy_cfg, dict) else None
+    background_limits = program.get('background_controller') if program else None
     _validate_codex_player_delta_contract(env, model_runtime, program=bool(program))
     agent.reset()
     take_transition_frames = getattr(env, 'take_transition_frames', None)
@@ -1434,6 +1452,10 @@ def _run_case_rollout(
             raise RuntimeError('Requested fast policy profile did not receive a task/Player capability handshake')
     if program and not fast_policy_enabled:
         raise ValueError('vision_program requires a v2 vision_only realtime Func capability and compatible agent')
+    if background_limits and not all(callable(getattr(env, method, None)) for method in (
+            'arm_background_controller', 'start_background_controller', 'stop_background_controller',
+            'peek_background_controller', 'background_controller_done')):
+        raise ValueError('Background control requires a compatible realtime environment')
     scoped_fast_policy = fast_policy_enabled and manifest['version'] == 2
     if record_realtime and fast_policy_enabled:
         raise ValueError('Realtime replay recording v1 requires ordinary realtime actions, without fast policy')
@@ -1471,12 +1493,74 @@ def _run_case_rollout(
     completed_actions: list = []
     failed_turn: dict = {}
     failure_trace: dict = {}
+    background = None
+    model_turns: list = []
     initial_attempt_index = int(start_attempt_index or (info.get('attempt', {}) or {}).get('index', 1))
     tool_turn_budget = (fast_policy_cfg.get('tool_turn_budget') or rollout_step_budget) if fast_policy_enabled else None
     turn_limit = tool_turn_budget or rollout_step_budget
     if _completed_steps_limit is not None:
         turn_limit = min(turn_limit, _completed_steps_limit)
     resources = ExitStack()
+    no_foreground_action = {str(unity_id): {'action': None, 'assistant': None}}
+
+    def settle(transition, actions, *, model_turn=None, last_decision=False, audit=None):
+        nonlocal fast_event_end, obs, total_reward, rollout_success, rollout_truncated
+        next_obs, reward, done, step_info = transition
+        if callable(cancel_commands) and (step_info.get('attempt') or {}).get('auto_reset'):
+            cancel_commands()
+        reward_total = float(sum(float(v) for v in (reward or {}).values()))
+        total_reward += reward_total
+        if record_realtime_v2 and sub_env.realtime_recording_v2_enabled:
+            fast_event_end = sub_env.realtime_replay_v2_checkpoint()
+        controller = step_info.get('controller')
+        if background is not None and controller is not None:
+            audit = {**(audit or {}), 'logical_actions_delta': controller['logical_actions_delta']}
+        step_records.append({
+            'turn_index': len(step_records),
+            **({'model_turn_index': model_turn} if background is not None and model_turn is not None else {}),
+            **({'actions': actions} if record_realtime or record_realtime_v2 else {}),
+            **({'realtime_replay_event_end': fast_event_end} if record_realtime_v2 else {}),
+            'reward_total': reward_total,
+            'reward_by_agent': _to_jsonable(reward or {}),
+            'done': _to_jsonable(done or {}),
+            'info': _to_jsonable(step_info or {}),
+            'step_messages': collect_step_messages(next_obs),
+            **(audit or {}),
+        })
+        completed_actions.append(actions)
+        rollout_info = step_info.get('rollout', {})
+        rollout_success = bool(rollout_info.get('success', False))
+        rollout_truncated = bool(rollout_info.get('truncated', False))
+        obs = next_obs
+        if step_info.get('background_controller', {}).get('control_safe') is False:
+            raise RuntimeError('Background control ended without a confirmed action boundary')
+        terminal = rollout_success or rollout_truncated or last_decision
+        if callable(take_transition_frames) and (on_demand_transitions or (not terminal and callable(queue_transition_frames))):
+            frames = take_transition_frames()
+            if frames:
+                if terminal and terminal_transition_records is not None:
+                    for agent_id, transition in frames.items():
+                        record = {
+                            'turn_index': model_turn if model_turn is not None else len(step_records) - 1,
+                            'agent_id': agent_id,
+                            'attempt': transition['attempt'],
+                            'step': transition['step'],
+                            'cameras': dict(transition['cameras']),
+                        }
+                        if transition.get('kind') == 'realtime_window':
+                            record.update(kind=transition['kind'], timeline=transition['timeline'],
+                                          history_truncated=transition['history_truncated'])
+                        terminal_transition_records.append(record)
+                if callable(publish_transition_frames):
+                    publish_transition_frames(frames, terminal=terminal)
+                elif not terminal and callable(queue_transition_frames):
+                    queue_transition_frames(frames)
+        return step_info
+
+    def background_audit():
+        return ({'background_model_turns_version': 1, 'model_turn_count': len(model_turns),
+                 'model_turns': model_turns} if background is not None else {})
+
     try:
         cancel_commands = getattr(agent, 'cancel_commands', None)
         if callable(cancel_commands):
@@ -1484,19 +1568,35 @@ def _run_case_rollout(
         workspace = resources.enter_context(vision_workspace(
             agent, program, python_files=case.get('_vision_python_files'),
         )) if program else None
+        if background_limits:
+            background = PersistentBackground(env, workspace, choices, background_limits)
+            resources.callback(background.stop)
         for turn_idx in range(turn_limit):
+            if background is not None and background.done():
+                settle(background.stop(), no_foreground_action)
+                if rollout_success or rollout_truncated:
+                    break
             failed_turn = {'turn_index': int(turn_idx), 'phase': 'prepare_request', 'env_action_status': 'not_submitted'}
             failure_trace = {}
             decision_manifest = None
             model_obs = obs
+            decision_obs = obs
+            previous = step_records[-1]['info'] if step_records else info
             if scoped_fast_policy:
                 decision_manifest = get_fast_policy_manifest()
                 if decision_manifest is None or decision_manifest['version'] != 2:
                     raise RuntimeError('Scoped fast policy capability handshake unavailable for this decision')
                 capability = fast_policy_scope_context(decision_manifest)
+                if background is not None:
+                    background_info, _ = _decision_action_info(obs, previous, turn_idx, decision_manifest, program)
+                    background.start(background_info, decision_manifest)
+                    decision_obs = background.observation(obs)
+                    note = background.status_context()
+                    if note:
+                        capability += '\n' + note
                 model_obs = {agent_id: {**value, 'decision_context': capability}
-                             for agent_id, value in obs.items()}
-            request_messages = collect_step_messages(obs)
+                             for agent_id, value in decision_obs.items()}
+            request_messages = collect_step_messages(decision_obs)
             raw_request_by_agent = collect_raw_request_messages(agent, model_obs)
             hooks.emit(
                 'agent_request',
@@ -1506,7 +1606,7 @@ def _run_case_rollout(
                     'turn_index': int(turn_idx),
                     **observation_event_metadata(env),
                     'obs': serialize_obs_map(
-                        obs,
+                        decision_obs,
                         text_max_chars=limits['text_max_chars'],
                         max_images_per_observation=limits['max_images_per_observation'],
                     ),
@@ -1529,7 +1629,9 @@ def _run_case_rollout(
                 except (AttributeError, TypeError):
                     pass
             try:
-                code_act, raw_response_by_agent = forward_agent_with_trace(agent, model_obs, image_assets=model_trace_images)
+                code_act, raw_response_by_agent = forward_agent_with_trace(
+                    agent, model_obs, image_assets=model_trace_images,
+                )
             except Exception:
                 # Failed calls have useful audit input/output too. Publish only the
                 # recorded trace, never provider exception text or a guessed action.
@@ -1549,6 +1651,16 @@ def _run_case_rollout(
                 raise
             failed_turn.update(phase='agent_response_hook', actions=_exact_action_details(code_act),
                                raw_response_by_agent=raw_response_by_agent)
+            decision_audit = {
+                'action_preview': preview_action(code_act),
+                'assistant_preview': preview_assistant(code_act),
+                'request_messages': request_messages,
+                'raw_request_by_agent': raw_request_by_agent,
+                'raw_response_by_agent': raw_response_by_agent,
+            }
+            if background is not None:
+                model_turn = {'turn_index': turn_idx, 'actions': failed_turn['actions'], **decision_audit}
+                model_turns.append(model_turn)
             referenced = referenced_image_assets(raw_response_by_agent, model_trace_images)
             new_images = {key: value for key, value in referenced.items() if key not in emitted_trace_images}
             emitted_trace_images.update(new_images)
@@ -1568,97 +1680,62 @@ def _run_case_rollout(
                 phase=phase,
             )
             failed_turn.update(phase='env_step', env_action_status='unknown')
-            action_info = {'turn_index': int(turn_idx)}
-            realtime_observation = next((
-                value.get('realtime') for value in obs.values()
-                if isinstance(value, dict) and isinstance(value.get('realtime'), dict)
-            ), None)
-            if program and realtime_observation is None:
-                # Delta-only messages omit transport metadata. Bind the
-                # choice to the last observation actually delivered to this seat.
-                previous = step_records[-1]['info'] if step_records else info
-                delivered = (previous or {}).get('sub_env', {})
-                realtime_observation = (delivered.get('reset') or delivered.get('step') or {}).get('realtime')
-            if realtime_observation is not None:
-                action_info['expected_epoch'] = realtime_observation['episode_epoch']
-                action_info['observation_seq'] = realtime_observation['observation_seq']
-            if decision_manifest is not None:
-                action_info['fast_policy_scope_revision'] = decision_manifest['scope_revision']
+            action_info, realtime_observation = _decision_action_info(
+                obs, previous, turn_idx, decision_manifest, program,
+            )
+            last_decision = turn_idx + 1 == turn_limit
+            if background is not None and background.active:
+                handling, transition = background.select(code_act, action_info)
+                model_turn.update(handling)
+                if transition is not None:
+                    settle(transition, no_foreground_action, model_turn=turn_idx, last_decision=last_decision)
+                failed_turn = {}
+                if rollout_success or rollout_truncated:
+                    break
+                continue
+
             transition, selection = step_fast_policy(env, code_act, action_info, choices=choices, workspace=workspace)
-            next_obs, reward, done, step_info = transition
-            if callable(cancel_commands) and (step_info.get('attempt') or {}).get('auto_reset'):
-                cancel_commands()
+            step_info = transition[3]
             failed_turn.update(phase='env_result', env_action_status='returned')
-            rollout_info = step_info.get('rollout', {}) if isinstance(step_info, dict) else {}
-
-            reward_total = float(sum(float(v) for v in (reward or {}).values()))
-            total_reward += reward_total
-            if record_realtime_v2:
-                latest_checkpoint = sub_env.realtime_replay_v2_checkpoint()
-                if sub_env.realtime_recording_v2_enabled:
-                    fast_event_end = latest_checkpoint
-            step_records.append({
-                'turn_index': int(turn_idx),
-                **({'actions': failed_turn['actions']} if record_realtime or record_realtime_v2 else {}),
-                **({'realtime_replay_event_end': fast_event_end} if record_realtime_v2 else {}),
-                'action_preview': preview_action(code_act),
-                'assistant_preview': preview_assistant(code_act),
-                'reward_total': reward_total,
-                'reward_by_agent': _to_jsonable(reward or {}),
-                'done': _to_jsonable(done or {}),
-                'info': _to_jsonable(step_info or {}),
-                'request_messages': request_messages,
-                'raw_request_by_agent': raw_request_by_agent,
-                'raw_response_by_agent': raw_response_by_agent,
-                'step_messages': collect_step_messages(next_obs),
-                **(program_step_audit(workspace, step_info, realtime_observation) if program else {}),
-                **({'fast_policy_selection': _to_jsonable(selection)} if selection is not None else {}),
-            })
-
-            completed_actions.append(failed_turn['actions'])
+            policy_audit = program_step_audit(workspace, step_info, realtime_observation) if program else {}
+            if selection is not None:
+                policy_audit['fast_policy_selection'] = _to_jsonable(selection)
+            if background is not None:
+                model_turn.update(policy_audit)
+            else:
+                policy_audit.update(decision_audit)
+            settle(transition, failed_turn['actions'], model_turn=turn_idx, last_decision=last_decision, audit=policy_audit)
             failed_turn = {}
-            rollout_success = bool(rollout_info.get('success', False))
-            rollout_truncated = bool(rollout_info.get('truncated', False))
-            obs = next_obs
+            if (background is not None and selection and selection['name'] == START_BACKGROUND
+                    and step_info.get('background_controller', {}).get('status') == 'armed'
+                    and not (step_info.get('attempt') or {}).get('done')):
+                background.arm(selection['arguments'], action_info)
             if (fast_policy_enabled and not scoped_fast_policy and (step_info.get('attempt') or {}).get('auto_reset')
                     and get_fast_policy_manifest() != manifest):
                 raise RuntimeError('Fast policy capability changed after attempt reset')
-            terminal = rollout_success or rollout_truncated or turn_idx + 1 == turn_limit
-            if callable(take_transition_frames) and (on_demand_transitions or (not terminal and callable(queue_transition_frames))):
-                frames = take_transition_frames()
-                if frames:
-                    if terminal and terminal_transition_records is not None:
-                        for agent_id, transition in frames.items():
-                            record = {
-                                'turn_index': turn_idx,
-                                'agent_id': agent_id,
-                                'attempt': transition['attempt'],
-                                'step': transition['step'],
-                                'cameras': dict(transition['cameras']),
-                            }
-                            if transition.get('kind') == 'realtime_window':
-                                record.update(kind=transition['kind'], timeline=transition['timeline'],
-                                              history_truncated=transition['history_truncated'])
-                            terminal_transition_records.append(record)
-                    if callable(publish_transition_frames):
-                        publish_transition_frames(frames, terminal=terminal)
-                    elif not terminal and callable(queue_transition_frames):
-                        queue_transition_frames(frames)
             if rollout_success or rollout_truncated:
                 break
+        if background is not None and background.active:
+            settle(background.stop(), no_foreground_action, last_decision=True)
     except Exception as exc:
         # Attach evidence to the original exception; callers still receive the
         # original type and stop-on-error behavior. No runtime/model retry occurs.
+        if background is not None and background.active:
+            try:
+                settle(background.stop(), no_foreground_action, last_decision=True)
+            except Exception as stop_error:
+                failed_turn['background_stop_error_type'] = type(stop_error).__name__
         replay_evidence = _realtime_evidence(sub_env, replay_header, record_realtime, fast_event_end,
                                              automatic_fast, step_records, failed=True)
         partial = {
             'version': 1, 'complete': False,
             'failed_turn': failed_turn,
+            **background_audit(),
             'steps': [{**step, 'actions': actions, 'partial_step_version': 1}
                       for step, actions in zip(step_records, completed_actions)],
             'turns': len(step_records), 'total_reward': total_reward,
             'model_trace_images': referenced_image_assets(
-                [step_records, failed_turn, failure_trace], model_trace_images),
+                [step_records, model_turns, failed_turn, failure_trace], model_trace_images),
             'reset_info': _to_jsonable(info or {}),
             'max_attempts': resolved_max_attempts,
             'max_steps_per_attempt': max_steps_per_attempt,
@@ -1673,12 +1750,13 @@ def _run_case_rollout(
         # Raw snapshots are encoded only on failure. Middle model-visible
         # observations remain in each saved model request and its image assets;
         # never claim these are all raw environment frames for arbitrary agents.
+        audited_decisions = model_turns if background is not None else step_records
         partial['observation_coverage'] = {
             'raw_observations': ['initial', 'current'],
             'completed_model_requests': all(
-                trace.get('model_requests') for step in step_records
+                trace.get('model_requests') for step in audited_decisions
                 for trace in step.get('raw_response_by_agent', {}).values())
-                and all(step.get('raw_response_by_agent') for step in step_records),
+                and all(step.get('raw_response_by_agent') for step in audited_decisions),
             'all_intermediate_raw_observations': False,
         }
         try:
@@ -1716,6 +1794,7 @@ def _run_case_rollout(
                                 else getattr(env, 'current_attempt_index', start_attempt_index or 1)),
         **_realtime_evidence(sub_env, replay_header, record_realtime, fast_event_end, automatic_fast, step_records),
         'turns': len(step_records),
+        **background_audit(),
         'total_reward': total_reward,
         'max_attempts': resolved_max_attempts,
         'max_steps_per_attempt': max_steps_per_attempt,
@@ -1728,7 +1807,8 @@ def _run_case_rollout(
         'rollout_success': rollout_success,
         'rollout_truncated': rollout_truncated,
         'step_records': step_records,
-        **({'model_trace_images': referenced_image_assets(step_records, model_trace_images)} if model_trace_images else {}),
+        **({'model_trace_images': referenced_image_assets([step_records, model_turns], model_trace_images)}
+           if model_trace_images else {}),
         'duration_s': round(time.time() - started_at, 4),
         **({'rollout_complete': False, '_completed_actions': completed_actions}
            if _completed_steps_limit is not None else {}),
@@ -1900,6 +1980,8 @@ def evaluate_case(
         'loaded_history_attempt_count': rollout.get('loaded_history_attempt_count', 0),
         'trajectory_ref_resolved': _to_jsonable(case.get('trajectory_ref_resolved', None)),
         'turns': rollout['turns'],
+        **{key: rollout[key] for key in ('background_model_turns_version', 'model_turn_count', 'model_turns')
+           if key in rollout},
         'max_attempts': rollout['max_attempts'],
         'max_steps_per_attempt': rollout['max_steps_per_attempt'],
         'rollout_step_budget': rollout['rollout_step_budget'],
@@ -1985,10 +2067,12 @@ def build_error_result(model_runtime: Dict[str, Any], case: Dict[str, Any], erro
             'steps', 'turns', 'total_reward', 'model_trace_images', 'agent_failure_trace',
             'initial_env_cfg', 'final_env_cfg', 'reset_info', 'max_attempts',
             'max_steps_per_attempt', 'rollout_step_budget', 'start_attempt_index', 'duration_s',
-            'realtime_replay')}
+            'realtime_replay', 'background_model_turns_version', 'model_turn_count', 'model_turns')}
         result.update({key: deepcopy(partial[key]) for key in (
             'steps', 'turns', 'total_reward', 'reset_info', 'max_attempts',
             'max_steps_per_attempt', 'rollout_step_budget', 'start_attempt_index', 'duration_s')})
+        result.update({key: partial[key] for key in ('background_model_turns_version', 'model_turn_count', 'model_turns')
+                       if key in partial})
         result.update(rollout_complete=False, partial_rollout=snapshot)
         if 'realtime_replay' in partial:
             result['realtime_replay'] = deepcopy(partial['realtime_replay'])

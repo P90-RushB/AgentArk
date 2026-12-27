@@ -19,6 +19,7 @@ from agent_ark.ark_env.coordination import (
 )
 from agent_ark.ark_env.attempt_initial_images import load_attempt_initial_images
 from . import derive_rollout_step_budget, resolve_max_steps_per_attempt
+from .background_controller import BackgroundOwnership, foreground_only, ownership
 from agent_ark.ark_env.direct_env import MAX_GROUP_SEED, EnvInfoManager, EnvWrapper
 from agent_ark.ark_env.context_manager import HistoryContext, MessageContext
 from agent_ark.ark_env.realtime import execution_mode, snapshot_metadata
@@ -511,6 +512,7 @@ class ArkEnv(object):
     def __init__(self, cfg):
         self.cfg = dict(cfg)
         self.sub_env = ArkSubEnv(self.cfg)
+        self._background_ownership = BackgroundOwnership()
         self.rollout_ctx = ArkRolloutContext()
         self.hooks = ensure_hook_manager(self.cfg.get('hook_manager', self.cfg.get('_hook_manager', None)))
         hook_cfg = self.cfg.get('hooks', {}) if isinstance(self.cfg.get('hooks', {}), dict) else {}
@@ -984,6 +986,7 @@ class ArkEnv(object):
             },
         }
 
+    @foreground_only
     def reset(
         self,
         task_name=None,
@@ -1072,6 +1075,7 @@ class ArkEnv(object):
         )
         return rollout_obs, info
 
+    @foreground_only
     def take_transition_frames(self) -> Dict[int, dict]:
         """Consume the last step's on-demand PNG archive by Unity agent ID.
 
@@ -1087,6 +1091,7 @@ class ArkEnv(object):
     def step(self, code_act: Dict[int, Any], info: Optional[Dict[str, Any]] = None):
         return self._step(code_act, info)
 
+    @foreground_only
     def replay_realtime_v2_turn(self, source_step: dict, cut_count: int):
         """Settle one recorded decision using the observations replayed by Unity."""
         if not self.rollout_started or len(self.sub_env.ml_unity_id_map) != 1:
@@ -1154,7 +1159,7 @@ class ArkEnv(object):
                 'started_sim_time': steps[0].get('started_sim_time'),
                 'ended_sim_time': receipt['ended_sim_time'],
             }
-        elif vision_op in ('publish_policy', 'reject_vision_program', 'capture_frames'):
+        elif vision_op in ('publish_policy', 'reject_vision_program', 'capture_frames', 'background_controller'):
             # These operations produce host audit data. Replaying their delivery
             # boundary settles Unity rewards without recreating workspace files.
             auditable = ('status', 'policy_id', 'runtime_error', 'frames_saved')
@@ -1168,6 +1173,7 @@ class ArkEnv(object):
         manifest = getattr(self.sub_env, 'fast_policy_manifest', None)
         return manifest() if manifest is not None else None
 
+    @foreground_only
     def run_fast_policy(
         self, code_act: Dict[int, Any], *, source: str | None = None, fields=(), camera_ids=(), program=None,
         wait_seconds: float = 5.0, tail_seconds: float = 0.0, info: Optional[dict] = None,
@@ -1191,6 +1197,7 @@ class ArkEnv(object):
             unity_actions = {}
         return self._finish_step(unity_actions, *result)
 
+    @foreground_only
     def run_controller(self, *, program, camera_id, max_sim_ms, max_actions, info=None):
         """Choose successive ordinary Func actions from a scoped RGB stream."""
         from .vision_controller import VisionDelegation, check_budget
@@ -1199,6 +1206,73 @@ class ArkEnv(object):
         return VisionDelegation(self, 'run_controller', program=program, limit=max_actions).run(
             [camera_id], max_sim_ms / 1000, info)
 
+    @foreground_only
+    def arm_background_controller(self, *, workspace, info=None):
+        """Record a zero-action acknowledgement before launching a background job."""
+        from .vision_controller import VisionDelegation
+
+        session = VisionDelegation(self, 'background_controller', workspace=workspace)
+        session.notice = {'status': 'armed'}
+        action_info = dict(info or {})
+        if 'fast_policy_scope_revision' not in action_info:
+            manifest = self.fast_policy_manifest()
+            if manifest is None:
+                raise RuntimeError('The background controller scope is no longer available')
+            action_info['fast_policy_scope_revision'] = manifest['scope_revision']
+        return session.run([], 0, action_info)
+
+    def start_background_controller(
+        self, *, program, camera_id, max_sim_ms, max_wall_seconds, max_actions, info=None,
+    ):
+        """Start one bounded controller while the caller performs other work.
+
+        The controller owns foreground action dispatch until its result is
+        collected by stop_background_controller, including on natural exit.
+        """
+        from .background_controller import (
+            BACKGROUND_MAX_ACTIONS, BACKGROUND_MAX_SIM_MS, BACKGROUND_MAX_WALL_SECONDS,
+        )
+        from .vision_controller import VisionDelegation, check_budget
+
+        check_budget(max_sim_ms, BACKGROUND_MAX_SIM_MS)
+        check_budget(max_actions, BACKGROUND_MAX_ACTIONS)
+        if (type(max_wall_seconds) not in (int, float)
+                or not 0.001 <= max_wall_seconds <= BACKGROUND_MAX_WALL_SECONDS):
+            raise ValueError(f'Expected max_wall_seconds in [0.001, {BACKGROUND_MAX_WALL_SECONDS}]')
+        if type(camera_id) is not int or not 0 <= camera_id <= 1023:
+            raise ValueError('Expected camera_id in [0, 1023]')
+
+        def prepare(stop_requested, observations):
+            session = VisionDelegation(
+                self, 'run_controller', program=program, limit=max_actions,
+                stop_requested=stop_requested, max_wall_seconds=max_wall_seconds,
+                background_observations=observations,
+            )
+            manifest = self.fast_policy_manifest()
+            if manifest is None:
+                raise RuntimeError('The background controller scope is no longer available')
+            action_info = dict(info or {})
+            if ('expected_epoch' in action_info
+                    and action_info['expected_epoch'] != self._realtime_observation_epoch):
+                raise ValueError('Stale background controller episode_epoch')
+            action_info.setdefault('fast_policy_scope_revision', manifest['scope_revision'])
+            return lambda: session.run([camera_id], max_sim_ms / 1000, action_info)
+
+        return ownership(self).start(prepare)
+
+    def peek_background_controller(self, *, after=0):
+        """Read the latest committed view and messages past a session cursor."""
+        return ownership(self).peek(after)
+
+    def background_controller_done(self):
+        """Whether an uncollected controller has finished."""
+        return ownership(self).done()
+
+    def stop_background_controller(self, *, after=0):
+        """Drain the reserved action, returning full receipts and unseen messages."""
+        return ownership(self).stop(after)
+
+    @foreground_only
     def capture_frames(self, *, workspace, camera_id, max_sim_ms, max_frames, info=None):
         """Sample the active v2 vision subscription to a bounded workspace index."""
         from .vision_controller import VisionDelegation, check_budget
@@ -1207,6 +1281,7 @@ class ArkEnv(object):
         return VisionDelegation(self, 'capture_frames', workspace=workspace, limit=max_frames).run(
             [camera_id], max_sim_ms / 1000, info)
 
+    @foreground_only
     def publish_policy(self, *, workspace, entrypoint, assets=(), python_executable=None, info=None):
         """Snapshot workspace files for this rollout and deliver the current observation."""
         from .vision_controller import VisionDelegation
@@ -1221,6 +1296,7 @@ class ArkEnv(object):
             session.notice = dict(status='invalid_program')
         return session.run([], 0, info)
 
+    @foreground_only
     def reject_vision_program(self, *, status='unknown_policy', info=None):
         """Return an ordinary observation and settle rewards without dispatching."""
         from .vision_controller import VisionDelegation
@@ -1230,6 +1306,7 @@ class ArkEnv(object):
         session.notice = dict(status=status)
         return session.run([], 0, info)
 
+    @foreground_only
     def step_with_video(
         self,
         code_act: Dict[int, Any],
@@ -1303,6 +1380,7 @@ class ArkEnv(object):
         )
         return RealtimeObservationResult(obs, metadata, encode_transitions(transitions, options))
 
+    @foreground_only
     def _step(
         self,
         code_act: Dict[int, Any],
@@ -1583,11 +1661,12 @@ class ArkEnv(object):
         return rollout_obs, reward_by_unity_id, rollout_done_by_unity_id, info_out
 
     def close(self):
-        self._transition_frames = {}
-        self._realtime_observation_epoch = None
-        self.sub_env.close()
-        self.rollout_started = False
-        self._clear_attempt_initial_images()
+        with ownership(self).close():
+            self._transition_frames = {}
+            self._realtime_observation_epoch = None
+            self.sub_env.close()
+            self.rollout_started = False
+            self._clear_attempt_initial_images()
 
 
 def _preview_text(value, limit: int = 240) -> str:

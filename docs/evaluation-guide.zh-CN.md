@@ -944,7 +944,8 @@ replay:
 
 声明了 `eval.fast_policy` 的任务也可在 `task_config.yaml` 中用
 `eval.vision_program` 设置可移植的视觉程序默认配置（`enabled`、`mode`、
-`max_sim_seconds`、`max_actions_per_delegation` 和 `exercise_program`）。适用的纯视觉 v2 case
+`max_sim_seconds`、`max_actions_per_delegation`、`exercise_program` 和
+`background_controller`）。适用的纯视觉 v2 case
 继承这些字段，评测 YAML 中的显式设置逐字段覆盖任务默认值。必须由评测 YAML
 通过 `eval.execution_profile: local_experimental` 授权本地程序执行，任务配置
 不能提供该授权或解释器路径。设置 `eval.vision_program.enabled: false` 可使用
@@ -956,6 +957,22 @@ replay:
 使用控制器。任务控制器显式声明了 `exercise_program`（无论真假）时，覆盖为
 `mode: trigger` 会取消继承的策略目标和动作上限，程序只为一个预选动作判断执行时机。
 旧控制器没有该字段时，切换为触发模式还需显式设置 `max_actions_per_delegation: 1`。
+
+单 Agent 的纯视觉 v2 实时 Func 任务可以在所选模式的 `task_config.yaml` 下配置
+`eval.vision_program.background_controller.enabled: true`，并使用 `mode: controller`。
+评测 YAML 可逐字段覆盖后台配置，包括设为 `false` 以使用标准控制器。
+模型先用 `start_background_controller(policy_id, camera_id)` 指定已发布的策略。
+状态查询 `background_controller_status()` 读取最近已结算的画面，`publish_policy`
+可以在旧策略运行时发布新脚本。旧策略跨模型决策保留状态，直到明确停止、切换、达到限额或任务状态变化。
+用 `replace_background_controller(policy_id, camera_id)` 切换已发布的脚本，或用
+`stop_background_controller()` 接管。环境等已预留的动作确认完成后交接。
+后台运行时直接提交普通动作会被拒绝，接管后用新画面重新提交。
+
+后台会话默认限制为 120 仿真秒、180 墙钟秒和 128 次动作，分别用同一配置段的
+`max_sim_seconds`、`max_wall_seconds`、`max_actions` 调整。
+后台动作照常计步、计分和录入实时回放 v2。记录用 `model_turns` 保存模型决策，用
+`steps` 保存已结算的物理动作组。任务若需要释放夹持或回中，使用策略中的收尾轨迹
+或接管后的普通动作。后台配置采用评测 YAML 优先于所选任务预设的规则。
 
 评测 YAML 省略 `eval.vision_program.python_executable` 和
 `eval.vision_program.python_environment` 时，视觉程序沿用 AgentArk 所在的

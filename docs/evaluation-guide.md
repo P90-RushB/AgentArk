@@ -1184,7 +1184,8 @@ evaluation YAML and override `realtime.fast_policy_version: 0` and
 
 An opted-in task may also declare portable `eval.vision_program` defaults in
 its `task_config.yaml` (`enabled`, `mode`, `max_sim_seconds`,
-`max_actions_per_delegation`, and `exercise_program`). A matching vision-only v2 case inherits these
+`max_actions_per_delegation`, `exercise_program`, and `background_controller`).
+A matching vision-only v2 case inherits these
 fields, with explicit evaluator values taking precedence field by field.
 The evaluation YAML must authorize local execution with
 `eval.execution_profile: local_experimental`; a task cannot supply this
@@ -1200,6 +1201,24 @@ For a task controller that explicitly declares `exercise_program` (true or false
 `mode: trigger` drops the inherited objective and action limit, so the program
 times one preselected action. For older controllers without this field, also
 set `max_actions_per_delegation: 1` when switching to trigger mode.
+
+A single-agent vision-only v2 realtime Func task preset can set
+`eval.vision_program.background_controller.enabled: true` in controller mode.
+The evaluation YAML can override the settings, including disabling the default.
+`start_background_controller(policy_id, camera_id)` arms a published policy
+that keeps its state and runs across model decisions. The model can inspect
+the latest settled observation via `background_controller_status()` or
+publish a new policy while the current one runs. Use
+`replace_background_controller(policy_id, camera_id)` to switch to a validated
+policy at a confirmed action boundary. Use `stop_background_controller()` to
+take control and obtain the observation after handoff. A direct action
+submitted during an active session is rejected.
+
+`max_sim_seconds`, `max_wall_seconds`, and `max_actions` in that mapping
+default to 120, 180, and 128. Background actions use ordinary action budgets
+and rewards and are recorded in realtime replay v2. Full records keep model
+decisions in `model_turns` and settled transport groups in `steps`. Use task
+actions to release persistent physical contact when taking control.
 
 Unless the evaluation YAML supplies `eval.vision_program.python_executable`
 or `eval.vision_program.python_environment`, program execution uses AgentArk's
