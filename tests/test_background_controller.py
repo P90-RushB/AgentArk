@@ -129,11 +129,13 @@ def test_background_is_inherited_only_by_the_selected_video_profile(tmp_path):
         program = case['fast_policy_eval']['vision_program']
         assert ('background_controller' in program) is (mode == 'video')
         previous_program = disabled['fast_policy_eval']['vision_program']
+        assert 'background_prompt_version' not in previous_program
         assert {k: v for k, v in program.items() if k not in {
-            'background_controller', 'background_model_turns_version',
+            'background_controller', 'background_model_turns_version', 'background_prompt_version',
         }} == previous_program
         if mode == 'video':
             assert program['background_model_turns_version'] == 1
+            assert program['background_prompt_version'] == 1
             assert program['background_controller'] == {
                 'max_sim_ms': 120000, 'max_wall_seconds': 180, 'max_actions': 128,
             }
@@ -147,6 +149,7 @@ def test_background_is_inherited_only_by_the_selected_video_profile(tmp_path):
             trigger, = build_eval_cases(env, {**evaluation, 'vision_program': {'mode': 'trigger'}})
             trigger_program = trigger['fast_policy_eval']['vision_program']
             assert trigger_program['mode'] == 'trigger' and 'background_controller' not in trigger_program
+            assert 'background_prompt_version' not in trigger_program
             inactive, = build_eval_cases(env, {**evaluation, 'vision_program': {'enabled': False}})
             assert 'vision_program' not in inactive['fast_policy_eval']
             with pytest.raises(ValueError, match='execution_profile=local_experimental'):

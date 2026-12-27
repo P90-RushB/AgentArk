@@ -962,11 +962,14 @@ replay:
 `eval.vision_program.background_controller.enabled: true`，并使用 `mode: controller`。
 评测 YAML 可逐字段覆盖后台配置，包括设为 `false` 以使用标准控制器。
 模型先用 `start_background_controller(policy_id, camera_id)` 指定已发布的策略。
+短时测试用 `run_controller`。持续控制沿用宿主的会话限额，暂时无需动作时返回 `wait`
+继续采样，需要主动交接时返回 `finish`。
 状态查询 `background_controller_status()` 读取最近已结算的画面，`publish_policy`
 可以在旧策略运行时发布新脚本。旧策略跨模型决策保留状态，直到明确停止、切换、达到限额或任务状态变化。
 用 `replace_background_controller(policy_id, camera_id)` 切换已发布的脚本，或用
 `stop_background_controller()` 接管。环境等已预留的动作确认完成后交接。
 后台运行时直接提交普通动作会被拒绝，接管后用新画面重新提交。
+下一次模型观察会报告可确定的交接原因。
 
 后台会话默认限制为 120 仿真秒、180 墙钟秒和 128 次动作，分别用同一配置段的
 `max_sim_seconds`、`max_wall_seconds`、`max_actions` 调整。

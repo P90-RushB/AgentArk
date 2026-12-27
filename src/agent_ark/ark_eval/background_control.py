@@ -7,6 +7,30 @@ from agent_ark.interaction.application import selected_func
 from .fast_policy import REPLACE_BACKGROUND, STATUS_BACKGROUND, STOP_BACKGROUND
 
 
+_END_REASONS = {
+    'finished_without_action': 'the policy returned "finish"',
+    'terminal': 'the attempt ended',
+    'rejected_epoch': 'the attempt changed',
+    'rejected_scope': 'the authorized scope changed or ended',
+    'rejected_not_ready': 'the authorized scope was no longer ready',
+    'rejected_subscription': 'the observation subscription was invalid',
+    'no_trigger': 'the simulation time limit was reached',
+    'wall_timeout': 'the wall-clock time limit was reached',
+    'delegation_budget': 'the environment policy delegation budget was exhausted',
+    'worker_timeout': 'the Python policy worker timed out',
+    'worker_error': 'the Python policy worker failed',
+    'invalid_program': 'the published policy could not run',
+    'invalid_runtime': 'the approved Python runtime was rejected',
+    'rule_error': 'the policy callback failed',
+    'observation_stalled': 'the observation stream stalled',
+    'invalid_action': 'the policy returned an invalid action',
+    'rejected_action': 'the policy chose an action outside the authorized scope',
+    'rejected_expired': 'the proposed action expired before dispatch',
+    'dispatch_failed': 'the physical action could not be dispatched',
+    'action_in_flight': 'the last physical action could not be confirmed',
+}
+
+
 class PersistentBackground:
     def __init__(self, env, workspace, choices, limits):
         self.env, self.workspace, self.limits = env, workspace, limits
@@ -16,6 +40,7 @@ class PersistentBackground:
         self.cursor = 0
         self.observed = False
         self.latest_obs = None
+        self.sent_at_observation = None
         self.feedback = ''
 
     def arm(self, request, info):
@@ -38,6 +63,7 @@ class PersistentBackground:
         self.cursor = 0
         self.observed = False
         self.latest_obs = None
+        self.sent_at_observation = None
 
     def observation(self, obs):
         if not self.active:
@@ -47,6 +73,9 @@ class PersistentBackground:
             self.cursor = snapshot.cursor
             obs = snapshot.transition[0]
             self.latest_obs = obs
+            # Each prior cut in this session is a completed sent command. The
+            # latest cut can also be the unsent result that ended the session.
+            self.sent_at_observation = self.cursor - int(not snapshot.transition[3]['fast_policy']['sent_to_unity'])
         elif self.observed:
             if self.latest_obs is not None:
                 obs = self.latest_obs
@@ -58,25 +87,64 @@ class PersistentBackground:
         return obs
 
     def status_context(self):
-        active = ('Background control is running. Use background_controller_status or publish_policy to '
-                  'keep it running, replace_background_controller to switch, or stop_background_controller '
-                  'before any direct action. The image is from the latest settled observation.'
-                  if self.active else '')
-        context = '\n'.join(filter(None, (active, self.feedback)))
+        context = []
+        if self.active:
+            if self.done():
+                context.append('Background control has finished. Request background_controller_status '
+                               'to collect the handoff before any direct action.')
+            else:
+                context.append('Background control is running. Use background_controller_status or publish_policy to '
+                               'keep it running, replace_background_controller to switch, or stop_background_controller '
+                               'before any direct action. The image is from the latest settled observation.')
+            actions = self.limits['max_actions']
+            if self.sent_at_observation is None:
+                progress = f'The session allows {actions} commands. No background command has settled in this view yet.'
+            else:
+                progress = f'{self.sent_at_observation} of {actions} commands were sent by the latest settled observation.'
+            context.append(f'{progress} The session limits are {self.limits["max_sim_ms"] / 1000:g} simulation seconds '
+                           f'and {self.limits["max_wall_seconds"]:g} wall-clock seconds.')
+        if self.feedback:
+            context.append(self.feedback)
         self.feedback = ''
-        return context
+        return '\n'.join(context)
 
     def done(self):
         return self.active and self.env.background_controller_done()
 
-    def stop(self):
+    def stop(self, *, requested_by=None):
         if not self.active:
             return None
         self.active = False
         transition = self.env.stop_background_controller(after=self.cursor)
         self.latest_obs = None
-        self.feedback = 'Background control ended. This observation follows the handoff.'
+        self.feedback = self._end_context(transition[3], requested_by)
         return transition
+
+    def _end_context(self, info, requested_by):
+        controller = info['controller']
+        status = controller['status']
+        sent = controller['sent']
+        start = controller.get('started_sim_time')
+        end = controller.get('ended_sim_time')
+        if info.get('attempt', {}).get('done'):
+            reason = _END_REASONS['terminal']
+        elif status == 'background_stopped':
+            if requested_by == REPLACE_BACKGROUND:
+                reason = 'the model requested a replacement'
+            elif requested_by == STOP_BACKGROUND:
+                reason = 'the model requested a stop'
+            else:
+                reason = 'the runner stopped the controller'
+        elif status == 'completed' and sent >= self.limits['max_actions']:
+            reason = 'the command limit was reached'
+        elif (status == 'completed' and start is not None and end is not None
+              and end >= start + self.limits['max_sim_ms'] / 1000):
+            reason = _END_REASONS['no_trigger']
+        else:
+            reason = _END_REASONS.get(status)
+        message = f'Background control ended because {reason}.' if reason else 'Background control ended.'
+        return (f'{message} The session sent {sent} of its {self.limits["max_actions"]} allowed commands. '
+                'This observation follows the handoff.')
 
     def _selection(self, code_act):
         if len(code_act) != 1:
@@ -114,7 +182,7 @@ class PersistentBackground:
             self.feedback = f'Published policy_id {program.policy_id}. The current policy is still running.'
             return {'background_status': 'published', 'published_program': program.audit()}, None
         if name == STOP_BACKGROUND:
-            return {'background_status': 'stopped'}, self.stop()
+            return {'background_status': 'stopped'}, self.stop(requested_by=STOP_BACKGROUND)
         if name == REPLACE_BACKGROUND:
             return self._replace(request, info)
         self.feedback = 'That choice was not sent. Request stop_background_controller before direct actions.'
@@ -141,10 +209,10 @@ class PersistentBackground:
                 or manifest['scope_revision'] != info.get('fast_policy_scope_revision')):
             self.feedback = 'The requested replacement is outside the current controller scope.'
             return {'background_status': 'rejected_scope'}, None
-        transition = self.stop()
+        transition = self.stop(requested_by=REPLACE_BACKGROUND)
         settled = transition[3]
         if settled['attempt'].get('done') or not settled['background_controller']['control_safe']:
             return {'background_status': 'ended'}, transition
         self.arm(request, info)
-        self.feedback = f'Switching to published policy_id {program.policy_id} at the confirmed action boundary.'
+        self.feedback += f' Switching to published policy_id {program.policy_id} at the confirmed action boundary.'
         return {'background_status': 'replaced', 'replacement_policy_id': program.policy_id}, transition

@@ -123,6 +123,8 @@ def _program_options(eval_cfg: dict, *, task_exercise: bool = False) -> dict | N
     if background is not None:
         program['background_controller'] = background
         program['background_model_turns_version'] = 1
+        # Keep results produced with different background instructions separate.
+        program['background_prompt_version'] = 1
     if 'python_environment' in cfg:
         program['python_environment'] = _python_environment(cfg['python_environment'])
     if exercise:
@@ -543,6 +545,14 @@ def build_application_choices(manifest: dict, program: dict | None) -> tuple[App
 
     window = {'camera_id': integer(0, 1023), 'max_sim_ms': integer(1, program['max_sim_ms'])}
     capture = {**window, 'max_frames': integer(1, 64)}
+    background = program.get('background_controller')
+    background_instructions = (
+        ' For ongoing background control, let the host enforce routine time and action limits. '
+        'Return "wait" during temporary uncertainty or a transition to keep sampling. '
+        'Return "finish" when you intentionally want to hand back control, for example when '
+        'the objective is complete or safe operation requires a handoff.'
+        if background else ''
+    )
     declare('capture_frames', 'Collect authorized RGB frames without dispatching an action.',
             'Select one current camera. Frames and an index with file, seq and time_s are saved under '
             'your workspace. Inspect the PNGs and index to design or test your program. The simulation '
@@ -555,7 +565,8 @@ def build_application_choices(manifest: dict, program: dict | None) -> tuple[App
             f'state is a dict for this delegation. {dependencies}Only '
             'published files accompany the program. The worker starts once per delegation (5 s startup, '
             '120 ms per sample). Return "wait" to keep observing or "finish" to stop. For a fixed action '
-            'return "trigger" to dispatch it. Files and policy IDs persist across attempts in this case.',
+            'return "trigger" to dispatch it. Files and policy IDs persist across attempts in this case.'
+            + background_instructions,
             publication, ['entrypoint'], publish)
     if program['mode'] == 'controller':
         objective = (
@@ -591,7 +602,7 @@ def build_application_choices(manifest: dict, program: dict | None) -> tuple[App
                 'Submit one brief block per turn.'
             )
         control = {**window, 'max_actions': integer(1, program['max_actions']), 'policy_id': {'type': 'string'}}
-        if objective and program.get('background_controller'):
+        if objective and background:
             objective += (' Once ready for ongoing control, use start_background_controller. '
                           'Use background_controller_status or publish_policy while it continues to run. '
                           'Request stop_background_controller for ordinary actions or '
@@ -600,15 +611,18 @@ def build_application_choices(manifest: dict, program: dict | None) -> tuple[App
                 'In this mode return {"name":"FuncName","arguments":{...}} instead of "trigger" to select '
                 'one permitted Func per sample. Use only actions in the current ready scope. Each dispatched '
                 'action consumes the ordinary step budget. The delegation stops on scope or attempt changes, '
-                'termination or either limit. Use actual simulation times since frames can be skipped.',
+                'termination or either limit. Use actual simulation times since frames can be skipped.'
+                + (' Use this foreground tool for bounded trials such as calibrating controls.' if background else ''),
                 control, list(control), bounded_window(control), objective=objective)
-        if program.get('background_controller'):
+        if background:
             start = {'camera_id': window['camera_id'], 'policy_id': {'type': 'string'}}
             declare(START_BACKGROUND, 'Start ongoing background control with a published policy.',
                     'Use one published policy and an authorized camera. The policy keeps running across '
-                    'model decisions until you request a handoff, its limits expire, or the scope or attempt ends. '
+                    'model decisions until you request a handoff, the policy returns "finish", '
+                    'a session limit is reached, the scope or attempt ends, or a fault stops control. '
                     'Every dispatched physical action spends the ordinary task action budget. '
-                    'Use status or publish_policy while it runs. Request stop before direct actions.',
+                    'Status reads and publishing a candidate keep the current policy running with its Python state. '
+                    'Request stop before direct actions.',
                     start, list(start), bounded_window(start))
             declare(STATUS_BACKGROUND, 'Read the latest settled observation while the policy continues.',
                     'This read does not consume a physical action or stop a live policy.',

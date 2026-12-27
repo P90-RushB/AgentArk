@@ -1206,13 +1206,17 @@ A single-agent vision-only v2 realtime Func task preset can set
 `eval.vision_program.background_controller.enabled: true` in controller mode.
 The evaluation YAML can override the settings, including disabling the default.
 `start_background_controller(policy_id, camera_id)` arms a published policy
-that keeps its state and runs across model decisions. The model can inspect
+that keeps its state and runs across model decisions. Use `run_controller`
+for short, bounded trials. For ongoing control, use the host's session limits,
+return `wait` to keep sampling, and return `finish` for a deliberate handoff.
+The model can inspect
 the latest settled observation via `background_controller_status()` or
 publish a new policy while the current one runs. Use
 `replace_background_controller(policy_id, camera_id)` to switch to a validated
 policy at a confirmed action boundary. Use `stop_background_controller()` to
 take control and obtain the observation after handoff. A direct action
-submitted during an active session is rejected.
+submitted during an active session is rejected. The next model observation
+reports the cause of the handoff when it can be determined.
 
 `max_sim_seconds`, `max_wall_seconds`, and `max_actions` in that mapping
 default to 120, 180, and 128. Background actions use ordinary action budgets
