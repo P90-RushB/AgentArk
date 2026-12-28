@@ -581,8 +581,12 @@ Codex 配置中的 MCP map 会按名称合并，无法用一个空 map 覆盖所
 
 CodexAgent 默认采用 `codex_action_transport: native`，通过 Codex App Server 的动态
 原生函数工具提交普通动作和已注册的应用选择（包括快策略）。原生模式需要支持实验性
-动态工具 RPC 的 Python SDK 和 CLI，已验证 SDK 0.179.0 与 CLI 0.180.0-alpha.5.1
-的组合。使用较早的 SDK 或 CLI 时，可以显式设置 `codex_action_transport: legacy`
+动态工具 RPC 的 Python SDK 和 CLI。通过本地合成 Responses 提供商验证了 SDK 0.163.0
+与 CLI 0.180.0-alpha.5.1 的两种原生交互模式。通常使用的 `thread_mode: per_agent` 下，原生评测默认采用
+`codex_interaction_mode: continuous`。每次合法提交推进一次环境决策，工具结果返回下一次
+观测，支持图片，因此一个 Codex turn 可以包含多次环境决策。普通辅助工具不占用环境决策
+预算。环境的尝试次数、决策步数、快策略统计和回放时序仍按原有规则处理。
+使用较早的 SDK 或 CLI 时，可以显式设置 `codex_action_transport: legacy`
 沿用原有文本动作协议。
 
 ```yaml
@@ -593,6 +597,7 @@ models:
     model: gpt-6.3-astra
     thread_mode: per_agent
     codex_action_transport: native
+    codex_interaction_mode: continuous
     # codex_model_provider: openrouter
 ```
 
@@ -603,18 +608,31 @@ models:
 端点、凭据来源和 `wire_api = "responses"`。服务没有 WebSocket 支持时可使用
 HTTP Responses 传输。使用视觉任务时，所选模型还需要支持图像输入。
 认证与模型请求由 Codex 负责。非 OpenAI 的提供商和所选模型须支持 Codex 兼容的
-Responses API 及原生函数调用，各提供商和模型的兼容程度可能不同。已使用 OpenRouter 的
+Responses API 及原生函数调用，各提供商和模型的兼容程度可能不同。此前曾使用 OpenRouter 的
 `deepseek/deepseek-v4.1-flash-1214` 在 EmbodiedArcade 02 号装置实测，普通动作和快策略
-均通过原生工具提交并由 Unity 执行。短测在两次决策后停止，v2 回放记录校验通过。参见
+均通过版本 1 原生工具提交并由 Unity 执行。短测在两次决策后停止，v2 回放记录校验通过。参见
 [Codex App Server](https://learn.chatgpt.com/docs/app-server#dynamic-tool-calls-experimental)、
 [Codex 提供商配置](https://learn.chatgpt.com/docs/config-file/config-reference)、
 [OpenRouter 函数调用](https://openrouter.ai/docs/api_reference/responses/tool-calling)。
 
-一次正常完成的动作决策须提交且仅提交一个已注册的动作。动态工具确认收到提交，
-随后由评测器统一执行。无效或多次提交都会在执行前被拒绝。评测身份、结果 JSONL 和
-轨迹元数据会区分原生传输版本及显式指定的提供商。缺少传输元数据的历史记录对应旧版
-文本动作协议。如需按照原协议继续或复现旧评测，请显式设置 `legacy`，其历史评测身份
-保持原样。新的原生默认值与此前显式设置 `native` 的评测身份一致。
+连续交互采用原生传输协议版本 2。动作必须带上当前观测的 `observation_id`，重复或过期的提交在执行前被拒绝。
+若 Codex turn 提前结束而环境仍未终止，评测器可以在同一 thread 内开启下一轮 turn，无需重复发送当前观测。
+记录中的 SDK 输入和工具返回表示实际观测交付边界；SDK 内部的模型请求次数并未暴露。
+终局工具返回单独保存，不计入环境决策。终局之后的普通 SDK 清理异常不影响已确认的得分；
+已完成 turn 的工具审计证据不一致时，评测会报告完整性错误。
+显式设置 `codex_interaction_mode: single_step` 使用此前的版本 1 原生协议，即一个正常完成
+的 Codex turn 仅提交一次环境动作。`thread_mode: per_turn` 默认为这一兼容模式，且不能
+启用连续交互。
+
+自定义 Python 环境循环可在 reset 后、首次决策前调用 `enable_continuous_interaction()`，
+每次将下一观测传给 `forward_with_trace`，终局调用 `finish_continuous_interaction`，
+发生异常时调用 `abort_continuous_interaction`。标准评测器自动管理这些生命周期；
+只使用历史 `forward()` 选择接口的直接调用方保留单步行为。
+
+评测身份、结果 JSONL 和轨迹元数据会区分上述协议及显式指定的提供商。继续历史版本 1
+原生评测时应显式设置 `single_step`，其历史评测指纹保持原样。缺少传输元数据的历史记录
+对应旧版文本动作协议，可通过 `codex_action_transport: legacy` 选择。环境动作和实时回放
+格式独立于 Codex 交互模式，仍可在不调用模型的情况下回放旧记录。
 
 `thread_mode` 默认为 `per_agent`，推荐使用该设置。除了 AgentArk 可见的
 `request_messages`，Codex SDK turn 还包含 Codex 侧运行时、系统和工具上下文；这些

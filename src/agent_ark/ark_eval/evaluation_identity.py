@@ -59,17 +59,18 @@ def resolved_agent_name(config: Mapping[str, Any]) -> str:
 
 
 CODEX_ACTION_METADATA_KEYS = (
-    'codex_action_transport', 'codex_action_transport_version', 'codex_model_provider',
+    'codex_action_transport', 'codex_action_transport_version', 'codex_interaction_mode',
+    'codex_model_provider',
 )
 
 
 def codex_action_metadata(config: Mapping[str, Any], *, materialized: bool = False) -> dict[str, Any]:
     """Normalize the optional CodexAgent settings shared by both evaluators.
 
-    A live CodexAgent config defaults to native tools. A materialized runtime
-    or result already declares its native transport when enabled, so an
-    omitted transport there still denotes legacy. Leave legacy fields absent
-    to preserve their historical fingerprints and record shape.
+    A live CodexAgent config defaults to continuous native tools. A
+    materialized runtime or result declares its transport and protocol version,
+    so missing metadata there denotes the original legacy or single-step
+    native protocol. Preserve the historical record shape in those cases.
     """
     agent_type = resolved_agent_name(config)
     transport = config.get('codex_action_transport')
@@ -77,20 +78,39 @@ def codex_action_metadata(config: Mapping[str, Any], *, materialized: bool = Fal
         transport = 'native' if agent_type == 'codex' and not materialized else 'legacy'
     if transport not in ('legacy', 'native'):
         raise ValueError("codex_action_transport must be 'legacy' or 'native'")
+    interaction_mode = config.get('codex_interaction_mode')
+    if interaction_mode is not None and interaction_mode not in ('continuous', 'single_step'):
+        raise ValueError("codex_interaction_mode must be 'continuous' or 'single_step'")
     model_provider = config.get('codex_model_provider')
     if model_provider is not None:
         if not isinstance(model_provider, str) or not model_provider.strip():
             raise ValueError("codex_model_provider must be a nonempty Codex provider ID")
         model_provider = model_provider.strip()
-    if transport == 'native' or model_provider is not None:
+    if transport == 'native' or model_provider is not None or interaction_mode is not None:
         if agent_type != 'codex':
-            raise ValueError('codex_action_transport and codex_model_provider require agent_type: codex')
+            raise ValueError('codex_action_transport, codex_interaction_mode and codex_model_provider require agent_type: codex')
+    if interaction_mode == 'continuous' and transport != 'native':
+        raise ValueError('codex_interaction_mode: continuous requires codex_action_transport: native')
     metadata = {}
     if transport == 'native':
-        from agent_ark.agent.codex_agent import CodexAgent
-
+        version = config.get('codex_action_transport_version')
+        if version is not None and (type(version) is not int or version not in (1, 2)):
+            raise ValueError('codex_action_transport_version must be 1 or 2')
+        per_turn = str(config.get('thread_mode') or 'per_agent').strip().lower() == 'per_turn'
+        if interaction_mode is None:
+            if version == 1 or per_turn or (materialized and version is None):
+                interaction_mode = 'single_step'
+            else:
+                interaction_mode = 'continuous'
+        if interaction_mode == 'continuous' and per_turn:
+            raise ValueError('codex_interaction_mode: continuous requires thread_mode: per_agent')
+        effective_version = 2 if interaction_mode == 'continuous' else 1
+        if version is not None and version != effective_version:
+            raise ValueError('codex_action_transport_version conflicts with codex_interaction_mode')
         metadata['codex_action_transport'] = transport
-        metadata['codex_action_transport_version'] = CodexAgent.NATIVE_ACTION_TRANSPORT_VERSION
+        metadata['codex_action_transport_version'] = effective_version
+        if not materialized or 'codex_interaction_mode' in config or effective_version == 2:
+            metadata['codex_interaction_mode'] = interaction_mode
     if model_provider is not None:
         metadata['codex_model_provider'] = model_provider
     return metadata
@@ -229,6 +249,10 @@ def build_evaluation_identity(config: Mapping[str, Any]) -> dict[str, Any]:
         feedback = config.get('player_feedback', False)
         fields['player_feedback_enabled'] = feedback.get('enabled', False) if isinstance(feedback, Mapping) else bool(feedback)
         fields.update(codex_metadata)
+        # Version 1 already identified the single-step native protocol. An
+        # explicit compatibility selection must keep its original fingerprint.
+        if fields.get('codex_action_transport_version') == 1:
+            fields.pop('codex_interaction_mode', None)
     material = json.dumps(fields, sort_keys=True, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
     return {'version': 1, 'agent_type': agent_type,
             'config_sha256': sha256(material.encode('utf-8')).hexdigest()}

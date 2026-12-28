@@ -225,6 +225,9 @@ models:
   #   # CodexAgent defaults to native action tools (compatible SDK/CLI required).
   #   # Select legacy explicitly to resume the historical text action protocol.
   #   codex_action_transport: native
+  #   # Continuous native interaction is the default for per_agent threads.
+  #   # Select single_step to resume native version 1 evaluations.
+  #   codex_interaction_mode: continuous
   #   # Optional provider ID already configured in Codex (including non-OpenAI
   #   # Responses-compatible providers with function tools). Omit to inherit it.
   #   # codex_model_provider: openrouter

@@ -1,8 +1,9 @@
-"""Case-scoped Codex dynamic tools for selecting a single environment decision.
+"""Case-scoped Codex dynamic tools for selecting environment decisions.
 
-The app-server callback acknowledges a proposed action. It never has access to
-the environment. Only a completed turn with matching callback and item evidence
-can return a selection to the caller that owns dispatch.
+The original transport acknowledges one provisional action and waits for a
+completed turn. Continuous mode hands each validated selection to the decision
+owner immediately and returns its actual outcome to the app-server. Neither
+transport executes the environment in the SDK reader thread.
 """
 from __future__ import annotations
 
@@ -10,12 +11,15 @@ import json
 import threading
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
 from ..interaction.application import ApplicationChoice
 from .simple_agent.action_submission import AlternateSubmission, SUBMISSION_SPEC, translate_submission
 from .simple_agent.models import ModelResponseError
 from .simple_agent.types import ModelCompletion, ToolCall
+
+if TYPE_CHECKING:
+    from .codex_continuous import ContinuousNativeSession
 
 
 _MAX_ARGUMENT_BYTES = 131072
@@ -84,18 +88,32 @@ def _tool_response(success: bool, message: str) -> dict:
 class NativeToolTransport:
     """Bridge SDK app-server dynamic tools to AgentArk's existing action ABI."""
 
-    def __init__(self, choices: Sequence[ApplicationChoice]):
+    def __init__(self, choices: Sequence[ApplicationChoice], *, continuous: bool = False):
         self._choices = tuple(AlternateSubmission.from_choice(choice) for choice in choices)
         specs = (SUBMISSION_SPEC, *(choice.spec for choice in self._choices))
         if len({spec.name for spec in specs}) != len(specs):
             raise ValueError("Expected distinct native action tool names")
+        self._continuous = continuous
         self._registrations = tuple({
             "type": "function", "name": spec.name, "description": spec.description,
             "inputSchema": spec.schema, "deferLoading": False,
         } for spec in specs)
+        if continuous:
+            from .codex_continuous import continuous_tool_schema
+            self._registrations = tuple({
+                **registration,
+                "description": ("Select and execute one environment action and receive its actual outcome. "
+                    "Use tool_call for inner JSON {name,arguments}, params for legacy parameter content, "
+                    "code for the complete plain C# source, or raw for a delimiter-free legacy action."
+                    if registration["name"] == SUBMISSION_SPEC.name else registration["description"])
+                    + " Supply the observation_id from the latest observation. This tool returns the "
+                    "environment outcome before the next decision.",
+                "inputSchema": continuous_tool_schema(registration["inputSchema"]),
+            } for registration in self._registrations)
         self._names = frozenset(spec.name for spec in specs)
         self._lock = threading.Lock()
         self._active: dict[str, _DecisionSlot] = {}
+        self._continuous_active: dict[str, ContinuousNativeSession] = {}
         self._retired_turns: dict[str, set[str]] = {}
         self._blocked_threads: set[str] = set()
         self._invalidated = False
@@ -159,6 +177,9 @@ class NativeToolTransport:
             for slot in self._active.values():
                 slot.rejection = "Native action decision was closed"
             self._active.clear()
+            for session in self._continuous_active.values():
+                session.close()
+            self._continuous_active.clear()
             self._retired_turns.clear()
             self._blocked_threads.clear()
             client, self._client = self._client, None
@@ -208,11 +229,55 @@ class NativeToolTransport:
         if not _valid_id(thread_id):
             raise ValueError("Invalid native Codex decision thread ID")
         with self._lock:
+            if self._continuous:
+                raise RuntimeError("Continuous native tools require a continuous session")
             if self._invalidated or thread_id in self._active or thread_id in self._blocked_threads:
                 raise RuntimeError("Native Codex decision thread is busy or no longer usable")
             slot = _DecisionSlot(thread_id)
             self._active[thread_id] = slot
             return slot
+
+    def begin_continuous(self, thread_id: str, observation_id: int) -> ContinuousNativeSession:
+        """Open a continuous session for one SDK turn before running that turn."""
+        from .codex_continuous import ContinuousNativeSession
+        if not _valid_id(thread_id):
+            raise ValueError("Invalid native Codex decision thread ID")
+        with self._lock:
+            if not self._continuous:
+                raise RuntimeError("Continuous native action tools are not registered")
+            if self._invalidated or thread_id in self._continuous_active or thread_id in self._blocked_threads:
+                raise RuntimeError("Native Codex decision thread is busy or no longer usable")
+            session = ContinuousNativeSession(thread_id, observation_id, self._choices, self._names)
+            self._continuous_active[thread_id] = session
+            return session
+
+    def finish_continuous(self, session: ContinuousNativeSession, result: Any) -> None:
+        """Retire the SDK turn before waking the evaluator at its completion."""
+        with self._lock:
+            if self._continuous_active.get(session.thread_id) is not session:
+                session.close()
+                return
+            self._continuous_active.pop(session.thread_id)
+            turn_id = _member(result, "id")
+            if _valid_id(turn_id):
+                self._retired_turns.setdefault(session.thread_id, set()).add(turn_id)
+            else:
+                self._blocked_threads.add(session.thread_id)
+            if session.turn_id is not None:
+                self._retired_turns.setdefault(session.thread_id, set()).add(session.turn_id)
+            session.finish(result)
+            if session.status != "completed":
+                self._blocked_threads.add(session.thread_id)
+
+    def fail_continuous(self, session: ContinuousNativeSession, error: BaseException) -> None:
+        """Block reuse when a failed SDK turn may still have in-flight callbacks."""
+        with self._lock:
+            if self._continuous_active.get(session.thread_id) is not session:
+                session.close()
+                return
+            self._continuous_active.pop(session.thread_id)
+            self._blocked_threads.add(session.thread_id)
+            session.fail(error)
 
     @staticmethod
     def _deny_request(method: str) -> dict:
@@ -236,6 +301,14 @@ class NativeToolTransport:
         thread_id, turn_id = params.get("threadId"), params.get("turnId")
         if not _valid_id(thread_id) or not _valid_id(turn_id):
             return _tool_response(False, "Invalid native action selection identity")
+        if self._continuous:
+            with self._lock:
+                session = self._continuous_active.get(thread_id)
+                if session is None or turn_id in self._retired_turns.get(thread_id, ()):
+                    return _tool_response(False, "No active native action decision for this turn")
+            # The SDK reader can block for the real outcome. Never hold the
+            # transport lock while the evaluator owns the outstanding step.
+            return session.handle_request(params)
         with self._lock:
             slot = self._active.get(thread_id)
             if slot is None or turn_id in self._retired_turns.get(thread_id, ()):
@@ -381,4 +454,8 @@ class NativeToolTransport:
                 slot.rejection = reason
                 audits.append(self._audit(slot, status="cancelled", reason=reason))
             self._active.clear()
+            for session in self._continuous_active.values():
+                session.close()
+                audits.append(session.audit)
+            self._continuous_active.clear()
             return audits

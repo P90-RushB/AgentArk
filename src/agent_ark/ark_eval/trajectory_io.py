@@ -312,10 +312,16 @@ def build_eval_trajectory_record(
     if include_agent_trace and isinstance(result.get('steps'), list):
         steps = (_prefix_agent_trace_steps(result['steps'], prefix_attempt_count)
                  if prefix_attempts is not None else deepcopy(result['steps']))
+        # Terminal SDK tool delivery is separate from environment decisions.
+        # Keep it only in full exports so it cannot leak later-attempt evidence
+        # into a deliberately truncated trajectory prefix.
+        terminal_trace = (deepcopy(result.get('codex_continuous_terminal_trace'))
+                          if prefix_attempts is None else None)
         record['agent_trace'] = {
             'version': 1,
             'steps': steps,
-            'model_trace_images': (referenced_image_assets(steps, result.get('model_trace_images', {}) or {})
+            **({'codex_continuous_terminal_trace': terminal_trace} if terminal_trace else {}),
+            'model_trace_images': (referenced_image_assets([steps, terminal_trace], result.get('model_trace_images', {}) or {})
                                    if include_images else {}),
         }
     if include_images and terminal_transition_records:

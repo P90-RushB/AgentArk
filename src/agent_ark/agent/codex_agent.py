@@ -16,6 +16,7 @@ import json
 import os
 import queue
 import re
+import secrets
 import sys
 import threading
 import time
@@ -59,6 +60,7 @@ class CodexAgentConfig:
     isolated_cwd: bool = False
     action_transport: str = "native"
     model_provider: Optional[str] = None
+    interaction_mode: str = "continuous"
 
 
 @dataclass
@@ -84,6 +86,9 @@ class CodexAgent(BaseAgent):
 
     PYTHON_WORKSPACE_TRANSPORT_VERSION = 3
     NATIVE_ACTION_TRANSPORT_VERSION = 1
+    CONTINUOUS_ACTION_TRANSPORT_VERSION = 2
+    _CONTINUOUS_NO_ACTION_LIMIT = 2
+    _CONTINUOUS_TERMINAL_GRACE_S = 15.0
     _NATIVE_CORRECTION = (
         "The previous decision was rejected. No environment action was dispatched. "
         "Resubmit the intended action exactly once using a registered native action tool, "
@@ -216,6 +221,7 @@ Use an empty task_defects list when no concrete task problem was observed.
         isolated_cwd: bool = False,
         action_transport: str = "native",
         model_provider: Optional[str] = None,
+        interaction_mode: str | None = None,
     ) -> None:
         super().__init__(name)
         normalized_context_mode = (context_mode or "default").strip().lower() or "default"
@@ -231,6 +237,16 @@ Use an empty task_defects list when no concrete task problem was observed.
         )
         if action_transport not in ("legacy", "native"):
             raise ValueError("CodexAgent action_transport must be 'legacy' or 'native'")
+        normalized_thread_mode = (thread_mode or "per_agent").strip().lower() or "per_agent"
+        if normalized_thread_mode not in ("per_turn", "per_agent"):
+            raise ValueError("CodexAgent thread_mode must be 'per_turn' or 'per_agent'")
+        if interaction_mode is None:
+            interaction_mode = ("continuous" if action_transport == "native" and normalized_thread_mode == "per_agent"
+                                else "single_step")
+        if interaction_mode not in ("continuous", "single_step"):
+            raise ValueError("CodexAgent interaction_mode must be 'continuous' or 'single_step'")
+        if interaction_mode == "continuous" and (action_transport != "native" or normalized_thread_mode != "per_agent"):
+            raise ValueError("Continuous Codex interaction requires native transport and thread_mode=per_agent")
         if model_provider is not None and (not isinstance(model_provider, str) or not model_provider.strip()):
             raise ValueError("CodexAgent model_provider must be a nonempty provider ID")
         self.config = CodexAgentConfig(
@@ -240,17 +256,15 @@ Use an empty task_defects list when no concrete task problem was observed.
             reasoning_effort=self._normalize_reasoning_effort(reasoning_effort),
             codex_bin=(codex_bin or None),
             cwd=(cwd or None),
-            thread_mode=(thread_mode or "per_agent").strip().lower() or "per_agent",
+            thread_mode=normalized_thread_mode,
             context_mode=normalized_context_mode,
             lean_disabled_mcp_servers=disabled_mcp_servers,
             black_box_playtest=bool(black_box_playtest),
             isolated_cwd=effective_isolated_cwd,
             action_transport=action_transport,
             model_provider=model_provider,
+            interaction_mode=interaction_mode,
         )
-        if self.config.thread_mode not in ("per_turn", "per_agent"):
-            raise ValueError("CodexAgent thread_mode must be 'per_turn' or 'per_agent'")
-
         self._codex_cm: Any = None
         self._codex: Any = None
         self._sandbox_cls: Any = None
@@ -267,6 +281,15 @@ Use an empty task_defects list when no concrete task problem was observed.
         self._native_unusable = False
         self._native_worker: Optional[threading.Thread] = None
         self._native_lifecycle_lock = threading.Lock()
+        # The evaluator owns env.step. While that owner settles a decision,
+        # the SDK reader is waiting for the result of the native tool call.
+        self._continuous_enabled = False
+        self._continuous_session: Any = None
+        self._continuous_agent_idx: int | None = None
+        self._continuous_observation_id: int | None = None
+        self._continuous_observation_ids: set[int] = set()
+        self._continuous_pending_call_id: str | None = None
+        self._continuous_terminal_delivered = False
         self.last_trace_by_agent: dict = {}
 
     def reset(self, obs: Any = None) -> None:
@@ -281,6 +304,36 @@ Use an empty task_defects list when no concrete task problem was observed.
         self._threads.clear()
         self._choices = ()
         self.last_trace_by_agent = {}
+        self._continuous_enabled = False
+        self._continuous_agent_idx = None
+        self._continuous_observation_id = None
+        self._continuous_observation_ids.clear()
+        self._continuous_pending_call_id = None
+        self._continuous_terminal_delivered = False
+
+    def enable_continuous_interaction(self) -> None:
+        """Bind the native tool protocol to an evaluator that returns each env step.
+
+        Standalone forward() callers retain the v1 selection-only interface; an
+        owner must provide the next observation (or finish/abort) in v2.
+        """
+        if self.config.action_transport != "native" or self.config.interaction_mode != "continuous":
+            raise ValueError("Continuous interaction requires native Codex transport and interaction_mode=continuous")
+        if self.config.thread_mode != "per_agent":
+            raise ValueError("Continuous interaction requires thread_mode=per_agent")
+        if self._codex_cm is not None or self._threads or self._continuous_enabled:
+            raise RuntimeError("Enable continuous interaction once before the first decision")
+        self._continuous_enabled = True
+        self._continuous_observation_id = self._new_continuous_observation_id()
+
+    def _new_continuous_observation_id(self) -> int:
+        # Integers fit the exact IEEE-754 range of the server's JSON clients.
+        # A random ID prevents parallel calls from predicting the next observation.
+        while True:
+            value = secrets.randbits(52)
+            if value not in self._continuous_observation_ids:
+                self._continuous_observation_ids.add(value)
+                return value
 
     def enable_application_choices(self, choices: Sequence[ApplicationChoice]) -> None:
         """Register final selections for this case. Execution belongs to the caller."""
@@ -392,19 +445,48 @@ Use an empty task_defects list when no concrete task problem was observed.
                 original = Message.text(message["role"], content)
                 replacement = adapt_native_environment_pin(original, application_tools=bool(self._choices))
                 if replacement != original:
-                    message = {**message, "content": replacement.parts[0].text}
+                    pin_text = replacement.parts[0].text
+                    if self._continuous_enabled:
+                        # Only rewrite the recognized stock native wrapper, not task text.
+                        pin_text = pin_text.replace("Its arguments are exactly format and content.",
+                                                    "Its arguments are exactly format, content and observation_id.")
+                        pin_text = pin_text.replace("Native submit_action arguments:",
+                                                    "Native submit_action arguments (add current observation_id):")
+                    message = {**message, "content": pin_text}
             adapted.append(message)
-        instruction = (
-            "Finish this decision with exactly one registered native action tool call. Do not output "
-            "an XML action block or a second action in prose. After the provisional tool acknowledgement, "
-            "end the turn. The next environment observation gives the actual execution outcome."
-        )
+        if self._continuous_enabled:
+            instruction = (
+                "This SDK turn is a continuous environment interaction. A decision means one environment step, "
+                "not the entire SDK turn. Submit exactly one registered native environment action tool call "
+                "for each observation. Include the current observation_id as an outer integer argument of that "
+                "tool, even if task examples omit it. Do not put observation_id inside the task action payload. "
+                "Wait for the tool's actual environment result before choosing another action. Do not submit "
+                "actions in parallel, guess future observation IDs, output action envelopes in prose, or end "
+                "the SDK turn until the environment reports that the rollout has ended. "
+                "Auxiliary shell and other host tools do not need an observation_id."
+            )
+        else:
+            instruction = (
+                "Finish this decision with exactly one registered native action tool call. Do not output "
+                "an XML action block or a second action in prose. After the provisional tool acknowledgement, "
+                "end the turn. The next environment observation gives the actual execution outcome."
+            )
         lines = [instruction]
         if agent_idx not in self._threads:
             choices = tuple(AlternateSubmission.from_choice(choice) for choice in self._choices)
-            lines.append(native_choice_instructions(choices).replace(
-                "SimpleAgent native action transport protocol", "AgentArk native action transport protocol"))
+            protocol = native_choice_instructions(choices).replace(
+                "SimpleAgent native action transport protocol", "AgentArk native action transport protocol")
             goals = [{"role": "user", "content": choice.objective} for choice in self._choices if choice.objective]
+            if self._continuous_enabled:
+                protocol = protocol.replace("Its arguments are exactly format and content.",
+                                            "Its arguments are exactly format, content and observation_id.")
+                protocol = protocol.replace("Examples of native submit_action arguments (",
+                                            "Examples of native submit_action arguments (add current observation_id; ")
+                for goal in goals:
+                    goal["content"] = goal["content"].replace("Submit one brief block per turn.",
+                                                              "Submit one native choice per observation.").replace(
+                        "Submit one choice per turn.", "Submit one native choice per observation.")
+            lines.append(protocol)
             adapted = [*goals, *adapted]
             if self._application_root is not None:
                 permissions = (
@@ -421,6 +503,13 @@ Use an empty task_defects list when no concrete task problem was observed.
                 )
         if obs_dict.get("decision_context"):
             lines.append(obs_dict["decision_context"])
+        if self._continuous_enabled:
+            if obs_dict.get("continuous_step_result") is not None:
+                lines.append("Previous environment step result: " + json.dumps(
+                    obs_dict["continuous_step_result"], ensure_ascii=False, separators=(",", ":"), allow_nan=False,
+                ))
+            lines.append(f"Current observation_id: {self._continuous_observation_id}. "
+                         "Use this exact integer for the next environment action.")
         return [*adapted, {"role": "user", "content": "\n".join(lines)}]
 
     def close(self) -> None:
@@ -428,9 +517,17 @@ Use an empty task_defects list when no concrete task problem was observed.
             with self._native_lifecycle_lock:
                 self._native_unusable = True
                 transport, self._codex_cm, self._codex = self._codex_cm, None, None
+            session, self._continuous_session = self._continuous_session, None
+            if session is not None:
+                session.close()
             if transport is not None:
                 transport.cancel_active()
                 transport.close()
+            if self._continuous_enabled and self._native_worker is not None:
+                if self._native_worker is not threading.current_thread():
+                    self._native_worker.join(timeout=2)
+                    if not self._native_worker.is_alive():
+                        self._native_worker = None
         self._threads.clear()
         self._verified_player_flags = None
         if self._codex_cm is not None:
@@ -667,7 +764,11 @@ Use an empty task_defects list when no concrete task problem was observed.
             rendered = self._messages_to_codex_prompt(messages, agent_idx=int(agent_idx))
             if self.config.action_transport == "native":
                 trace = trace_by_agent[agent_idx] = {"model_requests": [], "agent_events": []}
-                responses[agent_idx] = self._forward_native(rendered, trace, agent_idx=int(agent_idx), deadline=deadline)
+                if self._continuous_enabled:
+                    responses[agent_idx] = self._forward_continuous(rendered, trace, agent_idx=int(agent_idx),
+                                                                   deadline=deadline)
+                else:
+                    responses[agent_idx] = self._forward_native(rendered, trace, agent_idx=int(agent_idx), deadline=deadline)
                 continue
             run_output = self._run_codex_with_timeout(rendered, agent_idx=int(agent_idx),
                                                       **({"deadline": deadline}
@@ -765,6 +866,222 @@ Use an empty task_defects list when no concrete task problem was observed.
             thread = output.thread
         raise RuntimeError("Native action correction did not return a selection")
 
+    def _start_continuous_turn(self, rendered: CodexRenderedPrompt, agent_idx: int,
+                               observation_id: int, deadline: float | None):
+        """Run the SDK on a worker and keep the environment owner on its thread."""
+        if self._native_unusable:
+            raise RuntimeError("Native Codex session must be reset before continuous interaction")
+        ready = queue.Queue(maxsize=1)
+
+        def run() -> None:
+            session = None
+            transport = None
+            try:
+                thread = self._get_thread(agent_idx)
+                transport = self._codex
+                if self._native_unusable or transport is None:
+                    raise RuntimeError("Continuous Codex session closed during startup")
+                if rendered.image_urls and (self._text_input_cls is None or self._image_input_cls is None):
+                    raise RuntimeError("Native Codex transport cannot deliver observation images with this SDK")
+                session = transport.begin_continuous(thread.id, observation_id)
+                ready.put(("ok", session))
+                kwargs = {"effort": self.config.reasoning_effort} if self.config.reasoning_effort is not None else {}
+                result = thread.run(self._to_sdk_input(rendered), **kwargs)
+                transport.finish_continuous(session, result)
+            except BaseException as exc:
+                if session is None:
+                    # No provider details may cross the public error boundary.
+                    ready.put(("error", RuntimeError(f"Could not start continuous Codex turn ({type(exc).__name__})")))
+                else:
+                    transport.fail_continuous(session, exc)
+
+        worker = threading.Thread(target=run, name=f"{self.name}-codex-continuous", daemon=True)
+        self._native_worker = worker
+        worker.start()
+        try:
+            status, payload = ready.get(timeout=self._remaining_time(deadline) if deadline is not None else None)
+        except queue.Empty:
+            raise TimeoutError("Codex SDK request timed out during continuous turn startup") from None
+        if status == "error":
+            raise payload
+        self._continuous_session = payload
+        return payload
+
+    @staticmethod
+    def _continuous_content_items(rendered: CodexRenderedPrompt) -> list[dict]:
+        return ([{"type": "inputText", "text": rendered.prompt}]
+                + [{"type": "inputImage", "imageUrl": image} for image in rendered.image_urls])
+
+    def _continuous_request(self, rendered: CodexRenderedPrompt, *, boundary: str,
+                            observation_id: int | None) -> dict:
+        # A turn input or tool result is an observed SDK boundary, not evidence
+        # of a one-to-one provider request. The SDK owns its internal model loop.
+        request = self._workspace_request(rendered, force_images=True)
+        request["request_transport"].update(
+            boundary=boundary, action_transport="native",
+            codex_action_transport_version=self.CONTINUOUS_ACTION_TRANSPORT_VERSION,
+            codex_interaction_mode="continuous", observation_id=observation_id,
+            model_requests_exposed=False,
+        )
+        if self.config.model_provider is not None:
+            request["request_transport"]["model_provider"] = self.config.model_provider
+        if boundary == "sdk_tool_result":
+            request["request_messages"][0]["role"] = "tool"
+            request["request_messages"][0]["tool_call_id"] = self._continuous_pending_call_id
+            for image in request["request_images"]:
+                image["role"] = "tool"
+        return request
+
+    def _record_continuous_turn_end(self, session, trace: dict) -> None:
+        result = session.result
+        event = {"kind": "codex_continuous_turn", "audit": session.audit}
+        if result is not None:
+            status = getattr(result, "status", None)
+            event["status"] = getattr(status, "value", status)
+            usage = self._usage_to_dict(getattr(result, "usage", None))
+            if usage is not None:
+                event["sdk_turn_usage"] = usage
+            text = getattr(result, "final_response", None)
+            if isinstance(text, str):
+                trace["assistant_raw"] = text
+            if self._application_root is not None:
+                trace["agent_events"].extend(self._command_events(result))
+        trace["agent_events"].append(event)
+        worker = self._native_worker
+        if worker is not None:
+            worker.join(timeout=2)
+            if worker.is_alive():
+                raise RuntimeError("Continuous Codex worker did not finish after turn completion")
+        self._native_worker = None
+        self._continuous_session = None
+
+    @staticmethod
+    def _continuous_payload(selection) -> dict:
+        assistant = selection.action
+        if selection.action_selection is not None:
+            body = json.dumps(selection.action_selection, ensure_ascii=True, separators=(",", ":"))
+            assistant = "<agentark>" + body.replace("<", "\\u003c").replace(">", "\\u003e") + "</agentark>"
+        payload = {"action": selection.action, "assistant": assistant}
+        if selection.action_selection is not None:
+            payload["action_selection"] = selection.action_selection
+        return payload
+
+    def _forward_continuous(self, rendered: CodexRenderedPrompt, trace: dict, *,
+                            agent_idx: int, deadline: float | None) -> dict:
+        if self._continuous_terminal_delivered:
+            raise RuntimeError("The continuous environment rollout has already finished")
+        if self._continuous_agent_idx is None:
+            self._continuous_agent_idx = agent_idx
+        if self._continuous_agent_idx != agent_idx:
+            raise ValueError("Continuous Codex interaction requires one fixed environment agent")
+        obs_id = self._continuous_observation_id
+        if obs_id is None:
+            raise RuntimeError("Continuous observation identity is unavailable")
+        for _ in range(self._CONTINUOUS_NO_ACTION_LIMIT):
+            session = self._continuous_session
+            boundary = "sdk_tool_result" if session is not None else "sdk_turn_input"
+            request = self._continuous_request(rendered, boundary=boundary, observation_id=obs_id)
+            trace["model_requests"].append(request)
+            try:
+                if session is None:
+                    session = self._start_continuous_turn(rendered, agent_idx, obs_id, deadline)
+                else:
+                    session.deliver(self._continuous_content_items(rendered), obs_id)
+                request["status"] = "delivered"
+                selection = session.next_selection(self._remaining_time(deadline) if deadline is not None else None)
+                if selection is None:
+                    request["submission_status"] = "no_action"
+                    self._record_continuous_turn_end(session, trace)
+                    # The same persistent SDK thread already received this
+                    # observation. A continuation prompt must not send its
+                    # images or append-only transcript a second time.
+                    rendered = CodexRenderedPrompt(
+                        "The environment rollout is still active. Use the latest observation already supplied "
+                        "in this SDK thread and submit the next valid native environment action. "
+                        f"Current observation_id: {obs_id}. Use this exact integer.", [],
+                    )
+                    continue
+                request["submission_status"] = "accepted"
+                trace["agent_events"].append({"kind": "codex_native_submission", **selection.audit})
+                trace["action_extracted"] = selection.action
+                self._continuous_pending_call_id = selection.audit.get("call_id")
+                self._continuous_observation_id = self._new_continuous_observation_id()
+                return self._continuous_payload(selection)
+            except BaseException as exc:
+                request.update(status="failed", error_type=type(exc).__name__)
+                if session is not None:
+                    trace["agent_events"].append({"kind": "codex_continuous_turn_error", "audit": session.audit,
+                                                  "error_type": type(exc).__name__})
+                self.abort_continuous_interaction()
+                raise
+        raise ValueError("Codex ended consecutive continuous turns without submitting an environment action")
+
+    def finish_continuous_interaction(self, obs: Dict[int, dict], *, terminal_reason: str,
+                                      reward: Any = None) -> dict:
+        """Resolve the last tool call with the terminal observation and forbid new steps."""
+        from .codex_native_tools import NativeSubmissionError
+
+        if not self._continuous_enabled or self._continuous_terminal_delivered:
+            return {}
+        session = self._continuous_session
+        agent_idx = self._continuous_agent_idx
+        if session is None or agent_idx is None:
+            return {}
+        trace: dict = {"model_requests": [], "agent_events": []}
+        timeout = self.config.timeout_s
+        configured_timeout = float(timeout) if timeout is not None and float(timeout) > 0 else None
+        # Player feedback must use this same SDK thread, so it retains the
+        # configured timeout for the terminal acknowledgement. Ordinary rollouts
+        # can discard the thread after a short, bounded finalization grace.
+        if self.config.black_box_playtest:
+            grace = configured_timeout
+        else:
+            grace = self._CONTINUOUS_TERMINAL_GRACE_S
+            if configured_timeout is not None:
+                grace = min(grace, configured_timeout)
+        try:
+            final_obs = obs.get(agent_idx, {})
+            messages = APIAgent._obs_to_messages(self, final_obs)
+            terminal_note = ["Environment rollout ended. No further environment action may be submitted.",
+                             f"Terminal reason: {terminal_reason}."]
+            if final_obs.get("continuous_step_result") is not None:
+                terminal_note.append("Previous environment step result: " + json.dumps(
+                    final_obs["continuous_step_result"], ensure_ascii=False, separators=(",", ":"), allow_nan=False,
+                ))
+            if reward is not None:
+                terminal_note.append("Final reward: " + json.dumps(reward, ensure_ascii=False, allow_nan=False))
+            terminal_note.append("Finish the current SDK turn.")
+            messages = [*messages, {"role": "user", "content": "\n".join(terminal_note)}]
+            rendered = self._messages_to_codex_prompt(messages, agent_idx=agent_idx, purpose="terminal")
+            request = self._continuous_request(rendered, boundary="sdk_tool_result", observation_id=None)
+            request["terminal"] = True
+            trace["model_requests"].append(request)
+            session.deliver(self._continuous_content_items(rendered), None, terminal=True)
+            self._continuous_terminal_delivered = True
+            request["status"] = "delivered"
+            if session.next_selection(grace) is not None:
+                raise RuntimeError("Continuous Codex transport permitted an action after rollout end")
+            self._record_continuous_turn_end(session, trace)
+        except Exception as exc:
+            # The environment's confirmed terminal result remains valid. Record
+            # ordinary SDK cleanup failures without inventing a completed turn.
+            # A completed turn with mismatched callback/item evidence is an
+            # integrity error and must be distinguishable by the evaluator.
+            sdk_status = getattr(session.result, "status", None)
+            integrity_error = (isinstance(exc, NativeSubmissionError)
+                               and getattr(sdk_status, "value", sdk_status) == "completed")
+            event_kind = ("codex_continuous_terminal_integrity" if integrity_error
+                          else "codex_continuous_terminal_cleanup")
+            trace["agent_events"].append({"kind": event_kind, "status": "error",
+                                          "error_type": type(exc).__name__, "audit": session.audit})
+            self.abort_continuous_interaction()
+        return {agent_idx: trace}
+
+    def abort_continuous_interaction(self) -> None:
+        """Release an outstanding callback and close an unfinished SDK turn."""
+        if self._continuous_enabled and (self._continuous_session is not None or self._native_worker is not None):
+            self.close()
+
     def _native_request(self, rendered: CodexRenderedPrompt, attempt: int) -> dict:
         request = self._workspace_request(rendered)
         request.update(attempt=attempt, submission_status="not_submitted")
@@ -792,7 +1109,9 @@ Use an empty task_defects list when no concrete task problem was observed.
         if not self.config.black_box_playtest:
             raise ValueError("Codex player feedback requires black_box_playtest=True")
 
-        messages = APIAgent._obs_to_messages(self, obs_dict or {})
+        # Continuous mode already delivered the terminal observation through its
+        # final dynamic-tool result on this same persistent thread.
+        messages = [] if self._continuous_terminal_delivered else APIAgent._obs_to_messages(self, obs_dict or {})
         rendered = self._messages_to_codex_prompt(
             messages,
             agent_idx=int(agent_idx),
@@ -892,7 +1211,7 @@ Use an empty task_defects list when no concrete task problem was observed.
                 config_options["cwd"] = str(self._application_root)
             if self._application_pythons:
                 config_options["config_overrides"] = tuple(f"{key}=false" for key in self._PLAYER_FLAGS)
-            transport = NativeToolTransport(self._choices)
+            transport = NativeToolTransport(self._choices, continuous=self._continuous_enabled)
             return transport.create_client(CodexConfig(**config_options))
         if not codex_bin and self._application_root is None:
             return codex_cls()
@@ -1067,13 +1386,13 @@ Use an empty task_defects list when no concrete task problem was observed.
         if (self._application_pythons or require_completed) and not output.text.strip():
             raise ValueError("Codex SDK application turn requires a nonempty final response")
 
-    def _workspace_request(self, rendered: CodexRenderedPrompt) -> dict:
+    def _workspace_request(self, rendered: CodexRenderedPrompt, *, force_images: bool = False) -> dict:
         """Audit only this SDK turn's ordered public inputs. The runner interns image bytes by digest."""
         parts = [{"type": "text", "text": rendered.prompt}]
         images = []
         workspace = self._application_root is not None
         sends_images = self._text_input_cls is not None and self._image_input_cls is not None
-        image_urls = rendered.image_urls if workspace or sends_images else []
+        image_urls = rendered.image_urls if workspace or sends_images or force_images else []
         for url in image_urls:
             from PIL import Image
 
@@ -1089,7 +1408,7 @@ Use an empty task_defects list when no concrete task problem was observed.
                         "mime_type": header[5:].split(";", 1)[0], "width": image.width, "height": image.height,
                     })
             except (ValueError, OSError):
-                if workspace:
+                if workspace or force_images:
                     raise
                 # Legacy turns may submit SDK-supported remote images. Do not log
                 # their URLs or fetch them merely to fingerprint a rejected reply.
@@ -1345,10 +1664,12 @@ Use an empty task_defects list when no concrete task problem was observed.
     ) -> CodexRenderedPrompt:
         self._turn_index += 1
         turn_index = self._turn_index
-        if purpose == "feedback":
+        if purpose in ("feedback", "terminal"):
             lines = [
                 "The following is the final visible state of an AgentArk black-box playtest.",
-                "The action rollout has ended; respond with player feedback, not another environment action.",
+                ("The action rollout has ended; respond with player feedback, not another environment action."
+                 if purpose == "feedback" else
+                 "The action rollout has ended; terminate this SDK turn without another environment action."),
                 "Image observations, when present, are attached as Codex SDK image inputs and referenced inline.",
                 "",
             ]

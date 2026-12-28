@@ -501,6 +501,7 @@ def test_parallel_metadata_matches_production_serial_effective_values(config):
 
 CODEX = {**API, 'provider': 'codex'}
 LEGACY_CODEX = {**CODEX, 'codex_action_transport': 'legacy'}
+SINGLE_STEP_CODEX = {**CODEX, 'codex_interaction_mode': 'single_step'}
 
 
 def test_codex_native_default_preserves_explicit_legacy_hash_and_distinguishes_provider():
@@ -509,6 +510,7 @@ def test_codex_native_default_preserves_explicit_legacy_hash_and_distinguishes_p
     assert build_evaluation_identity({
         **CODEX, 'codex_action_transport': 'legacy', 'codex_model_provider': None,
     }) == legacy
+    assert build_evaluation_identity({**LEGACY_CODEX, 'codex_interaction_mode': 'single_step'}) == legacy
 
     configs = [
         {**CODEX, 'codex_action_transport': 'native'},
@@ -518,35 +520,56 @@ def test_codex_native_default_preserves_explicit_legacy_hash_and_distinguishes_p
     ]
     assert build_evaluation_identity(CODEX) == build_evaluation_identity(configs[0])
     assert build_evaluation_identity({**CODEX, 'codex_model_provider': 'openrouter'}) == build_evaluation_identity(configs[2])
-    # Fingerprints emitted by the old explicit-native and provider configurations.
-    assert build_evaluation_identity(CODEX)['config_sha256'] == 'b9bda89f1f14478dcd02b668b2382b8182cc0a6c7c99fdad0c88aa48ece1b208'
+    assert build_evaluation_identity({**CODEX, 'codex_interaction_mode': 'continuous'}) == build_evaluation_identity(CODEX)
+    # Version 1 selections retain the exact historical native fingerprints.
+    assert build_evaluation_identity(SINGLE_STEP_CODEX)['config_sha256'] == 'b9bda89f1f14478dcd02b668b2382b8182cc0a6c7c99fdad0c88aa48ece1b208'
     assert build_evaluation_identity(configs[1])['config_sha256'] == '958e003e21003017ef238401943b28abda6d73ca14b773f2eafc0b96788b436c'
-    assert build_evaluation_identity(configs[2])['config_sha256'] == '4f8953141d0cc29b4f084dc888a48ff8d0e03bbd14f6078a0cc36d7487b9ba13'
+    assert build_evaluation_identity({**configs[2], 'codex_interaction_mode': 'single_step'})['config_sha256'] == '4f8953141d0cc29b4f084dc888a48ff8d0e03bbd14f6078a0cc36d7487b9ba13'
     fingerprints = {build_evaluation_identity(config)['config_sha256'] for config in configs}
     assert len(fingerprints) == len(configs)
     assert legacy['config_sha256'] not in fingerprints
+    assert build_evaluation_identity(SINGLE_STEP_CODEX)['config_sha256'] not in fingerprints
+
+
+def test_native_metadata_distinguishes_live_defaults_from_historical_records():
+    from agent_ark.ark_eval.evaluation_identity import codex_action_metadata
+
+    old = {**CODEX, 'codex_action_transport': 'native', 'codex_action_transport_version': 1}
+    assert codex_action_metadata(old, materialized=True) == {
+        'codex_action_transport': 'native', 'codex_action_transport_version': 1,
+    }
+    assert codex_action_metadata(CODEX)['codex_interaction_mode'] == 'continuous'
+    assert codex_action_metadata(CODEX)['codex_action_transport_version'] == 2
+    assert codex_action_metadata({**CODEX, 'thread_mode': 'per_turn'}) == {
+        'codex_action_transport': 'native', 'codex_action_transport_version': 1,
+        'codex_interaction_mode': 'single_step',
+    }
 
 
 @pytest.mark.parametrize('options,kwargs,metadata', [
     ({}, {'action_transport': 'native'},
-     {'codex_action_transport': 'native', 'codex_action_transport_version': 1}),
+     {'codex_action_transport': 'native', 'codex_action_transport_version': 2, 'codex_interaction_mode': 'continuous'}),
     ({'codex_action_transport': 'legacy', 'codex_model_provider': None}, {'action_transport': 'legacy'}, {}),
     ({'codex_action_transport': 'native'}, {'action_transport': 'native'},
-     {'codex_action_transport': 'native', 'codex_action_transport_version': 1}),
+     {'codex_action_transport': 'native', 'codex_action_transport_version': 2, 'codex_interaction_mode': 'continuous'}),
+    ({'codex_action_transport': 'native', 'codex_interaction_mode': 'single_step'}, {'action_transport': 'native'},
+     {'codex_action_transport': 'native', 'codex_action_transport_version': 1, 'codex_interaction_mode': 'single_step'}),
+    ({'thread_mode': 'per_turn'}, {'action_transport': 'native'},
+     {'codex_action_transport': 'native', 'codex_action_transport_version': 1, 'codex_interaction_mode': 'single_step'}),
     ({'codex_model_provider': 'openrouter'}, {'action_transport': 'native', 'model_provider': 'openrouter'},
-     {'codex_action_transport': 'native', 'codex_action_transport_version': 1,
+     {'codex_action_transport': 'native', 'codex_action_transport_version': 2, 'codex_interaction_mode': 'continuous',
       'codex_model_provider': 'openrouter'}),
     ({'codex_action_transport': 'legacy', 'codex_model_provider': 'openrouter'},
      {'action_transport': 'legacy', 'model_provider': 'openrouter'},
      {'codex_model_provider': 'openrouter'}),
     ({'codex_action_transport': 'native', 'codex_model_provider': 'openrouter'},
      {'action_transport': 'native', 'model_provider': 'openrouter'},
-     {'codex_action_transport': 'native', 'codex_action_transport_version': 1,
+     {'codex_action_transport': 'native', 'codex_action_transport_version': 2, 'codex_interaction_mode': 'continuous',
       'codex_model_provider': 'openrouter'}),
     ({'agent_type': 'codex', 'provider': 'auto', 'codex_action_transport': 'native',
       'codex_model_provider': ' openrouter '},
      {'action_transport': 'native', 'model_provider': 'openrouter'},
-     {'codex_action_transport': 'native', 'codex_action_transport_version': 1,
+     {'codex_action_transport': 'native', 'codex_action_transport_version': 2, 'codex_interaction_mode': 'continuous',
       'codex_model_provider': 'openrouter'}),
 ])
 def test_codex_transport_constructor_serial_parallel_and_trajectory_metadata(options, kwargs, metadata):
@@ -564,6 +587,7 @@ def test_codex_transport_constructor_serial_parallel_and_trajectory_metadata(opt
     actual_kwargs = serial['agent'].kwargs
     assert {key: actual_kwargs[key] for key in ('action_transport', 'model_provider')
             if key in actual_kwargs} == kwargs
+    assert actual_kwargs['interaction_mode'] == metadata.get('codex_interaction_mode', 'single_step')
     assert serial['evaluation_identity'] == parallel['evaluation_identity']
 
     error = build_error_result(serial, CASE, ValueError('test'))
@@ -599,6 +623,20 @@ def test_native_or_provider_selected_codex_never_resumes_unknown_legacy_result(t
 
 
 @pytest.mark.parametrize('parallel', [False, True])
+def test_continuous_codex_does_not_resume_single_step_result(tmp_path, parallel):
+    path = tmp_path / 'results.jsonl'
+    old = {**row(SINGLE_STEP_CODEX), 'codex_action_transport': 'native', 'codex_action_transport_version': 1}
+    save(path, [old])
+    for config, expected in ((SINGLE_STEP_CODEX, True), (CODEX, False)):
+        if parallel:
+            pending, existing = filter_existing_parallel_jobs(build_parallel_eval_jobs([CASE], [config]), str(path))
+            assert bool(pending) is not expected
+        else:
+            existing = load_existing_eval_results(str(path), [CASE], [runtime(config)])
+        assert bool(existing) is expected
+
+
+@pytest.mark.parametrize('parallel', [False, True])
 def test_codex_native_default_compaction_keeps_historical_legacy_records(tmp_path, parallel):
     path = tmp_path / 'results.jsonl'
     historic = [{**row(), 'provider': 'codex', 'model': CODEX['model']}, row(LEGACY_CODEX)]
@@ -617,11 +655,17 @@ def test_codex_native_default_compaction_keeps_historical_legacy_records(tmp_pat
     {**API, 'codex_action_transport': 'native'},
     {**SIMPLE, 'codex_model_provider': 'openrouter'},
     {**SIMPLE, 'provider': 'codex', 'codex_action_transport': 'native'},
+    {**CODEX, 'codex_interaction_mode': 'invalid'},
+    {**LEGACY_CODEX, 'codex_interaction_mode': 'continuous'},
+    {**CODEX, 'thread_mode': 'per_turn', 'codex_interaction_mode': 'continuous'},
+    {**API, 'codex_interaction_mode': 'single_step'},
+    {**SIMPLE, 'codex_interaction_mode': 'continuous'},
+    {**CODEX, 'codex_interaction_mode': 'continuous', 'codex_action_transport_version': 1},
 ])
 def test_codex_transport_rejects_invalid_or_wrong_harness_configuration(cfg):
-    with pytest.raises(ValueError, match='codex_action_transport|codex_model_provider'):
+    with pytest.raises(ValueError, match='codex_action_transport|codex_model_provider|codex_interaction_mode'):
         build_evaluation_identity(cfg)
-    with pytest.raises(ValueError, match='codex_action_transport|codex_model_provider'):
+    with pytest.raises(ValueError, match='codex_action_transport|codex_model_provider|codex_interaction_mode'):
         build_model_runtimes([cfg])
 
 

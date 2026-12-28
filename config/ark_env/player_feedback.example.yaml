@@ -72,6 +72,8 @@ models:
     # Native function calls during action selection are the default.
     # Set legacy explicitly to reproduce the historical text action protocol.
     # codex_action_transport: native
+    # Native per-agent threads use continuous interaction by default.
+    # codex_interaction_mode: continuous
     # Optional provider ID already configured in Codex.
     # codex_model_provider: openrouter
     # The same SDK thread plays from observations and emits a structured report

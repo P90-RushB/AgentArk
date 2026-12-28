@@ -765,7 +765,15 @@ CodexAgent defaults to `codex_action_transport: native` and submits
 ordinary actions and registered application choices (including fast policies)
 through Codex's App Server dynamic function tools. Native execution requires
 a compatible Python SDK and CLI exposing the experimental dynamic tool RPC.
-The SDK 0.179.0 and Codex CLI 0.180.0-alpha.5.1 have been verified together.
+SDK 0.163.0 with Codex CLI 0.180.0-alpha.5.1 has been verified for both
+native interaction modes through a loopback synthetic Responses provider.
+With the usual `thread_mode: per_agent`, native evaluations default to
+`codex_interaction_mode: continuous`. Each accepted action advances the
+environment by one decision. The tool result returns the next observation,
+which can contain images, so a Codex turn can span multiple environment
+decisions. Ordinary auxiliary tools do not consume the environment decision
+budget. Environment attempt and decision budgets, fast-policy accounting,
+and replay timing still apply.
 Explicitly select `codex_action_transport: legacy` to use the original text
 action protocol with earlier SDK/CLI installations.
 
@@ -777,6 +785,7 @@ models:
     model: gpt-6.3-astra
     thread_mode: per_agent
     codex_action_transport: native
+    codex_interaction_mode: continuous
     # codex_model_provider: openrouter
 ```
 
@@ -790,7 +799,7 @@ Providers without WebSocket support may use HTTP Responses. Visual tasks also
 require a model accepting image inputs. Codex handles provider authentication and requests.
 The provider and selected non-OpenAI model must support the Codex-compatible
 Responses API and function tool calls. Tool-call compatibility varies by
-provider and model. A live smoke test through OpenRouter with
+provider and model. An earlier single-step native smoke test through OpenRouter with
 `deepseek/deepseek-v4.1-flash-1214` on EmbodiedArcade mode 02 verified a native
 `submit_action` and a native `run_fast_policy`, both executed by Unity. The
 test stopped after those two decisions and verified the v2 replay record.
@@ -799,15 +808,36 @@ See the
 [Codex provider configuration](https://learn.chatgpt.com/docs/config-file/config-reference)
 and [OpenRouter function tools](https://openrouter.ai/docs/api_reference/responses/tool-calling).
 
-An ordinary completed action-selection turn must submit exactly one registered
-action. The dynamic tool acknowledges the submission before the evaluator
-dispatches it. Invalid or multiple submissions are rejected before dispatch.
+Continuous native interaction uses transport version 2. Each action must
+identify its current observation with the provided `observation_id`; duplicate
+or stale submissions are rejected before dispatch. When the Codex turn ends
+before the environment does, the evaluator can continue the same thread without
+resending the observation. SDK turn inputs and dynamic tool results are audited
+as SDK observation boundaries, since the underlying provider requests are not
+exposed. Terminal delivery is recorded separately from environment decisions.
+An ordinary post-terminal SDK cleanup failure does not alter the settled score;
+mismatched completed-turn tool evidence is an integrity error. Use
+`codex_interaction_mode: single_step` for the previous version 1 native
+action-selection protocol in which one completed Codex turn submits exactly
+one action. `thread_mode: per_turn` defaults to that compatibility mode and
+cannot use continuous interaction.
+
+Custom Python environment loops can bind a `CodexAgent` to the continuous
+protocol with `enable_continuous_interaction()` after reset and before the
+first decision; pass each next observation to `forward_with_trace`, then call
+`finish_continuous_interaction` with the terminal observation, or
+`abort_continuous_interaction` on failure. The evaluator owns this lifecycle
+automatically. Direct callers that use only the historical `forward()`
+selection interface retain the previous one-step behavior.
+
 The evaluation identity, result JSONL and trajectory metadata distinguish
-native transport versions and explicit provider selections. Historical rows
-without transport metadata represent legacy actions. To resume or reproduce
-them with the original action protocol, explicitly configure `legacy`; its
-historical identity is preserved. The new native default uses the same
-identity as explicitly selecting `native` in earlier versions.
+these protocols and explicit provider selections. To resume a historical
+version 1 native evaluation, explicitly configure `single_step`; its
+historical fingerprint is preserved. Historical rows without transport
+metadata use the original text protocol, selected with
+`codex_action_transport: legacy`. Environment action and realtime replay
+formats are independent of the Codex interaction mode, so old records can
+still be replayed without model calls.
 
 `thread_mode` defaults to `per_agent`. This is recommended because Codex SDK
 turns include Codex-side runtime, system, and tool context in addition to

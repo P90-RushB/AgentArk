@@ -925,6 +925,7 @@ def build_model_runtimes(
             codex_kwargs = {}
             if agent_spec.name == 'codex':
                 codex_kwargs['action_transport'] = codex_metadata.get('codex_action_transport', 'legacy')
+                codex_kwargs['interaction_mode'] = codex_metadata.get('codex_interaction_mode', 'single_step')
             if 'codex_model_provider' in codex_metadata:
                 codex_kwargs['model_provider'] = codex_metadata['codex_model_provider']
             agent = agent_class(
@@ -1506,6 +1507,13 @@ def _run_case_rollout(
     failure_trace: dict = {}
     background = None
     model_turns: list = []
+    # Continuous Codex turns can contain many evaluator decisions. Keep the
+    # environment and every settlement on this owner thread; the Agent adapter
+    # only exchanges a selection and the next observation with its SDK worker.
+    continuous = (model_runtime.get('codex_interaction_mode') == 'continuous'
+                  and not model_runtime.get('replay'))
+    pending_continuous_results: list[dict] = []
+    continuous_terminal_trace: dict = {}
     initial_attempt_index = int(start_attempt_index or (info.get('attempt', {}) or {}).get('index', 1))
     tool_turn_budget = (fast_policy_cfg.get('tool_turn_budget') or rollout_step_budget) if fast_policy_enabled else None
     turn_limit = tool_turn_budget or rollout_step_budget
@@ -1545,6 +1553,16 @@ def _run_case_rollout(
         rollout_success = bool(rollout_info.get('success', False))
         rollout_truncated = bool(rollout_info.get('truncated', False))
         obs = next_obs
+        if continuous:
+            attempt = step_info.get('attempt') or {}
+            pending_continuous_results.append({
+                'reward_by_agent': _to_jsonable(reward or {}),
+                'done': _to_jsonable(done or {}),
+                'attempt': {key: _to_jsonable(attempt[key]) for key in ('index', 'done', 'auto_reset')
+                            if key in attempt},
+                'rollout_success': rollout_success,
+                'rollout_truncated': rollout_truncated,
+            })
         if step_info.get('background_controller', {}).get('control_safe') is False:
             raise RuntimeError('Background control ended without a confirmed action boundary')
         terminal = rollout_success or rollout_truncated or last_decision
@@ -1574,6 +1592,14 @@ def _run_case_rollout(
         return ({'background_model_turns_version': 1, 'model_turn_count': len(model_turns),
                  'model_turns': model_turns} if background is not None else {})
 
+    def continuous_observation(observation):
+        """Attach only settled, player-visible outcome metadata to the next observation."""
+        if not continuous or not pending_continuous_results:
+            return observation
+        return {agent_id: {**value, 'continuous_step_result': {
+            'transitions': list(pending_continuous_results),
+        }} for agent_id, value in observation.items()}
+
     try:
         cancel_commands = getattr(agent, 'cancel_commands', None)
         if callable(cancel_commands):
@@ -1584,6 +1610,9 @@ def _run_case_rollout(
         if background_limits:
             background = PersistentBackground(env, workspace, choices, background_limits)
             resources.callback(background.stop)
+        if continuous:
+            agent.enable_continuous_interaction()
+            resources.callback(agent.abort_continuous_interaction)
         for turn_idx in range(turn_limit):
             if background is not None and background.done():
                 settle(background.stop(), no_foreground_action)
@@ -1609,6 +1638,7 @@ def _run_case_rollout(
                         capability += '\n' + note
                 model_obs = {agent_id: {**value, 'decision_context': capability}
                              for agent_id, value in decision_obs.items()}
+            model_obs = continuous_observation(model_obs)
             request_messages = collect_step_messages(decision_obs)
             raw_request_by_agent = collect_raw_request_messages(agent, model_obs)
             hooks.emit(
@@ -1645,6 +1675,8 @@ def _run_case_rollout(
                 code_act, raw_response_by_agent = forward_agent_with_trace(
                     agent, model_obs, image_assets=model_trace_images,
                 )
+                if continuous and any(not value.get('skip_infer') for value in model_obs.values()):
+                    pending_continuous_results.clear()
             except Exception:
                 # Failed calls have useful audit input/output too. Publish only the
                 # recorded trace, never provider exception text or a guessed action.
@@ -1730,6 +1762,26 @@ def _run_case_rollout(
                 break
         if background is not None and background.active:
             settle(background.stop(), no_foreground_action, last_decision=True)
+        if continuous:
+            if rollout_success:
+                terminal_reason = 'rollout_success'
+            elif rollout_truncated:
+                terminal_reason = 'rollout_truncated'
+            elif _completed_steps_limit is not None:
+                terminal_reason = 'completed_prefix_limit'
+            else:
+                terminal_reason = 'decision_budget_exhausted'
+            terminal_obs = continuous_observation(obs)
+            continuous_terminal_trace = normalize_response_trace(
+                agent.finish_continuous_interaction(terminal_obs, terminal_reason=terminal_reason),
+                image_assets=model_trace_images,
+            )
+            if any(event.get('kind') == 'codex_continuous_terminal_integrity'
+                   for trace in continuous_terminal_trace.values()
+                   for event in trace.get('agent_events', [])):
+                failed_turn = {'turn_index': len(step_records), 'phase': 'codex_terminal_integrity',
+                               'env_action_status': 'not_submitted'}
+                raise RuntimeError('Continuous Codex completed-turn evidence did not match dispatched tool calls')
     except Exception as exc:
         # Attach evidence to the original exception; callers still receive the
         # original type and stop-on-error behavior. No runtime/model retry occurs.
@@ -1744,11 +1796,12 @@ def _run_case_rollout(
             'version': 1, 'complete': False,
             'failed_turn': failed_turn,
             **background_audit(),
+            **({'codex_continuous_terminal_trace': continuous_terminal_trace} if continuous_terminal_trace else {}),
             'steps': [{**step, 'actions': actions, 'partial_step_version': 1}
                       for step, actions in zip(step_records, completed_actions)],
             'turns': len(step_records), 'total_reward': total_reward,
             'model_trace_images': referenced_image_assets(
-                [step_records, model_turns, failed_turn, failure_trace], model_trace_images),
+                [step_records, model_turns, failed_turn, failure_trace, continuous_terminal_trace], model_trace_images),
             'reset_info': _to_jsonable(info or {}),
             'max_attempts': resolved_max_attempts,
             'max_steps_per_attempt': max_steps_per_attempt,
@@ -1765,12 +1818,19 @@ def _run_case_rollout(
         # observations remain in each saved model request and its image assets;
         # never claim these are all raw environment frames for arbitrary agents.
         audited_decisions = model_turns if background is not None else step_records
+        model_request_coverage = all(
+            trace.get('model_requests') for step in audited_decisions
+            for trace in step.get('raw_response_by_agent', {}).values()
+        ) and all(step.get('raw_response_by_agent') for step in audited_decisions)
         partial['observation_coverage'] = {
             'raw_observations': ['initial', 'current'],
-            'completed_model_requests': all(
-                trace.get('model_requests') for step in audited_decisions
-                for trace in step.get('raw_response_by_agent', {}).values())
-                and all(step.get('raw_response_by_agent') for step in audited_decisions),
+            'completed_model_requests': not continuous and model_request_coverage,
+            **({'completed_sdk_observation_boundaries': all(
+                step.get('raw_response_by_agent') and all(
+                    trace.get('skipped') or trace.get('model_requests')
+                    for trace in step['raw_response_by_agent'].values()
+                ) for step in audited_decisions
+            )} if continuous else {}),
             'all_intermediate_raw_observations': False,
         }
         try:
@@ -1809,6 +1869,7 @@ def _run_case_rollout(
         **_realtime_evidence(sub_env, replay_header, record_realtime, fast_event_end, automatic_fast, step_records),
         'turns': len(step_records),
         **background_audit(),
+        **({'codex_continuous_terminal_trace': continuous_terminal_trace} if continuous_terminal_trace else {}),
         'total_reward': total_reward,
         'max_attempts': resolved_max_attempts,
         'max_steps_per_attempt': max_steps_per_attempt,
@@ -1822,7 +1883,8 @@ def _run_case_rollout(
         'rollout_success': rollout_success,
         'rollout_truncated': rollout_truncated,
         'step_records': step_records,
-        **({'model_trace_images': referenced_image_assets([step_records, model_turns], model_trace_images)}
+        **({'model_trace_images': referenced_image_assets(
+            [step_records, model_turns, continuous_terminal_trace], model_trace_images)}
            if model_trace_images else {}),
         'duration_s': round(time.time() - started_at, 4),
         **({'rollout_complete': False, '_completed_actions': completed_actions}
@@ -1995,7 +2057,8 @@ def evaluate_case(
         'loaded_history_attempt_count': rollout.get('loaded_history_attempt_count', 0),
         'trajectory_ref_resolved': _to_jsonable(case.get('trajectory_ref_resolved', None)),
         'turns': rollout['turns'],
-        **{key: rollout[key] for key in ('background_model_turns_version', 'model_turn_count', 'model_turns')
+        **{key: rollout[key] for key in ('background_model_turns_version', 'model_turn_count', 'model_turns',
+                                        'codex_continuous_terminal_trace')
            if key in rollout},
         'max_attempts': rollout['max_attempts'],
         'max_steps_per_attempt': rollout['max_steps_per_attempt'],
@@ -2083,11 +2146,12 @@ def build_error_result(model_runtime: Dict[str, Any], case: Dict[str, Any], erro
             'initial_env_cfg', 'final_env_cfg', 'reset_info', 'max_attempts',
             'max_steps_per_attempt', 'rollout_step_budget', 'start_attempt_index', 'duration_s',
             'realtime_replay', 'background_model_turns_version', 'model_turn_count', 'model_turns',
-            'effective_max_unique_publications')}
+            'effective_max_unique_publications', 'codex_continuous_terminal_trace')}
         result.update({key: deepcopy(partial[key]) for key in (
             'steps', 'turns', 'total_reward', 'reset_info', 'max_attempts',
             'max_steps_per_attempt', 'rollout_step_budget', 'start_attempt_index', 'duration_s')})
-        result.update({key: partial[key] for key in ('background_model_turns_version', 'model_turn_count', 'model_turns')
+        result.update({key: partial[key] for key in ('background_model_turns_version', 'model_turn_count', 'model_turns',
+                                                    'codex_continuous_terminal_trace')
                        if key in partial})
         if 'effective_max_unique_publications' in partial:
             result['fast_policy_eval']['effective_max_unique_publications'] = partial['effective_max_unique_publications']
