@@ -15,7 +15,7 @@ from agent_ark.ark_env.fast_policy import FastPolicyInterrupted
 from agent_ark.ark_env.fast_policy_rules import FastPolicyError, FastPolicyRgbFrame
 from agent_ark.ark_env.realtime import RealtimeWorker
 from agent_ark.ark_env.realtime_replay_v2 import validate_replay_v2
-from agent_ark.ark_env.vision_program import VisionWorkspace
+from agent_ark.ark_env.vision_program import VisionPublicationError, VisionWorkspace
 from test_ark_env_rollout_semantics import make_env
 from test_fast_policy_bridge import FakePlayer, make_ark_env
 
@@ -110,6 +110,71 @@ def test_publication_confines_input_and_rejects_linked_assets(tmp_path):
             write(work, 'x' * 262145)
         with pytest.raises(ValueError):
             VisionWorkspace(root, backend='unknown')
+
+
+def test_publication_limit_retains_previous_policy_ids(tmp_path):
+    with VisionWorkspace(tmp_path) as work:
+        published = [write(work, f'# revision {revision}\ndef on_sample(*args): return "wait"')
+                     for revision in range(128)]
+        assert len({program.policy_id for program in published}) == 128
+        assert work.resolve(published[0].policy_id) is published[0]
+        assert write(work, '# revision 0\ndef on_sample(*args): return "wait"') is published[0]
+        with pytest.raises(VisionPublicationError, match='128 of 128 unique programs'):
+            write(work, '# revision 128\ndef on_sample(*args): return "wait"')
+        assert work.resolve(published[-1].policy_id) is published[-1]
+
+
+def test_publication_custom_limit_and_repeated_asset_byte_quota(tmp_path, monkeypatch):
+    monkeypatch.setattr('agent_ark.ark_env.vision_program._MAX_PROGRAM_BYTES', 80)
+    weights = tmp_path / 'weights.bin'
+    weights.write_bytes(b'W' * 40)
+    (tmp_path / 'same.bin').write_bytes(weights.read_bytes())
+    script = tmp_path / 'policy.py'
+    def publish(work, source, *assets):
+        script.write_text(source, encoding='utf-8')
+        return work.publish('policy.py', list(assets))
+
+    with VisionWorkspace(tmp_path, max_unique_publications=5) as work:
+        original = publish(work, 'x=1', 'weights.bin')
+        with pytest.raises(VisionPublicationError, match=r'43 bytes retained, 43 additional bytes'):
+            publish(work, 'x=2', 'weights.bin')
+        assert work.resolve(original.policy_id).audit() == original.audit()
+        assert work._program_bytes == 43
+
+    with VisionWorkspace(tmp_path, max_unique_publications=3, deduplicate_program_bytes=True) as work:
+        first = publish(work, 'x=1', 'weights.bin')
+        assert first.policy_id == original.policy_id
+        assert first.audit() == original.audit()
+        second = publish(work, 'x=2', 'weights.bin')
+        # Equal bytes are shared; the filename is still part of the immutable identity.
+        third = publish(work, 'x=2', 'same.bin')
+        assert len({first.policy_id, second.policy_id, third.policy_id}) == 3
+        assert first._files[1][1] is second._files[1][1] is third._files[1][1]
+        assert second.audit()['files'][1]['path'] == 'weights.bin'
+        assert third.audit()['files'][1]['path'] == 'same.bin'
+        assert work._program_bytes == 46
+        with pytest.raises(VisionPublicationError, match='3 of 3 unique programs'):
+            publish(work, 'x=3', 'weights.bin')
+        assert publish(work, 'x=1', 'weights.bin') is first
+
+    with VisionWorkspace(tmp_path, max_unique_publications=5, deduplicate_program_bytes=True) as work:
+        first = publish(work, 'x=1', 'weights.bin')
+        weights.write_bytes(b'Z' * 40)
+        with pytest.raises(VisionPublicationError, match=r'43 bytes retained, 43 additional bytes'):
+            publish(work, 'x=2', 'weights.bin')
+        assert work._program_bytes == 43
+        assert work.resolve(first.policy_id)._files[1][1] == b'W' * 40
+        # The single-publication limit is still applied, before content deduplication.
+        weights.write_bytes(b'W' * 40)
+        with pytest.raises(ValueError, match='publication quota'):
+            publish(work, 'x=2', 'weights.bin', 'same.bin')
+        assert work._program_bytes == 43
+
+
+@pytest.mark.parametrize('limit', [0, -1, True, 'auto', '128', 1.5])
+def test_workspace_requires_resolved_positive_publication_limit(tmp_path, limit):
+    with pytest.raises(ValueError, match='positive max_unique_publications'):
+        VisionWorkspace(tmp_path, max_unique_publications=limit)
 
 
 @pytest.mark.parametrize('body,code', [
@@ -385,6 +450,25 @@ def test_publication_capture_and_invalid_id_do_not_invent_actions(rig):
     with Image.open(work.root / records[-1]['file']) as frame:
         assert frame.getpixel((0, 0)) == (200, 0, 0)
     assert env._attempt_step == 0 and rig.player.commands == []
+
+
+def test_publication_quota_error_is_a_replayable_zero_action_receipt(rig):
+    env, work = rig.env, rig.work
+    work.max_unique_publications = 1
+    rig.owner.configure_recording_v2(True)
+    env.sub_env.reset()
+    first = write(work, _DYNAMIC)
+    (work.root / 'policy.py').write_text('def on_sample(*args): return "wait"', encoding='utf-8')
+    _, _, _, failed = env.publish_policy(workspace=work, entrypoint='policy.py', info=_INFO)
+    notice = failed['publish_policy']
+    assert notice['status'] == 'invalid_program'
+    assert '1 of 1 unique programs' in notice['runtime_error']
+    assert failed['fast_policy']['runtime_error'] == notice['runtime_error']
+    assert work.resolve(first.policy_id) is first
+    assert env._attempt_step == 0 and not rig.player.commands
+    events = validate_replay_v2(rig.owner.export_replay_v2(rig.owner.replay_v2_checkpoint()))
+    assert events[-1]['fast_policy']['runtime_error'] == notice['runtime_error']
+    assert events[-1]['sent_actions'] == {}
 
 
 def test_single_trigger_cannot_substitute_a_different_action(rig):

@@ -33,7 +33,8 @@ from .background_control import PersistentBackground
 from .fast_policy import (START_BACKGROUND, build_application_choices, case_with_transport,
                           eval_fast_policy_options, eval_task_resume_name,
                           fast_policy_scope_context, program_step_audit, realtime_replay_request,
-                          step_fast_policy, task_fast_policy_options, vision_workspace)
+                          resolve_vision_publication_limit, step_fast_policy, task_fast_policy_options,
+                          vision_publication_budget_basis, vision_workspace)
 from .model_trace import capture_image_reference, referenced_image_assets
 from .evaluation_identity import (
     CODEX_ACTION_METADATA_KEYS, build_evaluation_identity, codex_action_metadata,
@@ -608,9 +609,13 @@ def _selected_task_fast_policy_options(
         _, task_config = manager._find_prefab_task_config(task_name)
 
     task_eval = task_config.get('eval') if isinstance(task_config, dict) else None
-    if not isinstance(task_eval, dict) or 'fast_policy' not in task_eval:
+    has_task_default = isinstance(task_eval, dict) and 'fast_policy' in task_eval
+    if not has_task_default:
         # Tasks without a declaration keep their existing options and identity.
-        return eval_fast_policy_options(eval_cfg, env_cfg)
+        options = eval_fast_policy_options(eval_cfg, env_cfg)
+        program = options.get('fast_policy_eval', {}).get('vision_program', {})
+        if program.get('max_unique_publications') != 'auto':
+            return options
 
     active = manager._read_base_env_config()
     runtime = manager._read_clean_base_env_config(active)
@@ -621,7 +626,13 @@ def _selected_task_fast_policy_options(
     if isinstance(overrides, dict):
         runtime = manager._apply_env_config_overrides(runtime, overrides)
 
-    return task_fast_policy_options(eval_cfg, task_eval, runtime, task_name=task_name)
+    if has_task_default:
+        options = task_fast_policy_options(eval_cfg, task_eval, runtime, task_name=task_name)
+    program = options.get('fast_policy_eval', {}).get('vision_program', {})
+    if program.get('max_unique_publications') == 'auto':
+        options['fast_policy_eval']['publication_budget_basis'] = vision_publication_budget_basis(
+            runtime, env_cfg, resolved=True)
+    return options
 
 
 def build_eval_cases(env_cfg: Dict[str, Any], eval_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -1500,6 +1511,8 @@ def _run_case_rollout(
     turn_limit = tool_turn_budget or rollout_step_budget
     if _completed_steps_limit is not None:
         turn_limit = min(turn_limit, _completed_steps_limit)
+    publication_audit = ({'effective_max_unique_publications': resolve_vision_publication_limit(program, turn_limit)}
+                         if program and 'max_unique_publications' in program else {})
     resources = ExitStack()
     no_foreground_action = {str(unity_id): {'action': None, 'assistant': None}}
 
@@ -1566,7 +1579,7 @@ def _run_case_rollout(
         if callable(cancel_commands):
             resources.callback(cancel_commands)
         workspace = resources.enter_context(vision_workspace(
-            agent, program, python_files=case.get('_vision_python_files'),
+            agent, program, python_files=case.get('_vision_python_files'), model_turn_budget=turn_limit,
         )) if program else None
         if background_limits:
             background = PersistentBackground(env, workspace, choices, background_limits)
@@ -1741,6 +1754,7 @@ def _run_case_rollout(
             'max_steps_per_attempt': max_steps_per_attempt,
             'rollout_step_budget': rollout_step_budget,
             'start_attempt_index': initial_attempt_index,
+            **publication_audit,
             **replay_evidence,
             'initial_env_cfg': _to_jsonable(initial_env_cfg),
             'final_env_cfg': _to_jsonable(getattr(env, '_selected_env_cfg', None) or initial_env_cfg),
@@ -1803,6 +1817,7 @@ def _run_case_rollout(
         **({'fast_policy_eval': {
             **fast_policy_cfg, 'enabled': fast_policy_enabled, 'effective_tool_turn_budget': tool_turn_budget,
             'tool_turn_budget_exhausted': fast_policy_enabled and rollout_budget_exhausted,
+            **publication_audit,
         }} if isinstance(fast_policy_cfg, dict) else {}),
         'rollout_success': rollout_success,
         'rollout_truncated': rollout_truncated,
@@ -2067,12 +2082,15 @@ def build_error_result(model_runtime: Dict[str, Any], case: Dict[str, Any], erro
             'steps', 'turns', 'total_reward', 'model_trace_images', 'agent_failure_trace',
             'initial_env_cfg', 'final_env_cfg', 'reset_info', 'max_attempts',
             'max_steps_per_attempt', 'rollout_step_budget', 'start_attempt_index', 'duration_s',
-            'realtime_replay', 'background_model_turns_version', 'model_turn_count', 'model_turns')}
+            'realtime_replay', 'background_model_turns_version', 'model_turn_count', 'model_turns',
+            'effective_max_unique_publications')}
         result.update({key: deepcopy(partial[key]) for key in (
             'steps', 'turns', 'total_reward', 'reset_info', 'max_attempts',
             'max_steps_per_attempt', 'rollout_step_budget', 'start_attempt_index', 'duration_s')})
         result.update({key: partial[key] for key in ('background_model_turns_version', 'model_turn_count', 'model_turns')
                        if key in partial})
+        if 'effective_max_unique_publications' in partial:
+            result['fast_policy_eval']['effective_max_unique_publications'] = partial['effective_max_unique_publications']
         result.update(rollout_complete=False, partial_rollout=snapshot)
         if 'realtime_replay' in partial:
             result['realtime_replay'] = deepcopy(partial['realtime_replay'])

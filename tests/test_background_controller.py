@@ -563,6 +563,34 @@ def test_active_runner_settles_confirmed_actions_on_model_failure_or_budget(plan
     assert _END_ATTEMPT not in _actions(rig.player)
 
 
+def test_quota_failure_reports_reason_without_interrupting_background_policy(planner_rig):
+    rig = planner_rig
+
+    class TryOverQuota(_ScriptedPlanner):
+        def respond(self, obs):
+            if self.turn == 3:
+                self.wait_for_progress()
+                self.previous_commands = len(self.player.commands)
+                (self.directory / 'over_limit.py').write_text(_REPLACEMENT, encoding='utf-8')
+                return _choice('publish_policy', entrypoint='over_limit.py')
+            assert self.turn == 4
+            assert '1 of 1 unique programs' in obs[1]['decision_context']
+            assert 'still running' in obs[1]['decision_context']
+            _wait_for(lambda: len(self.player.commands) > self.previous_commands)
+            return _choice('stop_background_controller')
+
+    model, case = _planner_inputs(TryOverQuota(rig), 4)
+    case['fast_policy_eval']['vision_program']['max_unique_publications'] = 1
+    result = evaluate_case(rig.env, model, case)
+    failure = result['model_turns'][2]
+    assert failure['background_status'] == 'invalid_program'
+    assert '1 of 1 unique programs' in failure['runtime_error']
+    assert 'over_limit.py' not in rig.published
+    assert result['steps'][-1]['info']['controller']['policy_id'] == rig.published['policy.py']
+    assert result['steps'][-1]['info']['controller']['sent'] >= 2
+    assert fast_replay_cut_counts(result) == (1, 1, len(result['steps'][-1]['info']['controller']['steps']))
+
+
 def test_natural_terminal_discards_model_response_based_on_old_attempt(planner_rig):
     rig = planner_rig
     rig.player.end_on_complete = True

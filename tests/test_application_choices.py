@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,7 +17,8 @@ from agent_ark.agent.simple_agent.agent import SimpleAgent
 from agent_ark.agent.simple_agent.encoding import encode_png
 from agent_ark.agent.simple_agent.types import ModelCompletion, ToolCall
 from agent_ark.ark_eval.fast_policy import (
-    build_application_choices, eval_fast_policy_options, eval_task_resume_name, step_fast_policy, vision_workspace,
+    build_application_choices, case_with_transport, eval_fast_policy_options, eval_task_resume_name,
+    resolve_vision_publication_limit, step_fast_policy, vision_publication_budget_basis, vision_workspace,
 )
 from agent_ark.ark_eval.run_api_agent import build_model_runtimes, evaluate_case, forward_agent_with_trace
 from agent_ark.ark_eval.trajectory_io import build_eval_trajectory_record
@@ -562,6 +564,63 @@ def test_program_resume_keys_and_legacy_defaults():
     assert len(keys) == 5
 
 
+@pytest.mark.parametrize('limit', [0, -2, False, True, 1.5, None, '128', 'AUTO'])
+def test_program_publication_limit_requires_positive_integer_or_auto(limit):
+    with pytest.raises(ValueError, match='max_unique_publications'):
+        options({**EVALUATION, 'vision_program': dict(EVALUATION['vision_program'], max_unique_publications=limit)})
+
+
+def test_new_publication_profile_and_old_resume_identity():
+    current = options()
+    profile = current['fast_policy_eval']
+    assert profile['vision_program']['max_unique_publications'] == 128
+    previous_program = {key: value for key, value in profile['vision_program'].items()
+                        if key != 'max_unique_publications'}
+    previous = {'fast_policy_eval': dict(profile, vision_program=previous_program)}
+    historical_key = eval_task_resume_name('Game', previous)
+    assert historical_key != eval_task_resume_name('Game', current)
+    assert 'max_unique_publications' not in previous_program
+    assert case_with_transport(previous, {'replay': True}) == previous
+    assert case_with_transport(previous, {})['fast_policy_eval'] == profile
+
+    def profile_for(limit):
+        return options({**EVALUATION, 'vision_program': dict(EVALUATION['vision_program'], max_unique_publications=limit)})
+
+    explicit = profile_for(128)
+    assert eval_task_resume_name('Game', explicit) == eval_task_resume_name('Game', current)
+    assert eval_task_resume_name('Game', profile_for(5)) != historical_key
+    automatic = profile_for('auto')
+    automatic_case = dict(automatic, task_name='Game', max_attempts=30)
+    key = eval_task_resume_name('Game', automatic_case)
+    assert key != eval_task_resume_name('Game', dict(automatic_case, max_attempts=5))
+    live_profile = case_with_transport(automatic_case, {})['fast_policy_eval']
+    result = {'fast_policy_eval': dict(live_profile, effective_max_unique_publications=12600)}
+    assert eval_task_resume_name('Game', result) == key
+    assert resolve_vision_publication_limit(live_profile['vision_program'], 12600) == 12600
+    assert resolve_vision_publication_limit(explicit['fast_policy_eval']['vision_program'], 10) == 128
+    def instructions(case):
+        choices = build_application_choices(MANIFEST, case['fast_policy_eval']['vision_program'])
+        return next(choice.instructions for choice in choices if choice.spec.name == 'publish_policy')
+    assert instructions(previous) == instructions(current)
+    assert 'allows 5 unique program versions' in instructions(profile_for(5))
+    assert 'model decision budget' in instructions(automatic)
+    with pytest.raises(ValueError, match='positive case model decision budget'):
+        resolve_vision_publication_limit(live_profile['vision_program'], None)
+
+
+def test_auto_publication_budget_basis_mirrors_attempt_alias_precedence():
+    runtime = {'max_steps_per_attempt': '7', 'env_wrapper_cfg': {'ark_env': {'max_attempts': 3}}}
+    assert vision_publication_budget_basis(runtime, resolved=True) == {
+        'max_attempts': 3, 'max_steps_per_attempt': 7,
+    }
+    runtime['rollout_max_attempts'] = 4
+    assert vision_publication_budget_basis(runtime)['max_attempts'] == 4
+    runtime['max_attempts'] = -2
+    assert vision_publication_budget_basis(runtime)['max_attempts'] == 1
+    assert vision_publication_budget_basis(runtime, {'rollout_max_attempts': 5})['max_attempts'] == 5
+    assert vision_publication_budget_basis({'max_steps_per_attempt': 7}, resolved=True)['max_attempts'] == 1
+
+
 @pytest.mark.parametrize("invalid", [
     {"fast_policy": False}, {"execution_profile": "unknown"}, {"vision_program": True},
     {"vision_program": {"enabled": True, "mode": "unsafe"}},
@@ -784,6 +843,79 @@ class ProgramEnv:
     def step(self, payload, info):
         assert "action_selection" not in payload[1] and info["observation_seq"] == 13
         return self.transition(4, "done", .5, 3)
+
+
+@pytest.mark.parametrize('decision_budget,expected', [(None, 140), (150, 150)])
+def test_runner_auto_publication_limit_survives_attempt_reset(decision_budget, expected):
+    class Env(ProgramEnv):
+        max_attempts = 2
+        max_steps_per_attempt = 70
+
+        def reset(self, **kwargs):
+            self.attempt = 1
+            self.sequence = 10
+            self.ids = []
+            return OBS, {'attempt': {'index': 1}, 'sub_env': {'reset': {'realtime': self.meta(self.sequence)}}}
+
+        def transition(self, *, done=False, **extra):
+            self.sequence += 1
+            final = done and self.attempt == self.max_attempts
+            info = {'attempt': {'index': self.attempt, 'done': done, 'auto_reset': done and not final},
+                    'rollout': {'success': final}, 'sub_env': {'step': {'realtime': self.meta(self.sequence)}},
+                    **extra}
+            if done and not final:
+                self.attempt += 1
+                info['sub_env']['reset'] = {'realtime': self.meta(self.sequence)}
+            return OBS, {}, {'__all__': final}, info
+
+        def publish_policy(self, workspace, entrypoint, assets, info):
+            assert workspace.max_unique_publications == expected
+            if self.ids:
+                assert workspace.resolve(self.ids[0]).policy_id == self.ids[0]
+            program = workspace.publish(entrypoint, assets)
+            self.ids.append(program.policy_id)
+            return self.transition(fast_policy={'logical_actions_delta': 0},
+                                   publish_policy={'status': 'published', 'policy_id': program.policy_id})
+
+        def step(self, payload, info):
+            assert 'EndAttempt' in payload[1]['action']
+            assert len(self.ids) == 65 * self.attempt
+            return self.transition(done=True)
+
+    class Planner:
+        def reset(self):
+            self.turn = 0
+
+        def enable_application_choices(self, choices):
+            assert 'publish_policy' in {choice.spec.name for choice in choices}
+
+        @contextmanager
+        def application_workspace(self, directory, **_):
+            self.root = Path(directory)
+            yield
+
+        def forward_with_details(self, obs):
+            self.turn += 1
+            if self.turn in (66, 132):
+                return {1: {'action': '<tool_call>{"name":"EndAttempt","arguments":{}}</tool_call>'}}
+            (self.root / 'policy.py').write_text(f'x={self.turn}', encoding='utf-8')
+            return {1: {'action': None, 'action_selection': {'name': 'publish_policy',
+                                                           'arguments': {'entrypoint': 'policy.py'}}}}
+
+    evaluation = {**EVALUATION, 'vision_program': dict(EVALUATION['vision_program'], max_unique_publications='auto')}
+    if decision_budget is not None:
+        evaluation['fast_policy_tool_turn_budget'] = decision_budget
+    case = dict(case_id='auto-publications', task_name='Game', group_seed=1, max_attempts=2, **options(evaluation))
+    model = dict(agent=Planner(), name='scripted', model='scripted', provider=None, base_url=None, api_key_env=None,
+                 agent_type='simple')
+    env = Env()
+    result = evaluate_case(env, model, case)
+    assert result['rollout_success'] and result['turns'] == 132
+    assert len(set(env.ids)) == 130
+    assert result['fast_policy_eval']['vision_program']['max_unique_publications'] == 'auto'
+    assert result['fast_policy_eval']['effective_max_unique_publications'] == expected
+    assert result['fast_policy_eval']['effective_tool_turn_budget'] == expected
+    assert eval_task_resume_name('Game', result) == eval_task_resume_name('Game', case)
 
 
 def test_simple_codex_standard_runner_shares_only_the_case_command_directory(approved_files, tmp_path):

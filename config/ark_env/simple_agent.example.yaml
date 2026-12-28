@@ -34,6 +34,7 @@ eval:
   # vision_program:
   #   enabled: true
   #   mode: controller
+  #   max_unique_publications: 128  # case-wide default; auto follows model decision budget
   #   python_executable: "${AGENTARK_COMMAND_PYTHON}"
   # Record a failed case and continue the batch after recovery is exhausted.
   stop_on_error: false

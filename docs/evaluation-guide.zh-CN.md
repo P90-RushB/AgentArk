@@ -944,13 +944,23 @@ replay:
 
 声明了 `eval.fast_policy` 的任务也可在 `task_config.yaml` 中用
 `eval.vision_program` 设置可移植的视觉程序默认配置（`enabled`、`mode`、
-`max_sim_seconds`、`max_actions_per_delegation`、`exercise_program` 和
-`background_controller`）。适用的纯视觉 v2 case
+`max_sim_seconds`、`max_actions_per_delegation`、`exercise_program`、
+`background_controller` 和 `max_unique_publications`）。适用的纯视觉 v2 case
 继承这些字段，评测 YAML 中的显式设置逐字段覆盖任务默认值。必须由评测 YAML
 通过 `eval.execution_profile: local_experimental` 授权本地程序执行，任务配置
 不能提供该授权或解释器路径。设置 `eval.vision_program.enabled: false` 可使用
 受限规则快策略。关闭快策略或选择结构化输入也会关闭继承的视觉程序；显式启用
 与实际环境配置不兼容的视觉程序仍会报错。
+
+`eval.vision_program.max_unique_publications` 接受正整数（默认 `128`）或 `auto`。
+它限制整个评测 case 内不同 `policy_id` 的数量，所有 attempts 共用该名额。旧版本仍可继续
+使用，重复发布相同文件路径、内容和解释器标识时复用原 ID。设为 `auto` 时，上限采用实际生效的整场模型决策预算，
+优先使用评测 YAML 的 `eval.fast_policy_tool_turn_budget`，未指定时为实际生效的
+`max_attempts * max_steps_per_attempt`。每次发布请求都占一次模型决策，因此 `auto` 不再增加
+固定的版本数量限制。两种模式的单次发布上限均为 256 KiB 入口脚本、32 个附件和
+256 MiB 总内容。`auto` 对相同文件内容去重，累计上限为 256 MiB，整数模式仍按每个
+不同策略的完整快照累计。
+已有实时回放 v2 的记录继续使用原动作时序和回执，无需重新发布脚本。
 
 `mode: controller` 下，`exercise_program: true` 要求模型采图、编写并测试 Python
 控制器，发布后用它连续选择动作。评测 YAML 中设为 `false` 时，模型自行决定是否

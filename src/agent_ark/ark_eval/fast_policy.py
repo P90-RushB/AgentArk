@@ -94,6 +94,52 @@ def _background_options(cfg: dict, mode: str) -> dict | None:
     return limits
 
 
+def _publication_limit(cfg: dict) -> int | str:
+    from agent_ark.ark_env.vision_program import DEFAULT_MAX_UNIQUE_PUBLICATIONS
+
+    limit = cfg.get('max_unique_publications', DEFAULT_MAX_UNIQUE_PUBLICATIONS)
+    if limit != 'auto' and (type(limit) is not int or limit < 1):
+        raise ValueError('vision_program.max_unique_publications must be a positive integer or auto')
+    return limit
+
+
+def resolve_vision_publication_limit(program: dict, model_turn_budget: int | None) -> int:
+    limit = _publication_limit(program)
+    if limit == 'auto':
+        if type(model_turn_budget) is not int or model_turn_budget < 1:
+            raise ValueError('auto vision publication limits require a positive case model decision budget')
+        return model_turn_budget
+    return limit
+
+
+def vision_publication_budget_basis(runtime: dict, runner: dict | None = None, *, resolved=False) -> dict:
+    """The known task/runner budgets at planning time, without starting the environment."""
+    runner = runner or {}
+    wrapper = runtime.get('env_wrapper_cfg')
+    wrapper = wrapper if isinstance(wrapper, dict) else {}
+    ark = wrapper.get('ark_env')
+    ark = ark if isinstance(ark, dict) else {}
+    # Match ArkEnv's attempt-resolution order. Raw overrides alone may not
+    # contain the selected task's default, so only infer 1 from a full runtime.
+    requested_attempts = next((value for value in (runner.get('max_attempts'), runner.get('rollout_max_attempts'),
+                                                    runtime.get('max_attempts'), runtime.get('rollout_max_attempts'),
+                                                    wrapper.get('max_attempts'), ark.get('max_attempts'))
+                               if value is not None), 1 if resolved else None)
+    basis = {}
+    if requested_attempts is not None:
+        try:
+            basis['max_attempts'] = max(1, int(requested_attempts))
+        except (TypeError, ValueError, OverflowError):
+            basis['max_attempts'] = 1
+    try:
+        steps = int(runtime.get('max_steps_per_attempt'))
+    except (TypeError, ValueError, OverflowError):
+        steps = 0
+    if steps > 0:
+        basis['max_steps_per_attempt'] = steps
+    return basis
+
+
 def _program_options(eval_cfg: dict, *, task_exercise: bool = False) -> dict | None:
     cfg = eval_cfg.get('vision_program', {})
     if type(cfg) is not dict or type(cfg.get('enabled', False)) is not bool:
@@ -105,7 +151,7 @@ def _program_options(eval_cfg: dict, *, task_exercise: bool = False) -> dict | N
     if not eval_cfg.get('fast_policy') or eval_cfg.get('execution_profile') != 'local_experimental':
         raise ValueError('vision_program requires fast_policy=true and execution_profile=local_experimental')
     if set(cfg) - {'enabled', 'mode', 'max_sim_seconds', 'max_actions_per_delegation', 'exercise_program',
-                   'python_environment', 'python_executable', 'background_controller'}:
+                   'python_environment', 'python_executable', 'background_controller', 'max_unique_publications'}:
         raise ValueError('Unexpected eval.vision_program option')
     if 'python_environment' in cfg and 'python_executable' in cfg:
         raise ValueError('Choose either vision_program.python_executable or vision_program.python_environment')
@@ -119,7 +165,8 @@ def _program_options(eval_cfg: dict, *, task_exercise: bool = False) -> dict | N
     if type(actions) is not int or not 1 <= actions <= (32 if mode == 'controller' else 1):
         raise ValueError('vision_program.max_actions_per_delegation must be 1 for trigger or 1..32 for controller')
     program = {'version': 1, 'execution_profile': 'local_experimental', 'mode': mode,
-               'max_sim_ms': int(seconds * 1000), 'max_actions': actions}
+               'max_sim_ms': int(seconds * 1000), 'max_actions': actions,
+               'max_unique_publications': _publication_limit(cfg)}
     if background is not None:
         program['background_controller'] = background
         program['background_model_turns_version'] = 1
@@ -163,6 +210,8 @@ def eval_fast_policy_options(eval_cfg: dict, env_cfg: dict | None = None, *, tas
         if options.get('version') != 2:
             raise ValueError('vision_program requires explicit vision_only and fast_policy_version=2')
         options['vision_program'] = program
+        if program.get('max_unique_publications') == 'auto':
+            options['publication_budget_basis'] = vision_publication_budget_basis(overrides, env_cfg)
     if isinstance(params, dict) and params.get('vision_controller') is True:
         options['vision_controller'] = True
     case = {'fast_policy_eval': options}
@@ -207,12 +256,14 @@ def task_fast_policy_options(eval_cfg: dict, task_eval: dict, runtime: dict, *, 
         if type(task_program) is not dict or type(task_program.get('enabled', False)) is not bool:
             raise ValueError(f'Task {task_name!r}: eval.vision_program requires a mapping with a boolean enabled field')
         if set(task_program) - {'enabled', 'mode', 'max_sim_seconds', 'max_actions_per_delegation',
-                                'exercise_program', 'background_controller'}:
+                                'exercise_program', 'background_controller', 'max_unique_publications'}:
             raise ValueError(
                 f'Task {task_name!r}: eval.vision_program may only declare portable program defaults; '
                 'set Python environments and execution permissions in the evaluation YAML'
             )
         task_exercise = _program_exercise(task_program)
+        if 'max_unique_publications' in task_program:
+            _publication_limit(task_program)
         operator_program = eval_cfg.get('vision_program', {})
         if type(operator_program) is not dict:
             raise ValueError('eval.vision_program requires a mapping with a boolean enabled field')
@@ -255,12 +306,21 @@ def case_with_transport(case: dict, model: dict) -> dict:
     """Version live requests only. Historical records retain their original transport."""
     options = case.get('fast_policy_eval')
     program = options.get('vision_program') if isinstance(options, dict) else None
-    if isinstance(program, dict) and program.get('python_environment'):
+    if not isinstance(program, dict):
+        return case
+    if 'max_unique_publications' not in program and not model.get('replay'):
+        program = dict(program, max_unique_publications=_publication_limit(program))
+        options = dict(options, vision_program=program)
+    if program.get('max_unique_publications') == 'auto' and 'publication_attempt_request' not in options:
+        options = dict(options, publication_attempt_request=realtime_replay_request(case))
+    if program.get('python_environment'):
         from .evaluation_identity import resolved_agent_name
         if resolved_agent_name(model) == 'codex':
             from agent_ark.agent.codex_agent import CodexAgent
             program = dict(program, codex_transport_version=CodexAgent.PYTHON_WORKSPACE_TRANSPORT_VERSION)
-            return dict(case, fast_policy_eval=dict(options, vision_program=program))
+            options = dict(options, vision_program=program)
+    if options is not case['fast_policy_eval']:
+        return dict(case, fast_policy_eval=options)
     return case
 
 
@@ -272,8 +332,18 @@ def eval_task_resume_name(task_name: str, case_or_result: dict) -> str:
         name = json.dumps([name, 'vision_only', options.get('version'), options.get('transport_interval_seconds')],
                           separators=(',', ':'))
     if isinstance(options, dict) and 'vision_program' in options:
-        name = json.dumps([name, 'vision_program', options['vision_program']], sort_keys=True,
+        program = options['vision_program']
+        name = json.dumps([name, 'vision_program', program], sort_keys=True,
                           separators=(',', ':'))
+        if isinstance(program, dict) and program.get('max_unique_publications') == 'auto':
+            request = options.get('publication_attempt_request')
+            if not isinstance(request, dict):
+                request = realtime_replay_request(case_or_result) if 'task_name' in case_or_result else {}
+            basis = options.get('publication_budget_basis', {})
+            if basis or request:
+                name = json.dumps([name, 'publication_budget_basis', basis,
+                                   'publication_attempt_request', request], sort_keys=True,
+                                  separators=(',', ':'))
     if isinstance(options, dict) and options.get('vision_controller') is True:
         name = json.dumps([name, 'vision_controller', True], separators=(',', ':'))
     replay = case_or_result.get('realtime_replay')
@@ -553,6 +623,18 @@ def build_application_choices(manifest: dict, program: dict | None) -> tuple[App
         'the objective is complete or safe operation requires a handoff.'
         if background else ''
     )
+    publication_instructions = ''
+    from agent_ark.ark_env.vision_program import DEFAULT_MAX_UNIQUE_PUBLICATIONS
+    publication_limit = program.get('max_unique_publications')
+    if publication_limit not in (None, DEFAULT_MAX_UNIQUE_PUBLICATIONS):
+        if publication_limit == 'auto':
+            publication_instructions = (
+                ' The unique program limit matches this case\'s model decision budget. '
+                'The cumulative byte quota counts identical file content only once.'
+            )
+        else:
+            publication_instructions = f' This case allows {publication_limit} unique program versions.'
+        publication_instructions += ' Republishing identical paths, contents and Python runtime returns the previous policy ID.'
     declare('capture_frames', 'Collect authorized RGB frames without dispatching an action.',
             'Select one current camera. Frames and an index with file, seq and time_s are saved under '
             'your workspace. Inspect the PNGs and index to design or test your program. The simulation '
@@ -566,7 +648,7 @@ def build_application_choices(manifest: dict, program: dict | None) -> tuple[App
             'published files accompany the program. The worker starts once per delegation (5 s startup, '
             '120 ms per sample). Return "wait" to keep observing or "finish" to stop. For a fixed action '
             'return "trigger" to dispatch it. Files and policy IDs persist across attempts in this case.'
-            + background_instructions,
+            + publication_instructions + background_instructions,
             publication, ['entrypoint'], publish)
     if program['mode'] == 'controller':
         objective = (
@@ -640,7 +722,7 @@ def build_application_choices(manifest: dict, program: dict | None) -> tuple[App
 
 
 @contextmanager
-def vision_workspace(agent: Any, program: dict, *, python_files=None):
+def vision_workspace(agent: Any, program: dict, *, python_files=None, model_turn_budget=None):
     """One shell and publication registry per live, single-seat case, including all its attempts."""
     from agent_ark.ark_env.vision_program import VisionWorkspace, probe_python_executable
 
@@ -648,7 +730,8 @@ def vision_workspace(agent: Any, program: dict, *, python_files=None):
     with TemporaryDirectory(prefix='agentark-program-', dir=parent) as directory:
         root = Path(directory)
         options = {}
-        worker_options = {}
+        worker_options = dict(max_unique_publications=resolve_vision_publication_limit(program, model_turn_budget),
+                              deduplicate_program_bytes=program.get('max_unique_publications') == 'auto')
         if 'python_environment' in program:
             if _python_environment(python_files, root=root) != program['python_environment']:
                 raise ValueError('Approved Python inputs changed since case preparation')

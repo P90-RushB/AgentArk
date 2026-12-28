@@ -1285,12 +1285,12 @@ class ArkEnv(object):
     def publish_policy(self, *, workspace, entrypoint, assets=(), python_executable=None, info=None):
         """Snapshot workspace files for this rollout and deliver the current observation."""
         from .vision_controller import VisionDelegation
-        from .vision_program import VisionRuntimeError
+        from .vision_program import VisionPublicationError, VisionRuntimeError
         session = VisionDelegation(self, 'publish_policy', workspace=workspace)
         try:
             program = workspace.publish(entrypoint, assets, python_executable=python_executable)
             session.notice = dict(status='published', policy_id=program.policy_id)
-        except VisionRuntimeError as exc:
+        except (VisionRuntimeError, VisionPublicationError) as exc:
             session.notice = dict(status='invalid_program', runtime_error=str(exc))
         except ValueError:
             session.notice = dict(status='invalid_program')

@@ -26,7 +26,7 @@ from .fast_policy_rules import (
 )
 
 _MAX_ENTRY = 256 * 1024
-_MAX_PUBLICATIONS = 32
+DEFAULT_MAX_UNIQUE_PUBLICATIONS = 128
 _MAX_ASSETS = 32
 _MAX_PROGRAM_BYTES = 256 * 1024 * 1024
 _MAX_CAPTURE_BYTES = 512 * 1024 * 1024
@@ -34,6 +34,10 @@ _MAX_CAPTURE_BYTES = 512 * 1024 * 1024
 
 class VisionRuntimeError(ValueError):
     """A bounded, public diagnostic. Never include paths or child output."""
+
+
+class VisionPublicationError(ValueError):
+    """A public publication-quota diagnostic, without paths or source content."""
 
 
 @dataclass(frozen=True)
@@ -107,7 +111,8 @@ def _read_asset(root, name, budget):
     path = _workspace_path(root, name)
     before = _regular(path)
     if before.st_size > budget:
-        raise ValueError('Program exceeds the publication quota.')
+        raise VisionPublicationError('Program exceeds the publication quota: '
+                                     f'{before.st_size} requested bytes, {budget} bytes available in the snapshot.')
     with path.open('rb') as stream:
         if not os.path.samestat(before, os.fstat(stream.fileno())):
             raise ValueError('Program file changed.')
@@ -214,9 +219,12 @@ class VisionWorkspace:
     """Pair a per-seat shell directory with private, content-addressed policy snapshots."""
 
     def __init__(self, root, *, backend='local_experimental', python_executable=None, base_executables=(),
-                 python_fingerprint=None):
+                 python_fingerprint=None, max_unique_publications=DEFAULT_MAX_UNIQUE_PUBLICATIONS,
+                 deduplicate_program_bytes=False):
         if backend != 'local_experimental':
             raise ValueError('Unsupported vision program backend.')
+        if type(max_unique_publications) is not int or max_unique_publications < 1:
+            raise ValueError('Expected a positive max_unique_publications.')
         executable = Path(python_executable or sys.executable)
         if not executable.is_absolute() or not executable.is_file():
             raise ValueError('Supply an absolute, operator-approved Python executable.')
@@ -234,6 +242,8 @@ class VisionWorkspace:
                 raise ValueError('Approve only Python bases outside the case workspace.')
             self._bases[base] = (actual, _sha256(actual))
         self._registry = {}
+        self.max_unique_publications = max_unique_publications
+        self._blobs = {} if deduplicate_program_bytes else None
         self._program_bytes = self._frame_bytes = 0
         self._frame_root = None
         self._index = None
@@ -251,6 +261,8 @@ class VisionWorkspace:
         with self._lock:
             self._closed = True
             self._registry.clear()
+            if self._blobs is not None:
+                self._blobs.clear()
             if self._index is not None:
                 self._index.close()
             workers = list(self._workers)
@@ -277,7 +289,8 @@ class VisionWorkspace:
                 raise ValueError('The entrypoint is empty.')
         except (OSError, UnicodeError):
             raise ValueError('Cannot read the requested workspace files.') from None
-        manifest = [(name, hashlib.sha256(data).hexdigest()) for name, data in snapshot]
+        file_manifest = [(name, hashlib.sha256(data).hexdigest()) for name, data in snapshot]
+        manifest = file_manifest
         runtime = None
         if python_executable is not None:
             runtime = _bind_runtime(self.root, python_executable, self._bases)
@@ -297,8 +310,28 @@ class VisionWorkspace:
             if self._closed:
                 raise ValueError('The vision workspace is closed.')
             if policy_id not in self._registry:
-                if len(self._registry) >= _MAX_PUBLICATIONS or self._program_bytes + size > _MAX_PROGRAM_BYTES:
-                    raise ValueError('Publication budget exhausted.')
+                if len(self._registry) >= self.max_unique_publications:
+                    raise VisionPublicationError(
+                        f'Publication budget exhausted: {len(self._registry)} of '
+                        f'{self.max_unique_publications} unique programs. Reuse a previously published policy ID.')
+                new_blobs = {}
+                if self._blobs is not None:
+                    shared = []
+                    for (name, data), (_, digest) in zip(snapshot, file_manifest):
+                        if digest in self._blobs:
+                            data = self._blobs[digest]
+                        else:
+                            data = new_blobs.setdefault(digest, data)
+                        shared.append((name, data))
+                    snapshot = shared
+                    size = sum(len(data) for data in new_blobs.values())
+                if self._program_bytes + size > _MAX_PROGRAM_BYTES:
+                    raise VisionPublicationError(
+                        f'Publication byte budget exhausted: {self._program_bytes} bytes retained, '
+                        f'{size} additional bytes requested, {_MAX_PROGRAM_BYTES} byte limit. '
+                        'Reuse a previously published policy ID.')
+                if self._blobs is not None:
+                    self._blobs.update(new_blobs)
                 self._registry[policy_id] = VisionProgram(policy_id, entrypoint, tuple(snapshot), self, runtime)
                 self._program_bytes += size
             return self._registry[policy_id]

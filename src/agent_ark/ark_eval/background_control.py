@@ -1,7 +1,7 @@
 """Track explicit background-policy handoffs during an evaluation."""
 
 from agent_ark.ark_env.fast_policy_rules import FastPolicyError
-from agent_ark.ark_env.vision_program import VisionRuntimeError
+from agent_ark.ark_env.vision_program import VisionPublicationError, VisionRuntimeError
 from agent_ark.interaction.application import selected_func
 
 from .fast_policy import REPLACE_BACKGROUND, STATUS_BACKGROUND, STOP_BACKGROUND
@@ -176,6 +176,9 @@ class PersistentBackground:
         if name == 'publish_policy':
             try:
                 program = self.workspace.publish(**request)
+            except VisionPublicationError as exc:
+                self.feedback = f'{exc} The current policy is still running.'
+                return {'background_status': 'invalid_program', 'runtime_error': str(exc)}, None
             except (ValueError, VisionRuntimeError):
                 self.feedback = 'The submitted program could not be published. The current policy is still running.'
                 return {'background_status': 'invalid_program'}, None

@@ -219,7 +219,7 @@ def test_task_program_defaults_match_old_explicit_profile(tmp_path, mode, second
     for case in cases:
         assert case['fast_policy_eval']['vision_program'] == {
             'version': 1, 'execution_profile': 'local_experimental', 'mode': mode,
-            'max_sim_ms': seconds * 1000, 'max_actions': actions,
+            'max_sim_ms': seconds * 1000, 'max_actions': actions, 'max_unique_publications': 128,
         }
         assert '_vision_python_files' not in case  # existing SDK-host Python path
         assert case['fast_policy_eval'] == old_explicit['fast_policy_eval']
@@ -255,7 +255,7 @@ def test_task_controller_with_exercise_field_can_switch_to_trigger(tmp_path, exe
     fixed = _cases(env, {**LOCAL_EXECUTION, 'vision_program': {'mode': 'trigger'}})[0]
     assert fixed['fast_policy_eval']['vision_program'] == {
         'version': 1, 'execution_profile': 'local_experimental', 'mode': 'trigger',
-        'max_sim_ms': 20000, 'max_actions': 1,
+        'max_sim_ms': 20000, 'max_actions': 1, 'max_unique_publications': 128,
     }
     for conflict in ({'exercise_program': True}, {'max_actions_per_delegation': 2}):
         with pytest.raises(ValueError, match='requires controller|must be 1 for trigger'):
@@ -360,6 +360,40 @@ def test_task_program_merges_evaluator_python_and_other_overrides(tmp_path, monk
         _cases(env, {**LOCAL_EXECUTION, 'vision_program': {
             'python_environment': files, 'python_executable': sys.executable,
         }})
+
+
+def test_auto_publication_default_respects_budget_and_eval_override(tmp_path):
+    env = _program_task(tmp_path, dict(PROGRAM_DEFAULTS, max_unique_publications='auto'))
+    automatic = _cases(env, LOCAL_EXECUTION)[0]
+    options = automatic['fast_policy_eval']
+    assert options['vision_program']['max_unique_publications'] == 'auto'
+    assert options['publication_budget_basis'] == {'max_attempts': 1, 'max_steps_per_attempt': 5}
+    base_key = eval_task_resume_name('PublicArena', automatic)
+
+    changed_steps = dict(env, env_config_overrides={'max_steps_per_attempt': 7})
+    changed = _cases(changed_steps, LOCAL_EXECUTION)[0]
+    assert changed['fast_policy_eval']['publication_budget_basis']['max_steps_per_attempt'] == 7
+    assert eval_task_resume_name('PublicArena', changed) != base_key
+
+    changed_attempts = dict(env, max_attempts=4)
+    changed = _cases(changed_attempts, LOCAL_EXECUTION)[0]
+    assert changed['fast_policy_eval']['publication_budget_basis']['max_attempts'] == 4
+    assert eval_task_resume_name('PublicArena', changed) != base_key
+
+    config_path = next((tmp_path / 'Mods' / 'all_tasks').rglob('task_config.yaml'))
+    config = yaml.safe_load(config_path.read_text(encoding='utf-8'))
+    config['max_steps_per_attempt'] = 8
+    config_path.write_text(yaml.safe_dump(config), encoding='utf-8')
+    changed = _cases(env, LOCAL_EXECUTION)[0]
+    assert changed['fast_policy_eval']['publication_budget_basis']['max_steps_per_attempt'] == 8
+    assert eval_task_resume_name('PublicArena', changed) != base_key
+
+    fixed = _cases(env, {**LOCAL_EXECUTION, 'vision_program': {'max_unique_publications': 160}})[0]
+    assert fixed['fast_policy_eval']['vision_program']['max_unique_publications'] == 160
+    assert 'publication_budget_basis' not in fixed['fast_policy_eval']
+    assert eval_task_resume_name('PublicArena', fixed) != base_key
+    disabled = _cases(env, {'vision_program': {'enabled': False}})[0]
+    assert 'publication_budget_basis' not in disabled['fast_policy_eval']
 
 
 @pytest.mark.parametrize('preset,program_defaults,context,sandbox', [

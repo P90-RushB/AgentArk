@@ -1184,7 +1184,8 @@ evaluation YAML and override `realtime.fast_policy_version: 0` and
 
 An opted-in task may also declare portable `eval.vision_program` defaults in
 its `task_config.yaml` (`enabled`, `mode`, `max_sim_seconds`,
-`max_actions_per_delegation`, `exercise_program`, and `background_controller`).
+`max_actions_per_delegation`, `exercise_program`, `background_controller`,
+and `max_unique_publications`).
 A matching vision-only v2 case inherits these
 fields, with explicit evaluator values taking precedence field by field.
 The evaluation YAML must authorize local execution with
@@ -1193,6 +1194,22 @@ authorization or interpreter paths. Set `eval.vision_program.enabled: false`
 to use only the restricted fast-policy rules. Disabling fast policy or
 selecting structured input also suppresses the inherited program, while an
 explicit incompatible program request still fails validation.
+
+`eval.vision_program.max_unique_publications` accepts a positive integer
+(default `128`) or `auto`. It limits distinct published `policy_id` values
+across the entire evaluation case, including all attempts. Earlier versions
+remain available, and publishing the same file paths, content and interpreter
+identity again reuses its ID.
+With `auto`, the limit follows the effective model decision budget for the
+case, which is `eval.fast_policy_tool_turn_budget` when specified, otherwise
+the effective `max_attempts * max_steps_per_attempt`. Each publish request
+uses a model decision, so `auto` removes an independent fixed count cap.
+Both modes enforce per-publication limits of a 256 KiB entry point, 32 assets,
+and 256 MiB total content. In `auto`, identical file content across versions
+is counted once against the cumulative 256 MiB quota. Integer mode counts
+each distinct policy snapshot in full. Existing realtime replay v2 records
+retain their recorded action timing and receipts and do not require scripts
+to be published again.
 
 With `mode: controller`, `exercise_program: true` asks the model to capture frames,
 write and test a Python controller, publish it and use it to select successive actions.
