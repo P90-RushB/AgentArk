@@ -926,6 +926,8 @@ def build_model_runtimes(
             if agent_spec.name == 'codex':
                 codex_kwargs['action_transport'] = codex_metadata.get('codex_action_transport', 'legacy')
                 codex_kwargs['interaction_mode'] = codex_metadata.get('codex_interaction_mode', 'single_step')
+                if 'codex_windows_sandbox' in codex_metadata:
+                    codex_kwargs['windows_sandbox'] = codex_metadata['codex_windows_sandbox']
             if 'codex_model_provider' in codex_metadata:
                 codex_kwargs['model_provider'] = codex_metadata['codex_model_provider']
             agent = agent_class(
@@ -2728,6 +2730,13 @@ def main(args):
         action_broker=action_broker,
     )
     skip_existing_results = _coerce_bool(eval_cfg.get('skip_existing_results', False), default=False)
+    from .preflight import preflight_options, run_preflight_jobs
+
+    if preflight_options(eval_cfg) is not None:
+        completed = load_existing_eval_results(str(eval_cfg['output_path']), cases, model_runtimes) if skip_existing_results else {}
+        pending = ((case, model_cfg) for case in cases for model_cfg, runtime in zip(model_cfgs, model_runtimes)
+                   if resolved_agent_name(runtime) == 'codex' and _eval_case_model_resume_key(case, runtime) not in completed)
+        run_preflight_jobs(eval_cfg, pending, cases=cases, config_path=args.config)
     realtime_replay_writer = build_realtime_replay_writer(eval_cfg, cases=cases, append=skip_existing_results)
     compacted_existing_results = 0
     if skip_existing_results:

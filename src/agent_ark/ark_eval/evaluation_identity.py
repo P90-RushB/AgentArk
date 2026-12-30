@@ -60,7 +60,7 @@ def resolved_agent_name(config: Mapping[str, Any]) -> str:
 
 CODEX_ACTION_METADATA_KEYS = (
     'codex_action_transport', 'codex_action_transport_version', 'codex_interaction_mode',
-    'codex_model_provider',
+    'codex_model_provider', 'codex_windows_sandbox',
 )
 
 
@@ -82,6 +82,11 @@ def codex_action_metadata(config: Mapping[str, Any], *, materialized: bool = Fal
     if interaction_mode is not None and interaction_mode not in ('continuous', 'single_step'):
         raise ValueError("codex_interaction_mode must be 'continuous' or 'single_step'")
     model_provider = config.get('codex_model_provider')
+    windows_sandbox = config.get('codex_windows_sandbox')
+    if windows_sandbox is not None and (
+        agent_type != 'codex' or windows_sandbox not in ('mxc', 'elevated', 'unelevated')
+    ):
+        raise ValueError('codex_windows_sandbox requires agent_type: codex and mxc, elevated or unelevated')
     if model_provider is not None:
         if not isinstance(model_provider, str) or not model_provider.strip():
             raise ValueError("codex_model_provider must be a nonempty Codex provider ID")
@@ -113,6 +118,8 @@ def codex_action_metadata(config: Mapping[str, Any], *, materialized: bool = Fal
             metadata['codex_interaction_mode'] = interaction_mode
     if model_provider is not None:
         metadata['codex_model_provider'] = model_provider
+    if windows_sandbox is not None:
+        metadata['codex_windows_sandbox'] = windows_sandbox
     return metadata
 
 

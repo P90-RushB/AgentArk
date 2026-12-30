@@ -759,6 +759,54 @@ the same program enablement. The recorded harness identity equals the
 corresponding explicit profile, so historical explicit-profile results remain
 compatible.
 
+#### Model-free Codex evaluation preflight
+
+Enable this check for evaluations that require a reproducible local Codex toolchain.
+The serial and parallel evaluation runners check pending CodexAgent jobs before
+starting their Player or opening the result/replay writers. Existing configs
+without this opt-in and replay commands retain their original behavior.
+
+```yaml
+eval:
+  preflight:
+    enabled: true
+    required_imports: [numpy, cv2]
+    timeout_s: 90
+    report_path: runs/preflight.json
+```
+
+With `codex_context_mode: auto`, the preflight follows the resolved case capability.
+It checks the selected CLI and native tool transport in read-only Codex cases.
+For an enabled Python vision program it additionally tests the sandboxed Shell,
+workspace file write/read, the actual shell interpreter and imports, and a
+published program in the supervised vision worker using a synthetic RGB frame.
+Other agents, including SimpleAgent's Codex backend, do not invoke this probe.
+NumPy is required by vision programs; additional imports are operator requirements.
+
+Use the same explicitly selected CLI for both probe and evaluation. On Windows,
+for a workspace vision evaluation select `codex_windows_sandbox: mxc` (or another
+supported backend) on the Codex model and verify that it passes. This setting is
+applied to the actual CLI launch, without changing the user's global config.
+An operator-configured `vision_program.python_executable` changes the worker
+interpreter; the shell's default `python` still follows the evaluation workspace
+PATH. The report identifies the two separately. The synthetic probe uses a local
+mock provider and no paid or remote model request.
+
+To run only the preflight, use:
+
+```sh
+python -m agent_ark.ark_eval.preflight --config eval.yaml --report runs/preflight.json
+```
+
+The report is independent of results, trajectories and replay tapes. It records
+the installed package inventory, CLI identity, capabilities and diagnostic status.
+For a check against a real Player, `probe_unity_vision` in
+`agent_ark.ark_eval.preflight_vision` accepts an explicitly disposable runtime,
+resolved vision case and, when needed, a benign action from its advertised scope.
+This separate check spends one action per tested control mode on that disposable
+runtime. A provider's remote compatibility and model-generated policy quality
+are measured during the actual evaluation.
+
 #### Native Codex action tools and custom providers
 
 CodexAgent defaults to `codex_action_transport: native` and submits

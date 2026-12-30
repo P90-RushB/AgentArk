@@ -577,6 +577,44 @@ Codex 配置中的 MCP map 会按名称合并，无法用一个空 map 覆盖所
 应用工作区，同一批 case 的视觉程序启用状态应一致。结果中的身份指纹与相同的
 显式配置一致，兼容此前使用显式配置的评测结果。
 
+#### Codex 评测的零模型额度预检
+
+需要固定本地 Codex 工具链的评测可以开启预检。串行和并行评测入口会在启动
+Player、打开计分和回放记录之前检查待执行的 CodexAgent 评测。未开启预检的
+已有配置和回放命令沿用原来的行为。
+
+```yaml
+eval:
+  preflight:
+    enabled: true
+    required_imports: [numpy, cv2]
+    timeout_s: 90
+    report_path: runs/preflight.json
+```
+
+使用 `codex_context_mode: auto` 时，检查范围随解析后的任务能力确定。只读
+Codex 任务检查 CLI 和原生工具传输；启用 Python 视觉程序时，还会验证沙盒内
+Shell 的工作区读写、实际 Python 解释器及依赖导入，并在受监管的视觉 worker 中
+发布测试程序、处理合成 RGB 帧。其他代理，包括 SimpleAgent 的 Codex 后端，
+跳过该预检。NumPy 是视觉程序的基础依赖，其他库由评测者指定。
+
+请为预检与实际评测选择相同的 CLI。Windows 工作区视觉评测可在 Codex 模型配置
+中选择 `codex_windows_sandbox: mxc`（或通过预检的其他受支持后端）。该设置传入
+实际 CLI 启动参数，不修改用户全局配置。`vision_program.python_executable`
+决定视觉 worker 的解释器，Shell 中的 `python` 仍遵循评测工作区的 PATH。
+报告会分别记录两者。预检使用本地模拟模型响应，不消耗模型额度。
+
+只执行预检：
+
+```sh
+python -m agent_ark.ark_eval.preflight --config eval.yaml --report runs/preflight.json
+```
+
+预检报告独立保存 CLI、依赖版本、能力和诊断结果。对真实 Player 的可选检查可使用
+`agent_ark.ark_eval.preflight_vision.probe_unity_vision`，传入独立的一次性 Player/Mods、
+解析后的视觉任务配置及必要的无害动作，每种被检控制模式执行一个实际动作。
+正式评测仍负责验证具体远程模型的工具兼容性和自主策略表现。
+
 #### Codex 原生动作工具和自定义模型提供商
 
 CodexAgent 默认采用 `codex_action_transport: native`，通过 Codex App Server 的动态

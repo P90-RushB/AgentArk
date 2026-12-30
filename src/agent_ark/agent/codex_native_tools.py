@@ -237,9 +237,13 @@ class NativeToolTransport:
             self._active[thread_id] = slot
             return slot
 
+    def _new_continuous_session(self, thread_id: str, observation_id: int) -> ContinuousNativeSession:
+        from .codex_continuous import ContinuousNativeSession
+
+        return ContinuousNativeSession(thread_id, observation_id, self._choices, self._names)
+
     def begin_continuous(self, thread_id: str, observation_id: int) -> ContinuousNativeSession:
         """Open a continuous session for one SDK turn before running that turn."""
-        from .codex_continuous import ContinuousNativeSession
         if not _valid_id(thread_id):
             raise ValueError("Invalid native Codex decision thread ID")
         with self._lock:
@@ -247,7 +251,7 @@ class NativeToolTransport:
                 raise RuntimeError("Continuous native action tools are not registered")
             if self._invalidated or thread_id in self._continuous_active or thread_id in self._blocked_threads:
                 raise RuntimeError("Native Codex decision thread is busy or no longer usable")
-            session = ContinuousNativeSession(thread_id, observation_id, self._choices, self._names)
+            session = self._new_continuous_session(thread_id, observation_id)
             self._continuous_active[thread_id] = session
             return session
 

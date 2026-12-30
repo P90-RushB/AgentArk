@@ -61,6 +61,7 @@ class CodexAgentConfig:
     action_transport: str = "native"
     model_provider: Optional[str] = None
     interaction_mode: str = "continuous"
+    windows_sandbox: Optional[str] = None
 
 
 @dataclass
@@ -222,6 +223,7 @@ Use an empty task_defects list when no concrete task problem was observed.
         action_transport: str = "native",
         model_provider: Optional[str] = None,
         interaction_mode: str | None = None,
+        windows_sandbox: str | None = None,
     ) -> None:
         super().__init__(name)
         normalized_context_mode = (context_mode or "default").strip().lower() or "default"
@@ -249,6 +251,9 @@ Use an empty task_defects list when no concrete task problem was observed.
             raise ValueError("Continuous Codex interaction requires native transport and thread_mode=per_agent")
         if model_provider is not None and (not isinstance(model_provider, str) or not model_provider.strip()):
             raise ValueError("CodexAgent model_provider must be a nonempty provider ID")
+        if windows_sandbox is not None:
+            if os.name != "nt" or windows_sandbox not in ("mxc", "elevated", "unelevated"):
+                raise ValueError("CodexAgent windows_sandbox requires Windows and mxc, elevated or unelevated")
         self.config = CodexAgentConfig(
             model=model,
             sandbox=sandbox,
@@ -264,6 +269,7 @@ Use an empty task_defects list when no concrete task problem was observed.
             action_transport=action_transport,
             model_provider=model_provider,
             interaction_mode=interaction_mode,
+            windows_sandbox=windows_sandbox,
         )
         self._codex_cm: Any = None
         self._codex: Any = None
@@ -277,6 +283,7 @@ Use an empty task_defects list when no concrete task problem was observed.
         self._application_root: Path | None = None
         self._application_pythons: tuple[str, ...] = ()
         self._verified_player_flags: dict | None = None
+        self._configured_mcp_servers: frozenset[str] | None = None
         self._choices: tuple[ApplicationChoice, ...] = ()
         self._native_unusable = False
         self._native_worker: Optional[threading.Thread] = None
@@ -530,6 +537,7 @@ Use an empty task_defects list when no concrete task problem was observed.
                         self._native_worker = None
         self._threads.clear()
         self._verified_player_flags = None
+        self._configured_mcp_servers = None
         if self._codex_cm is not None:
             exit_fn = getattr(self._codex_cm, "__exit__", None)
             if callable(exit_fn):
@@ -1190,6 +1198,9 @@ Use an empty task_defects list when no concrete task problem was observed.
         result = codex._client.request(
             "config/read", {"includeLayers": False, "cwd": str(self._application_root)}, response_model=Settings,
         )
+        configured = result.config.get("mcp_servers") or {}
+        if isinstance(configured, dict):
+            self._configured_mcp_servers = frozenset(configured)
         flags = {}
         for key in self._PLAYER_FLAGS:
             section, field = key.split(".")
@@ -1198,39 +1209,54 @@ Use an empty task_defects list when no concrete task problem was observed.
             flags[key] = False
         return flags
 
+    def _codex_config_overrides(self) -> tuple[str, ...]:
+        overrides = tuple(f"{key}=false" for key in self._PLAYER_FLAGS) if self._application_pythons else ()
+        if self.config.windows_sandbox is not None:
+            overrides += (f'windows.sandbox="{self.config.windows_sandbox}"',)
+        return overrides
+
+    def _native_tool_transport(self):
+        from .codex_native_tools import NativeToolTransport
+
+        return NativeToolTransport(self._choices, continuous=self._continuous_enabled)
+
     def _create_codex_context(self, codex_cls: Any) -> Any:
         # Prefer an explicit model configuration, then allow the evaluation
         # environment to select a newer App/CLI runtime than the SDK bundle.
         codex_bin = self.config.codex_bin or os.environ.get("AGENTARK_CODEX_BIN")
         if self.config.action_transport == "native":
             from openai_codex import CodexConfig
-            from .codex_native_tools import NativeToolTransport
 
             config_options = {"codex_bin": codex_bin}
             if self._application_root is not None:
                 config_options["cwd"] = str(self._application_root)
-            if self._application_pythons:
-                config_options["config_overrides"] = tuple(f"{key}=false" for key in self._PLAYER_FLAGS)
-            transport = NativeToolTransport(self._choices, continuous=self._continuous_enabled)
+            overrides = self._codex_config_overrides()
+            if overrides:
+                config_options["config_overrides"] = overrides
+            transport = self._native_tool_transport()
             return transport.create_client(CodexConfig(**config_options))
-        if not codex_bin and self._application_root is None:
+        if not codex_bin and self._application_root is None and self.config.windows_sandbox is None:
             return codex_cls()
 
         try:
             from openai_codex import CodexConfig  # type: ignore
         except ImportError:
-            if self._application_pythons:
+            if self._application_pythons or self.config.windows_sandbox is not None:
                 raise RuntimeError("Python workspaces require Codex SDK app-server overrides") from None
             return codex_cls()
 
         if self._application_pythons:
             return codex_cls(config=CodexConfig(
                 codex_bin=codex_bin, cwd=str(self._application_root),
-                config_overrides=tuple(f"{key}=false" for key in self._PLAYER_FLAGS),
+                config_overrides=self._codex_config_overrides(),
             ))
-        config = CodexConfig(codex_bin=codex_bin, **(
-            {"cwd": str(self._application_root)} if self._application_root is not None else {}
-        ))
+        config_options = {"codex_bin": codex_bin}
+        if self._application_root is not None:
+            config_options["cwd"] = str(self._application_root)
+        overrides = self._codex_config_overrides()
+        if overrides:
+            config_options["config_overrides"] = overrides
+        config = CodexConfig(**config_options)
         for kwargs in ({"config": config}, {"codex_config": config}):
             try:
                 return codex_cls(**kwargs)
@@ -1524,8 +1550,15 @@ Use an empty task_defects list when no concrete task problem was observed.
                 "config": (self._workspace_thread_config() if self._application_root is not None
                            else self._lean_thread_config()),
             })
-            if self.config.action_transport == "native":
-                self._filter_native_mcp_overrides(codex, kwargs["cwd"], kwargs["config"])
+            if self._configured_mcp_servers is not None:
+                kwargs["config"]["mcp_servers"] = {
+                    name: settings for name, settings in kwargs["config"].get("mcp_servers", {}).items()
+                    if name in self._configured_mcp_servers
+                }
+            elif (self.config.action_transport == "native"
+                    or callable(getattr(getattr(codex, "_client", None), "request", None))):
+                self._filter_native_mcp_overrides(codex, kwargs["cwd"], kwargs["config"],
+                                                  strict=self.config.action_transport == "native")
         thread = codex.thread_start(**kwargs)
         if self.config.action_transport == "native":
             with self._native_lifecycle_lock:
@@ -1538,7 +1571,7 @@ Use an empty task_defects list when no concrete task problem was observed.
         return thread
 
     @staticmethod
-    def _filter_native_mcp_overrides(codex: Any, cwd: str, config: dict) -> None:
+    def _filter_native_mcp_overrides(codex: Any, cwd: str, config: dict, *, strict: bool = True) -> None:
         """Do not synthesize transportless MCP entries on a clean Codex installation."""
         overrides = config.get("mcp_servers", {})
         if not overrides:
@@ -1555,7 +1588,11 @@ Use an empty task_defects list when no concrete task problem was observed.
             if not isinstance(configured, dict):
                 raise ValueError("Invalid MCP configuration shape")
         except Exception:
-            raise RuntimeError("Cannot verify native Codex MCP configuration") from None
+            # Older legacy SDK transports may not implement config/read. Keep
+            # their original thread configuration; native mode requires proof.
+            if strict:
+                raise RuntimeError("Cannot verify native Codex MCP configuration") from None
+            return
         config["mcp_servers"] = {name: settings for name, settings in overrides.items() if name in configured}
 
     def _resolve_cwd(self) -> str:

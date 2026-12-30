@@ -596,6 +596,12 @@ def run_parallel_evaluation(cfg: Dict[str, Any], *, config_path: str | None = No
     cases = apply_trajectory_load_to_cases(build_eval_cases(env_cfg, eval_cfg), eval_cfg)
     jobs = build_parallel_eval_jobs(cases, model_cfgs)
     skip_existing_results = _coerce_bool(eval_cfg.get('skip_existing_results', False), default=False)
+    from .preflight import preflight_options, run_preflight_jobs
+
+    if preflight_options(eval_cfg) is not None:
+        pending_jobs = filter_existing_parallel_jobs(jobs, str(eval_cfg['output_path']))[0] if skip_existing_results else jobs
+        run_preflight_jobs(eval_cfg, ((job['case'], job['model_cfg']) for job in pending_jobs),
+                           cases=cases, config_path=config_path)
     realtime_replay_writer = build_realtime_replay_writer(eval_cfg, cases=cases, append=skip_existing_results)
     compacted_existing_results = 0
     if skip_existing_results:
