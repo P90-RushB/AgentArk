@@ -179,6 +179,29 @@ class ReplayEvalTest(unittest.TestCase):
         action = extract_replay_action(record['steps'][0], 0)
         self.assertEqual(action, '<tool_call>{"name":"A","arguments":{}}</tool_call>')
 
+    def test_complete_replay_preserves_explicit_noops_over_assistant_text(self):
+        for action in (None, ''):
+            with self.subTest(action=action):
+                record = _sample_record()
+                record['steps'][0]['raw_response_by_agent']['0'] = {
+                    'action_extracted': action,
+                    'assistant_raw': 'brief explanation',
+                }
+                agent = ReplayAgent(record)
+                actions, trace = agent.forward_with_trace({0: {'messages': []}})
+                self.assertEqual(actions[0]['action'], action)
+                self.assertEqual(trace[0]['assistant_raw'], 'brief explanation')
+
+    def test_replay_distinguishes_legacy_assistant_text_from_missing_actions(self):
+        record = _sample_record()
+        record['steps'][0] = {'raw_response_by_agent': {'0': {'assistant_raw': 'legacy action'}}}
+        record['steps'][1] = {}
+        agent = ReplayAgent(record)
+        actions, _ = agent.forward_with_trace({0: {'messages': []}})
+        self.assertEqual(actions[0]['action'], 'legacy action')
+        with self.assertRaisesRegex(RuntimeError, 'no saved action'):
+            agent.forward_with_trace({0: {'messages': []}})
+
     def test_replay_agent_returns_saved_actions_in_order(self):
         agent = ReplayAgent(_sample_record())
 

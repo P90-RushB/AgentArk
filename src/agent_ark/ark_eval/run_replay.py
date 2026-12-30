@@ -140,7 +140,12 @@ def extract_replay_action(step: Dict[str, Any], agent_id: Any = 0) -> Optional[s
             raise ValueError('Partial rollout is missing an exact submitted action')
         return payload['action']
     response_payload = _saved_agent_payload(step, 'raw_response_by_agent', agent_id)
-    for key in ('action_extracted', 'action', 'assistant_raw'):
+    # A recorded no-op is still an action. Only legacy records need a fallback.
+    if 'action_extracted' in response_payload:
+        action = response_payload['action_extracted']
+        if action is None or isinstance(action, str):
+            return action
+    for key in ('action', 'assistant_raw'):
         value = response_payload.get(key)
         if isinstance(value, str) and value:
             return value
@@ -281,10 +286,11 @@ class ReplayAgent(BaseAgent):
                 action_text = responses[int(agent_idx)]['action']
             else:
                 action_text = extract_replay_action(step, agent_idx)
-            if not self.realtime and action_text is None and step.get('partial_step_version') != 1:
-                raise RuntimeError(
-                    f"Replay record has no saved action for turn_index={self.turn_index} agent_id={agent_idx}"
-                )
+                explicit_noop = 'action_extracted' in response_payload and response_payload['action_extracted'] is None
+                if action_text is None and step.get('partial_step_version') != 1 and not explicit_noop:
+                    raise RuntimeError(
+                        f"Replay record has no saved action for turn_index={self.turn_index} agent_id={agent_idx}"
+                    )
             assistant_raw = response_payload.get('assistant_raw')
             if not isinstance(assistant_raw, str) or not assistant_raw:
                 assistant_raw = action_text
