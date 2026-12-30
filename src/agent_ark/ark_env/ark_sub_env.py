@@ -24,6 +24,7 @@ from agent_ark.ark_env.transition_result import encode_realtime_window
 class ArkSubEnv(object):
     """Lightweight Unity env wrapper used by ArkEnv and local debug flows."""
 
+    prompt_max_attempts: Optional[int] = None
     _realtime_replay_schedule = None
     _record_realtime = False
     _auto_record_realtime = False

@@ -1530,11 +1530,16 @@ class EnvWrapper(object):
             if max_steps_per_attempt is not None:
                 lines.append(f'- In each game round, you can take up to {max_steps_per_attempt} operation step(s).')
             if max_attempts is not None and max_steps_per_attempt is not None:
-                lines.append(
-                    f'- Across the whole task, you can take at most {max_attempts * max_steps_per_attempt} '
-                    'operation step(s). Earlier successful game rounds are recorded, but the rollout continues '
+                scoring = (
+                    'This is your only round. Its score is your final evaluation score.'
+                    if max_attempts == 1 else
+                    'Earlier successful game rounds are recorded, but the rollout continues '
                     'until the final game round. Only the score from the final game round is used as the final '
                     'evaluation score.'
+                )
+                lines.append(
+                    f'- Across the whole task, you can take at most {max_attempts * max_steps_per_attempt} '
+                    f'operation step(s). {scoring}'
                 )
             return '\n'.join(lines)
 
@@ -1544,10 +1549,12 @@ class EnvWrapper(object):
         if max_steps_per_attempt is not None:
             lines.append(f'- 每个游戏回合最多可以操作 {max_steps_per_attempt} 步。')
         if max_attempts is not None and max_steps_per_attempt is not None:
-            lines.append(
-                f'- 整个任务最多可以操作 {max_attempts * max_steps_per_attempt} 步；'
-                '中间游戏回合即使成功，也会记录下来并继续到最后一个游戏回合；最终成绩以最后一个游戏回合的得分为准。'
+            scoring = (
+                '这是唯一的回合，本回合的得分即为最终成绩。'
+                if max_attempts == 1 else
+                '中间游戏回合即使成功，也会记录下来并继续到最后一个游戏回合。最终成绩以最后一个游戏回合的得分为准。'
             )
+            lines.append(f'- 整个任务最多可以操作 {max_attempts * max_steps_per_attempt} 步。{scoring}')
         return '\n'.join(lines)
 
     def _render_func_code_actions(self, exec_code_act: Dict[int, Any], log_prefix: str = 'EnvWrapper.step'):
@@ -2525,6 +2532,9 @@ class EnvWrapper(object):
             prefer_english_lang=prefer_english,
             include_code_wrapper=include_code_wrapper,
         )
+        prompt_max_attempts = getattr(self, 'prompt_max_attempts', None)
+        if prompt_max_attempts is not None:
+            env_cfg = {**env_cfg, 'max_attempts': prompt_max_attempts}
         budget_prompt = self._build_rollout_budget_prompt(env_cfg, prefer_english=prefer_english)
         if visible_prompt and budget_prompt:
             return visible_prompt.rstrip() + '\n\n' + budget_prompt

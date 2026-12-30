@@ -50,6 +50,12 @@ eval:
       env_id: 0
 ```
 
+Set `max_attempts` on an individual entry in `eval.cases` to change its round
+limit. The prompt and total step budget use that same limit. For example,
+`max_attempts: 1` makes the first round the only scored round. Omit the field
+to use the runner or task default. There is no need to duplicate the value in
+`env_cfg.env_config_overrides`.
+
 Then choose one model provider style below. Keep `agent_type: simple` and its
 `simple_agent` settings when replacing the provider fields in a new evaluation.
 Provider-only snippets below describe transport settings and retain legacy

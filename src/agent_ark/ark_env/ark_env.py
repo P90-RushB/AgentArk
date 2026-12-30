@@ -694,19 +694,21 @@ class ArkEnv(object):
         snapshot.update(self._seed_state_payload())
         snapshot['attempt_group_seed'] = self._coerce_group_seed(self._current_attempt_group_seed)
         snapshot['current_attempt_index'] = max(1, int(attempt_index))
+        snapshot['max_attempts'] = self.max_attempts
         return snapshot
 
-    def _resolve_max_attempts(self, explicit_max_attempts: Optional[int] = None) -> int:
-        if explicit_max_attempts is not None:
-            return max(1, self._coerce_int(explicit_max_attempts, 1))
+    def _resolve_attempt_override(self, explicit_max_attempts: Optional[int]) -> Optional[int]:
+        for candidate in (explicit_max_attempts, self.cfg.get('max_attempts'), self.cfg.get('rollout_max_attempts')):
+            if candidate is not None:
+                return max(1, self._coerce_int(candidate, 1))
+        return None
 
+    def _resolve_task_max_attempts(self) -> int:
         env_cfg = self.sub_env.env_info_mgr.env_config or {}
         wrapper_cfg = env_cfg.get('env_wrapper_cfg', {}) if isinstance(env_cfg, dict) else {}
         ark_cfg = wrapper_cfg.get('ark_env', {}) if isinstance(wrapper_cfg, dict) else {}
 
         for candidate in (
-            self.cfg.get('max_attempts', None),
-            self.cfg.get('rollout_max_attempts', None),
             env_cfg.get('max_attempts', None),
             env_cfg.get('rollout_max_attempts', None),
             wrapper_cfg.get('max_attempts', None) if isinstance(wrapper_cfg, dict) else None,
@@ -931,6 +933,7 @@ class ArkEnv(object):
         target_attempt_index = max(1, int(attempt_index if attempt_index is not None else self.current_attempt_index))
         target_group_seed = self._attempt_group_seed_for_index(target_attempt_index)
 
+        self.sub_env.prompt_max_attempts = self.max_attempts
         sub_obs, sub_info = self.sub_env.reset(
             task_name=self._selected_task_name,
             group_seed=target_group_seed,
@@ -997,6 +1000,10 @@ class ArkEnv(object):
         max_attempts: Optional[int] = None,
         start_attempt_index: Optional[int] = None,
     ):
+        # The sub-env loads the selected task and renders its prompt during
+        # reset. Pass only this rollout's override, never the previous task's budget.
+        attempt_override = self._resolve_attempt_override(max_attempts)
+        self.sub_env.prompt_max_attempts = attempt_override
         sub_obs, sub_info = self.sub_env.reset(
             task_name=task_name,
             group_seed=group_seed,
@@ -1017,7 +1024,7 @@ class ArkEnv(object):
 
         target_attempt_index = max(1, self._coerce_int(start_attempt_index, 1))
         self._attempt_group_seed_history = []
-        self.max_attempts = self._resolve_max_attempts(max_attempts)
+        self.max_attempts = attempt_override or self._resolve_task_max_attempts()
         if target_attempt_index > self.max_attempts:
             raise ValueError(
                 f'start_attempt_index={target_attempt_index} exceeds max_attempts={self.max_attempts}'

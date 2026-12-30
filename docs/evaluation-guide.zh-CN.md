@@ -46,6 +46,11 @@ eval:
       env_id: 0
 ```
 
+在 `eval.cases` 的单个条目中设置 `max_attempts`，即可指定该 case 的局数。
+模型看到的局数和总步数会随之更新。例如，设置 `max_attempts: 1` 时只玩一局，
+该局得分就是最终成绩。省略此字段则使用评测环境或任务的默认值。
+无需在 `env_cfg.env_config_overrides` 中重复设置。
+
 然后选择一种模型 provider。新评测替换 provider 字段时，请保留
 `agent_type: simple` 和 `simple_agent` 设置。下方只包含 provider 的片段用于说明
 传输参数；单独复制且不指定 harness 时，仍沿用旧选择规则。

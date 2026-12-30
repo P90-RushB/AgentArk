@@ -4,6 +4,7 @@ import json
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -101,6 +102,71 @@ def make_env(step_results, *, max_attempts=2, current_attempt_index=1):
     env._rollout_finalized_attempts = {}
     env._publish_finalized_attempts = lambda finalized_attempts=None: None
     return env
+
+
+class RolloutPromptTest(unittest.TestCase):
+    def make_env(self, **runner_cfg):
+        # Keep the real reset, prompt rendering and message assembly. Only the
+        # task config and Unity observation are supplied by the fixture.
+        sub = object.__new__(ArkSubEnv)
+        sub.ml_unity_id_map = {1: 1}
+        sub._transition_frames = {}
+        sub.env_info_mgr = SimpleNamespace(
+            reset=lambda **kwargs: None, system_prompt='SYS',
+            env_config={
+                'task_name': 'task-a', 'group_seed': 123, 'max_attempts': 5,
+                'max_steps_per_attempt': 420,
+                'env_wrapper_cfg': {'context_manager': {'messages': {
+                    'enabled': True, 'append_only': True, 'return_mode': 'delta',
+                    'only_return_messages': False,
+                }}},
+            },
+        )
+
+        def reset_observations():
+            payload = sub._build_reset_obs_payload(
+                '<task_prompt>Play every round.</task_prompt><reset_context>Ready</reset_context>'
+            )
+            return sub.get_empty_obs({1: payload}), {}
+
+        sub._reset_prepared = reset_observations
+        sub.step = lambda *args, **kwargs: (
+            {1: {'step_msg': 'finished'}}, {1: 1.0}, {1: True, '__all__': True}, {},
+        )
+        with patch('agent_ark.ark_env.ark_env.ArkSubEnv', return_value=sub):
+            return ArkEnv(runner_cfg)
+
+    def assert_budget(self, env, obs, info, rounds):
+        self.assertEqual(info['rollout']['max_attempts'], rounds)
+        self.assertEqual(info['rollout']['max_rollout_steps'], rounds * 420)
+        self.assertEqual(env._selected_env_cfg['max_attempts'], rounds)
+        for text in (obs[1]['step_msg'], obs[1]['task_prompt'], json.dumps(obs[1]['messages'])):
+            self.assertEqual(text.count('Play budget for this task:'), 1)
+            self.assertIn(f'up to {rounds} game round', text)
+            self.assertIn(f'at most {rounds * 420} operation step', text)
+            self.assertEqual('Earlier successful game rounds' in text, rounds > 1)
+        self.assertEqual(obs[1]['reset_context'], 'Ready')
+
+    def test_case_budget_matches_messages_and_terminal_boundary_without_leaking(self):
+        env = self.make_env()
+        for override, rounds in ((1, 1), (3, 3), (None, 5)):
+            with self.subTest(override=override):
+                obs, info = env.reset(task_name='task-a', max_attempts=override)
+                self.assert_budget(env, obs, info, rounds)
+                for index in range(1, rounds + 1):
+                    obs, _, done, info = env.step({1: 'finish'})
+                    self.assertEqual(done['__all__'], index == rounds)
+                    if index < rounds:
+                        self.assertIn(f'up to {rounds} game round', obs[1]['task_prompt'])
+                        self.assertNotIn('Play budget for this task:', json.dumps(obs[1]['messages']))
+                self.assertEqual(env.sub_env.env_info_mgr.env_config['max_attempts'], 5)
+
+    def test_case_takes_precedence_over_runner_including_resumed_attempt(self):
+        env = self.make_env(max_attempts=2)
+        obs, info = env.reset(task_name='task-a', max_attempts=7, start_attempt_index=3)
+        self.assert_budget(env, obs, info, 7)
+        obs, info = env.reset(task_name='task-a')
+        self.assert_budget(env, obs, info, 2)
 
 
 class ArkEnvRolloutSemanticsTest(unittest.TestCase):

@@ -688,13 +688,22 @@ class PrefabEnvConfigTest(unittest.TestCase):
         self.assertIn('up to 1 game round', visible)
         self.assertIn('up to 5 operation step', visible)
         self.assertIn('at most 5 operation step', visible)
-        self.assertIn('Earlier successful game rounds are recorded', visible)
+        self.assertIn('This is your only round', visible)
+        self.assertNotIn('Earlier successful game rounds', visible)
         self.assertNotIn('unless you succeed earlier', visible)
         self.assertNotIn('ArkSubEnv', visible)
         self.assertNotIn('ArkEnv', visible)
         self.assertNotIn('max_attempts', visible)
         self.assertNotIn('max_steps_per_attempt', visible)
-        self.assertNotIn('max_steps_per_attempt', visible)
+
+    def test_single_round_chinese_budget_has_no_intermediate_rounds(self):
+        visible = EnvWrapper._build_rollout_budget_prompt(
+            {'max_attempts': 1, 'max_steps_per_attempt': 420}, prefer_english=False,
+        )
+        self.assertIn('最多可以玩 1 个游戏回合', visible)
+        self.assertIn('整个任务最多可以操作 420 步', visible)
+        self.assertIn('本回合的得分即为最终成绩', visible)
+        self.assertNotIn('中间游戏回合', visible)
 
     def test_llm_visible_prompt_uses_plain_chinese_rollout_budget(self):
         env = object.__new__(EnvWrapper)
